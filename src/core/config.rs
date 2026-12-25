@@ -1,0 +1,1000 @@
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const MAX_RECENT_SEARCHES: usize = 10;
+
+/// Returns the persistent application data directory (`%APPDATA%\aether-gpui` on Windows).
+pub fn app_data_dir() -> PathBuf {
+    if let Some(cfg) = dirs::config_dir() {
+        return cfg.join("aether-gpui");
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("aether-gpui");
+        }
+    }
+    std::env::temp_dir().join("aether-gpui")
+}
+
+/// Returns `%APPDATA%\aether-gpui\config.json`.
+pub fn config_file_path() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    Fusion,
+    Netflix,
+    Prime,
+    AppleGlass,
+    Amoled,
+}
+
+impl ThemeId {
+    pub const ALL: &'static [ThemeId] = &[
+        ThemeId::Fusion,
+        ThemeId::Netflix,
+        ThemeId::Prime,
+        ThemeId::AppleGlass,
+        ThemeId::Amoled,
+    ];
+
+    pub fn id_str(self) -> &'static str {
+        match self {
+            ThemeId::Fusion => "fusion",
+            ThemeId::Netflix => "netflix",
+            ThemeId::Prime => "prime",
+            ThemeId::AppleGlass => "apple_glass",
+            ThemeId::Amoled => "amoled",
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            ThemeId::Fusion => "Cinema Fusion",
+            ThemeId::Netflix => "Netflix Obsidian",
+            ThemeId::Prime => "Prime Sapphire",
+            ThemeId::AppleGlass => "Apple Liquid",
+            ThemeId::Amoled => "AMOLED Pure",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        self.label_tr()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiScale {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+    Tv4k,
+}
+
+impl UiScale {
+    pub const ALL: &'static [UiScale] = &[
+        UiScale::Compact,
+        UiScale::Standard,
+        UiScale::Large,
+        UiScale::Tv4k,
+    ];
+
+    pub fn factor(self) -> f32 {
+        match self {
+            UiScale::Compact => 0.90,
+            UiScale::Standard => 1.00,
+            UiScale::Large => 1.12,
+            UiScale::Tv4k => 1.28,
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            UiScale::Compact => "Kompakt",
+            UiScale::Standard => "Standart",
+            UiScale::Large => "Büyük",
+            UiScale::Tv4k => "4K TV",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            UiScale::Compact => "Compact",
+            UiScale::Standard => "Standard",
+            UiScale::Large => "Large",
+            UiScale::Tv4k => "4K TV",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamProfile {
+    #[default]
+    Balanced,
+    Max4k,
+    Fastest,
+}
+
+impl StreamProfile {
+    pub const ALL: &'static [StreamProfile] = &[
+        StreamProfile::Balanced,
+        StreamProfile::Max4k,
+        StreamProfile::Fastest,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            StreamProfile::Balanced => "Dengeli",
+            StreamProfile::Max4k => "Maks 4K",
+            StreamProfile::Fastest => "En Hızlı",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            StreamProfile::Balanced => "Balanced",
+            StreamProfile::Max4k => "Max 4K",
+            StreamProfile::Fastest => "Fastest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferredLang {
+    #[default]
+    Tr,
+    En,
+}
+
+impl PreferredLang {
+    pub fn iso2(self) -> &'static str {
+        match self {
+            PreferredLang::Tr => "tr",
+            PreferredLang::En => "en",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PreferredLang::Tr => "Türkçe",
+            PreferredLang::En => "English",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleStylePreset {
+    #[default]
+    Netflix,
+    AppleGlass,
+    PrimeYellow,
+    Cinema,
+}
+
+impl SubtitleStylePreset {
+    pub const ALL: &'static [SubtitleStylePreset] = &[
+        SubtitleStylePreset::Netflix,
+        SubtitleStylePreset::AppleGlass,
+        SubtitleStylePreset::PrimeYellow,
+        SubtitleStylePreset::Cinema,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            SubtitleStylePreset::Netflix => "Netflix",
+            SubtitleStylePreset::AppleGlass => "Apple Cam",
+            SubtitleStylePreset::PrimeYellow => "Sarı",
+            SubtitleStylePreset::Cinema => "Sinema",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            SubtitleStylePreset::Netflix => "Netflix",
+            SubtitleStylePreset::AppleGlass => "Apple Glass",
+            SubtitleStylePreset::PrimeYellow => "Yellow",
+            SubtitleStylePreset::Cinema => "Cinema",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HoverDelayMode {
+    Fast800ms,
+    #[default]
+    Balanced1200ms,
+    Slow1800ms,
+    ManualOnly,
+}
+
+impl HoverDelayMode {
+    pub const ALL: &'static [HoverDelayMode] = &[
+        HoverDelayMode::Fast800ms,
+        HoverDelayMode::Balanced1200ms,
+        HoverDelayMode::Slow1800ms,
+        HoverDelayMode::ManualOnly,
+    ];
+
+    pub fn delay_ms(self) -> Option<u64> {
+        match self {
+            HoverDelayMode::Fast800ms => Some(800),
+            HoverDelayMode::Balanced1200ms => Some(1150),
+            HoverDelayMode::Slow1800ms => Some(1750),
+            HoverDelayMode::ManualOnly => None,
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            HoverDelayMode::Fast800ms => "Hızlı (0.8s)",
+            HoverDelayMode::Balanced1200ms => "Dengeli (1.2s)",
+            HoverDelayMode::Slow1800ms => "Yavaş (1.8s)",
+            HoverDelayMode::ManualOnly => "Sadece Manuel",
+        }
+    }
+
+    pub fn short_label_tr(self) -> &'static str {
+        match self {
+            HoverDelayMode::Fast800ms => "Hızlı 0.8s",
+            HoverDelayMode::Balanced1200ms => "Dengeli 1.2s",
+            HoverDelayMode::Slow1800ms => "Yavaş 1.8s",
+            HoverDelayMode::ManualOnly => "Sadece Manuel",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            HoverDelayMode::Fast800ms => "Fast (0.8s)",
+            HoverDelayMode::Balanced1200ms => "Balanced (1.2s)",
+            HoverDelayMode::Slow1800ms => "Slow (1.8s)",
+            HoverDelayMode::ManualOnly => "Manual Only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShaderProfile {
+    #[default]
+    Off,
+    Cas,
+    Anime4kFast,
+}
+
+impl ShaderProfile {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            ShaderProfile::Off => "Saf 4K / HDR",
+            ShaderProfile::Cas => "AMD CAS Netleştirme",
+            ShaderProfile::Anime4kFast => "Anime4K Hızlı",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            ShaderProfile::Off => "Pure Native 4K / HDR",
+            ShaderProfile::Cas => "AMD CAS Sharpen",
+            ShaderProfile::Anime4kFast => "Anime4K Fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiSubtitleProvider {
+    #[default]
+    Auto,
+    Ollama,
+    Gemini,
+    Groq,
+    OpenRouter,
+    OpenAiCompatible,
+}
+
+impl AiSubtitleProvider {
+    pub const ALL: &'static [AiSubtitleProvider] = &[
+        AiSubtitleProvider::Auto,
+        AiSubtitleProvider::Ollama,
+        AiSubtitleProvider::Gemini,
+        AiSubtitleProvider::Groq,
+        AiSubtitleProvider::OpenRouter,
+        AiSubtitleProvider::OpenAiCompatible,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            AiSubtitleProvider::Auto => "Otomatik",
+            AiSubtitleProvider::Ollama => "Ollama (Yerel)",
+            AiSubtitleProvider::Gemini => "Google Gemini",
+            AiSubtitleProvider::Groq => "Groq",
+            AiSubtitleProvider::OpenRouter => "OpenRouter",
+            AiSubtitleProvider::OpenAiCompatible => "OpenAI Uyumlu",
+        }
+    }
+
+    pub fn short_label_tr(self) -> &'static str {
+        match self {
+            AiSubtitleProvider::Auto => "Otomatik",
+            AiSubtitleProvider::Ollama => "Ollama",
+            AiSubtitleProvider::Gemini => "Gemini",
+            AiSubtitleProvider::Groq => "Groq",
+            AiSubtitleProvider::OpenRouter => "OpenRouter",
+            AiSubtitleProvider::OpenAiCompatible => "OpenAI",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            AiSubtitleProvider::Auto => "",
+            AiSubtitleProvider::Ollama => "qwen2.5:14b",
+            AiSubtitleProvider::Gemini => "gemini-2.5-flash",
+            AiSubtitleProvider::Groq => "llama-3.3-70b-versatile",
+            AiSubtitleProvider::OpenRouter => "google/gemma-4-31b-it:free",
+            AiSubtitleProvider::OpenAiCompatible => "gpt-4o-mini",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            AiSubtitleProvider::Auto => "http://127.0.0.1:11434",
+            AiSubtitleProvider::Ollama => "http://127.0.0.1:11434",
+            AiSubtitleProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            AiSubtitleProvider::Groq => "https://api.groq.com/openai/v1",
+            AiSubtitleProvider::OpenRouter => "https://openrouter.ai/api/v1",
+            AiSubtitleProvider::OpenAiCompatible => "https://api.openai.com/v1",
+        }
+    }
+
+    pub fn needs_api_key(self) -> bool {
+        matches!(
+            self,
+            AiSubtitleProvider::Gemini
+                | AiSubtitleProvider::Groq
+                | AiSubtitleProvider::OpenRouter
+                | AiSubtitleProvider::OpenAiCompatible
+        )
+    }
+
+    pub fn env_var_names(self) -> &'static [&'static str] {
+        match self {
+            AiSubtitleProvider::Auto => &[
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GROQ_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OPENAI_API_KEY",
+                "DEEPSEEK_API_KEY",
+            ],
+            AiSubtitleProvider::Ollama => &[],
+            AiSubtitleProvider::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            AiSubtitleProvider::Groq => &["GROQ_API_KEY"],
+            AiSubtitleProvider::OpenRouter => &["OPENROUTER_API_KEY"],
+            AiSubtitleProvider::OpenAiCompatible => &["OPENAI_API_KEY", "DEEPSEEK_API_KEY"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiSubtitleTone {
+    #[default]
+    NaturalCinema,
+    Literal,
+    Casual,
+}
+
+impl AiSubtitleTone {
+    pub const ALL: &'static [AiSubtitleTone] = &[
+        AiSubtitleTone::NaturalCinema,
+        AiSubtitleTone::Literal,
+        AiSubtitleTone::Casual,
+    ];
+
+    pub fn id_str(self) -> &'static str {
+        match self {
+            AiSubtitleTone::NaturalCinema => "natural_cinema",
+            AiSubtitleTone::Literal => "literal",
+            AiSubtitleTone::Casual => "casual",
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            AiSubtitleTone::NaturalCinema => "Doğal Sinema",
+            AiSubtitleTone::Literal => "Birebir",
+            AiSubtitleTone::Casual => "Günlük",
+        }
+    }
+
+    pub fn prompt_instruction(self) -> &'static str {
+        match self {
+            AiSubtitleTone::NaturalCinema => {
+                "Doğal, akıcı ve sinematik Türkçe konuşma dili kullan. Deyimleri, argo ifadeleri ve kültürel göndermeleri Türkçedeki gerçek karşılıklarıyla aktar; robotik kelime kelime çeviriden kaçın."
+            }
+            AiSubtitleTone::Literal => {
+                "İngilizce orijinal anlama ve cümle yapısına olabildiğince sadık, net ve eksiksiz bir Türkçe çeviri yap; gereksiz yorum veya ekleme yapma."
+            }
+            AiSubtitleTone::Casual => {
+                "Samimi, modern ve günlük konuşma Türkçesi kullan; kısa, doğal ve ekranda hızla okunabilir diyaloglar üret."
+            }
+        }
+    }
+}
+
+fn default_ai_sub_batch_size() -> usize {
+    35
+}
+
+fn default_ai_sub_context_window() -> usize {
+    3
+}
+
+/// Persistent settings for true LLM-powered AI subtitle translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSubtitleConfig {
+    pub provider: AiSubtitleProvider,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default = "default_ai_sub_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_ai_sub_context_window")]
+    pub context_window: usize,
+    pub tone: AiSubtitleTone,
+}
+
+impl Default for AiSubtitleConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiSubtitleProvider::Auto,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            batch_size: default_ai_sub_batch_size(),
+            context_window: default_ai_sub_context_window(),
+            tone: AiSubtitleTone::NaturalCinema,
+        }
+    }
+}
+
+impl AiSubtitleConfig {
+    pub fn sanitize(&mut self) {
+        self.batch_size = self.batch_size.clamp(10, 60);
+        self.context_window = self.context_window.clamp(0, 6);
+        self.api_key = self.api_key.trim().to_string();
+        self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        self.model = self.model.trim().to_string();
+    }
+
+    pub fn detected_env_var_label(&self) -> Option<&'static str> {
+        self.provider
+            .env_var_names()
+            .iter()
+            .copied()
+            .find(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+            })
+    }
+
+    pub fn has_explicit_or_env_key(&self) -> bool {
+        !self.api_key.trim().is_empty() || self.detected_env_var_label().is_some()
+    }
+
+    pub fn effective_base_url(&self) -> String {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            self.provider.default_base_url().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn infer_provider_from_key(key: &str) -> Option<AiSubtitleProvider> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("AIza") {
+            Some(AiSubtitleProvider::Gemini)
+        } else if trimmed.starts_with("gsk_") {
+            Some(AiSubtitleProvider::Groq)
+        } else if trimmed.starts_with("sk-or-") {
+            Some(AiSubtitleProvider::OpenRouter)
+        } else {
+            Some(AiSubtitleProvider::OpenAiCompatible)
+        }
+    }
+
+    pub fn effective_provider_badge(&self) -> String {
+        let model_override = self.model.trim();
+        match self.provider {
+            AiSubtitleProvider::Auto => {
+                if let Some(inferred) = Self::infer_provider_from_key(&self.api_key) {
+                    let model = if !model_override.is_empty() {
+                        model_override
+                    } else {
+                        inferred.default_model()
+                    };
+                    if model.is_empty() {
+                        inferred.short_label_tr().to_string()
+                    } else {
+                        format!("{} · {model}", inferred.short_label_tr())
+                    }
+                } else if let Some(env_var) = self.detected_env_var_label() {
+                    let (label, default_m) = match env_var {
+                        "GEMINI_API_KEY" | "GOOGLE_API_KEY" => {
+                            ("Gemini", AiSubtitleProvider::Gemini.default_model())
+                        }
+                        "GROQ_API_KEY" => ("Groq", AiSubtitleProvider::Groq.default_model()),
+                        "OPENROUTER_API_KEY" => {
+                            ("OpenRouter", AiSubtitleProvider::OpenRouter.default_model())
+                        }
+                        "DEEPSEEK_API_KEY" => ("DeepSeek", "deepseek-chat"),
+                        _ => (
+                            "OpenAI",
+                            AiSubtitleProvider::OpenAiCompatible.default_model(),
+                        ),
+                    };
+                    let model = if !model_override.is_empty() {
+                        model_override
+                    } else {
+                        default_m
+                    };
+                    format!("{label} · {model}")
+                } else {
+                    "Otomatik (Ollama / AI Anahtarı)".to_string()
+                }
+            }
+            provider => {
+                let model = if !model_override.is_empty() {
+                    model_override
+                } else {
+                    provider.default_model()
+                };
+                if model.is_empty() {
+                    provider.short_label_tr().to_string()
+                } else {
+                    format!("{} · {model}", provider.short_label_tr())
+                }
+            }
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sub_scale() -> f64 {
+    1.0
+}
+
+fn default_sub_pos() -> i64 {
+    95
+}
+
+fn default_streaming_server_url() -> String {
+    "http://127.0.0.1:11470".to_string()
+}
+
+/// Persistent AetherPlayer GPUI configuration (`%APPDATA%\aether-gpui\config.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme: ThemeId,
+    pub scale: UiScale,
+    pub stream_profile: StreamProfile,
+    pub preferred_lang: PreferredLang,
+    pub ui_lang: PreferredLang,
+    #[serde(default = "default_true")]
+    pub auto_play_failover: bool,
+    #[serde(default = "default_true")]
+    pub auto_load_sub: bool,
+    #[serde(default = "default_true")]
+    pub auto_translate_sub: bool,
+    pub dual_sub: bool,
+    #[serde(default = "default_true")]
+    pub auto_shader: bool,
+    #[serde(default = "default_true")]
+    pub xray_enabled: bool,
+    #[serde(default = "default_true")]
+    pub skip_intro_enabled: bool,
+    pub auto_skip_intro: bool,
+    pub sub_style: SubtitleStylePreset,
+    #[serde(default = "default_sub_scale")]
+    pub sub_scale: f64,
+    #[serde(default = "default_sub_pos")]
+    pub sub_pos: i64,
+    #[serde(default = "default_streaming_server_url")]
+    pub streaming_server_url: String,
+    #[serde(default = "default_true")]
+    pub hide_broken_addons: bool,
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
+    #[serde(default)]
+    pub last_stremio_sync: Option<DateTime<Utc>>,
+    #[serde(default = "default_true")]
+    pub auto_sync_stremio: bool,
+    #[serde(default = "default_true")]
+    pub auto_translate_tr: bool,
+    #[serde(default = "default_true")]
+    pub hover_trailer_preview: bool,
+    #[serde(default)]
+    pub hover_delay_mode: HoverDelayMode,
+    #[serde(default = "default_true")]
+    pub start_maximized: bool,
+    #[serde(default)]
+    pub has_debrid: bool,
+    #[serde(default)]
+    pub ai_sub: AiSubtitleConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeId::Fusion,
+            scale: UiScale::Standard,
+            stream_profile: StreamProfile::Balanced,
+            preferred_lang: PreferredLang::Tr,
+            ui_lang: PreferredLang::Tr,
+            auto_play_failover: true,
+            auto_load_sub: true,
+            auto_translate_sub: true,
+            dual_sub: false,
+            auto_shader: true,
+            xray_enabled: true,
+            skip_intro_enabled: true,
+            auto_skip_intro: false,
+            sub_style: SubtitleStylePreset::Netflix,
+            sub_scale: default_sub_scale(),
+            sub_pos: default_sub_pos(),
+            streaming_server_url: default_streaming_server_url(),
+            hide_broken_addons: true,
+            recent_searches: Vec::new(),
+            last_stremio_sync: None,
+            auto_sync_stremio: true,
+            auto_translate_tr: true,
+            hover_trailer_preview: true,
+            hover_delay_mode: HoverDelayMode::Balanced1200ms,
+            start_maximized: true,
+            has_debrid: false,
+            ai_sub: AiSubtitleConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Clamps numeric preferences to safe MPV / UI bounds.
+    pub fn sanitize(&mut self) {
+        self.ai_sub.sanitize();
+        if !self.sub_scale.is_finite() {
+            self.sub_scale = 1.0;
+        }
+        self.sub_scale = self.sub_scale.clamp(0.6, 2.0);
+        self.sub_pos = self.sub_pos.clamp(70, 100);
+        let trimmed = self.streaming_server_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://")) {
+            self.streaming_server_url = default_streaming_server_url();
+        } else {
+            self.streaming_server_url = trimmed.to_string();
+        }
+
+        let mut deduped: Vec<String> = Vec::with_capacity(self.recent_searches.len().min(MAX_RECENT_SEARCHES));
+        for raw in &self.recent_searches {
+            let clean = raw.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if !deduped.iter().any(|existing| existing.eq_ignore_ascii_case(clean)) {
+                deduped.push(clean.chars().take(80).collect());
+                if deduped.len() >= MAX_RECENT_SEARCHES {
+                    break;
+                }
+            }
+        }
+        self.recent_searches = deduped;
+    }
+
+    /// Prepends a query to `recent_searches` (deduplicated case-insensitively, capped at 10).
+    pub fn record_recent_search(&mut self, query: &str) {
+        let clean: String = query.trim().chars().take(80).collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.recent_searches
+            .retain(|existing| !existing.eq_ignore_ascii_case(&clean));
+        self.recent_searches.insert(0, clean);
+        self.recent_searches.truncate(MAX_RECENT_SEARCHES);
+    }
+
+    pub fn remove_recent_search(&mut self, query: &str) {
+        let clean = query.trim();
+        self.recent_searches
+            .retain(|existing| !existing.eq_ignore_ascii_case(clean));
+    }
+
+    pub fn clear_recent_searches(&mut self) {
+        self.recent_searches.clear();
+    }
+
+    pub fn mark_stremio_synced(&mut self) {
+        self.last_stremio_sync = Some(Utc::now());
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&config_file_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.sanitize();
+                    cfg
+                }
+                Err(_) => Self::default(),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&config_file_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+        let mut copy = self.clone();
+        copy.sanitize();
+        let json = serde_json::to_string_pretty(&copy)?;
+        fs::write(path, json)
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Content-aware automatic MPV shader profile selector:
+/// - Anime / Animation -> `ShaderProfile::Anime4kFast`
+/// - Native 4K / HDR / Dolby Vision -> `ShaderProfile::Off`
+/// - 1080p / 720p live-action -> `ShaderProfile::Cas`
+pub fn select_auto_shader_profile(
+    media_type: &str,
+    imdb_or_id: &str,
+    genres: &[String],
+    resolution: &str,
+    width: u32,
+    height: u32,
+    is_hdr: bool,
+    is_dv: bool,
+) -> ShaderProfile {
+    let mt = media_type.to_ascii_lowercase();
+    let id_lower = imdb_or_id.to_ascii_lowercase();
+    let is_anime = id_lower.starts_with("kitsu:")
+        || id_lower.starts_with("mal:")
+        || mt == "anime"
+        || genres.iter().any(|g| {
+            let gl = g.to_ascii_lowercase();
+            gl.contains("anime") || gl.contains("animation")
+        });
+
+    if is_anime {
+        return ShaderProfile::Anime4kFast;
+    }
+
+    let res = resolution.to_ascii_lowercase();
+    let is_4k = matches!(res.as_str(), "4k" | "2160p" | "uhd") || width >= 3000 || height >= 1600;
+    if is_4k || is_hdr || is_dv {
+        return ShaderProfile::Off;
+    }
+
+    ShaderProfile::Cas
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_and_sanitization() {
+        let dir = std::env::temp_dir().join(format!("aether-gpui-cfg-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+
+        let cfg = AppConfig {
+            theme: ThemeId::AppleGlass,
+            scale: UiScale::Large,
+            stream_profile: StreamProfile::Max4k,
+            preferred_lang: PreferredLang::En,
+            dual_sub: true,
+            sub_scale: 9.5,
+            sub_pos: 20,
+            streaming_server_url: "invalid-url".to_string(),
+            auto_translate_tr: false,
+            hover_trailer_preview: false,
+            hover_delay_mode: HoverDelayMode::ManualOnly,
+            start_maximized: false,
+            has_debrid: true,
+            ..Default::default()
+        };
+        cfg.save_to(&path).expect("save config");
+
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.theme, ThemeId::AppleGlass);
+        assert_eq!(loaded.scale, UiScale::Large);
+        assert_eq!(loaded.stream_profile, StreamProfile::Max4k);
+        assert_eq!(loaded.preferred_lang, PreferredLang::En);
+        assert!(loaded.dual_sub);
+        assert!(!loaded.auto_translate_tr);
+        assert!(!loaded.hover_trailer_preview);
+        assert_eq!(loaded.hover_delay_mode, HoverDelayMode::ManualOnly);
+        assert!(!loaded.start_maximized);
+        assert!(loaded.has_debrid);
+        assert!((loaded.sub_scale - 2.0).abs() < f64::EPSILON);
+        assert_eq!(loaded.sub_pos, 70);
+        assert_eq!(loaded.streaming_server_url, "http://127.0.0.1:11470");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_json_fills_defaults() {
+        let parsed: AppConfig = serde_json::from_str(r#"{"theme":"amoled"}"#).unwrap();
+        assert_eq!(parsed.theme, ThemeId::Amoled);
+        assert!(parsed.auto_play_failover);
+        assert!(parsed.auto_load_sub);
+        assert!(parsed.auto_translate_sub);
+        assert!(parsed.xray_enabled);
+        assert!(parsed.skip_intro_enabled);
+        assert!(parsed.auto_sync_stremio);
+        assert!(parsed.auto_translate_tr);
+        assert!(parsed.hover_trailer_preview);
+        assert_eq!(parsed.hover_delay_mode, HoverDelayMode::Balanced1200ms);
+        assert!(parsed.start_maximized);
+        assert!(AppConfig::default().start_maximized);
+        assert_eq!(
+            AppConfig::default().hover_delay_mode,
+            HoverDelayMode::Balanced1200ms
+        );
+        assert!(!parsed.has_debrid);
+        assert!(!AppConfig::default().has_debrid);
+        assert!(parsed.recent_searches.is_empty());
+        assert!(parsed.last_stremio_sync.is_none());
+        assert_eq!(parsed.scale, UiScale::Standard);
+    }
+
+    #[test]
+    fn hover_delay_mode_variants_and_serde() {
+        assert_eq!(HoverDelayMode::ALL.len(), 4);
+        assert_eq!(HoverDelayMode::Fast800ms.delay_ms(), Some(800));
+        assert_eq!(HoverDelayMode::Balanced1200ms.delay_ms(), Some(1150));
+        assert_eq!(HoverDelayMode::Slow1800ms.delay_ms(), Some(1750));
+        assert_eq!(HoverDelayMode::ManualOnly.delay_ms(), None);
+        assert_eq!(HoverDelayMode::default(), HoverDelayMode::Balanced1200ms);
+        for &mode in HoverDelayMode::ALL {
+            assert!(!mode.label_tr().is_empty());
+            assert!(!mode.short_label_tr().is_empty());
+            assert!(!mode.label_en().is_empty());
+            let encoded = serde_json::to_string(&mode).expect("serialize HoverDelayMode");
+            let decoded: HoverDelayMode =
+                serde_json::from_str(&encoded).expect("deserialize HoverDelayMode");
+            assert_eq!(decoded, mode);
+        }
+    }
+
+    #[test]
+    fn recent_searches_dedup_cap_and_sync_timestamp() {
+        let mut cfg = AppConfig::default();
+        for i in 1..=12 {
+            cfg.record_recent_search(&format!("Query {i}"));
+        }
+        assert_eq!(cfg.recent_searches.len(), MAX_RECENT_SEARCHES);
+        assert_eq!(cfg.recent_searches[0], "Query 12");
+        assert_eq!(cfg.recent_searches[9], "Query 3");
+
+        // Case-insensitive dedup moves existing query to front
+        cfg.record_recent_search("  query 5  ");
+        assert_eq!(cfg.recent_searches.len(), MAX_RECENT_SEARCHES);
+        assert_eq!(cfg.recent_searches[0], "query 5");
+
+        cfg.remove_recent_search("QUERY 5");
+        assert_eq!(cfg.recent_searches.len(), MAX_RECENT_SEARCHES - 1);
+        assert_ne!(cfg.recent_searches[0], "query 5");
+
+        cfg.mark_stremio_synced();
+        assert!(cfg.last_stremio_sync.is_some());
+
+        cfg.clear_recent_searches();
+        assert!(cfg.recent_searches.is_empty());
+    }
+
+    #[test]
+    fn auto_shader_classification() {
+        assert_eq!(
+            select_auto_shader_profile("series", "tt1", &["Animation".into()], "1080p", 1920, 1080, false, false),
+            ShaderProfile::Anime4kFast
+        );
+        assert_eq!(
+            select_auto_shader_profile("movie", "tt1", &["Sci-Fi".into()], "4k", 3840, 2160, true, false),
+            ShaderProfile::Off
+        );
+        assert_eq!(
+            select_auto_shader_profile("series", "tt1", &["Crime".into()], "1080p", 1920, 1080, false, false),
+            ShaderProfile::Cas
+        );
+    }
+
+    #[test]
+    fn ai_subtitle_config_defaults_clamping_and_serde() {
+        assert_eq!(AiSubtitleProvider::ALL.len(), 6);
+        assert_eq!(AiSubtitleProvider::default(), AiSubtitleProvider::Auto);
+        assert_eq!(AiSubtitleProvider::Ollama.default_model(), "qwen2.5:14b");
+        assert_eq!(AiSubtitleProvider::Ollama.default_base_url(), "http://127.0.0.1:11434");
+        assert_eq!(AiSubtitleProvider::Gemini.default_model(), "gemini-2.5-flash");
+        assert_eq!(AiSubtitleProvider::Groq.default_model(), "llama-3.3-70b-versatile");
+        assert_eq!(
+            AiSubtitleProvider::OpenRouter.default_model(),
+            "google/gemma-4-31b-it:free"
+        );
+        assert_eq!(AiSubtitleProvider::OpenAiCompatible.default_model(), "gpt-4o-mini");
+        assert_eq!(
+            AiSubtitleProvider::OpenAiCompatible.default_base_url(),
+            "https://api.openai.com/v1"
+        );
+        assert!(!AiSubtitleProvider::Ollama.needs_api_key());
+        assert!(AiSubtitleProvider::Gemini.needs_api_key());
+        assert!(AiSubtitleProvider::Groq.needs_api_key());
+        assert!(AiSubtitleProvider::OpenRouter.needs_api_key());
+        assert!(AiSubtitleProvider::OpenAiCompatible.needs_api_key());
+        assert!(AiSubtitleProvider::Gemini.env_var_names().contains(&"GEMINI_API_KEY"));
+
+        assert_eq!(AiSubtitleTone::ALL.len(), 3);
+        assert_eq!(AiSubtitleTone::default(), AiSubtitleTone::NaturalCinema);
+        for &tone in AiSubtitleTone::ALL {
+            assert!(!tone.label_tr().is_empty());
+            assert!(!tone.prompt_instruction().is_empty());
+        }
+
+        let mut cfg = AiSubtitleConfig {
+            provider: AiSubtitleProvider::Auto,
+            api_key: "  AIzaTestKey123  ".into(),
+            base_url: " http://127.0.0.1:11434/ ".into(),
+            model: "  gemini-2.5-flash  ".into(),
+            batch_size: 999,
+            context_window: 99,
+            tone: AiSubtitleTone::Casual,
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.api_key, "AIzaTestKey123");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:11434");
+        assert_eq!(cfg.model, "gemini-2.5-flash");
+        assert_eq!(cfg.batch_size, 60);
+        assert_eq!(cfg.context_window, 6);
+        assert!(cfg.has_explicit_or_env_key());
+        assert_eq!(cfg.effective_provider_badge(), "Gemini · gemini-2.5-flash");
+
+        // Legacy AppConfig JSON without ai_sub fills safe defaults
+        let legacy: AppConfig = serde_json::from_str(r#"{"theme":"fusion"}"#).unwrap();
+        assert_eq!(legacy.ai_sub.provider, AiSubtitleProvider::Auto);
+        assert_eq!(legacy.ai_sub.batch_size, 35);
+        assert_eq!(legacy.ai_sub.context_window, 3);
+        assert_eq!(legacy.ai_sub.tone, AiSubtitleTone::NaturalCinema);
+    }
+}

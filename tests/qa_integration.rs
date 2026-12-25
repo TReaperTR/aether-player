@@ -1,0 +1,5228 @@
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::os::raw::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[allow(dead_code, unused_imports)]
+fn tokio_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("qa tokio runtime")
+    })
+}
+
+#[allow(dead_code, unused_imports)]
+mod api {
+    #[path = "../../src/api/discover.rs"]
+    pub mod discover;
+    #[path = "../../src/api/stremio.rs"]
+    pub mod stremio;
+    #[path = "../../src/api/trailer.rs"]
+    pub mod trailer;
+    #[path = "../../src/api/reviews.rs"]
+    pub mod reviews;
+}
+
+#[allow(dead_code, unused_imports)]
+mod core {
+    #[path = "../../src/core/ai_subtitles.rs"]
+    pub mod ai_subtitles;
+    #[path = "../../src/core/config.rs"]
+    pub mod config;
+    #[path = "../../src/core/library.rs"]
+    pub mod library;
+    #[path = "../../src/core/stream_ranker.rs"]
+    pub mod stream_ranker;
+    #[path = "../../src/core/subtitles.rs"]
+    pub mod subtitles;
+    #[path = "../../src/core/translate.rs"]
+    pub mod translate;
+}
+
+#[allow(dead_code, unused_imports)]
+mod player {
+    #[path = "../../src/player/shaders.rs"]
+    pub mod shaders;
+    #[path = "../../src/player/server.rs"]
+    pub mod server;
+    #[path = "../../src/player/video_host.rs"]
+    pub mod video_host;
+    #[path = "../../src/player/render_ctx.rs"]
+    pub mod render_ctx;
+    #[path = "../../src/player/mpv_ffi.rs"]
+    pub mod mpv_ffi;
+    #[path = "../../src/player/preview_trailer.rs"]
+    pub mod preview_trailer;
+}
+
+#[allow(dead_code, unused_imports)]
+mod ui {
+    #[path = "../../src/ui/scroll.rs"]
+    pub mod scroll;
+}
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn is_disallowed_emoji_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x1F000..=0x1FFFF).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || cp == 0xFE0F
+        || (0x231A..=0x23FA).contains(&cp)
+}
+
+#[test]
+fn ui_and_app_contain_zero_unicode_emojis() {
+    let root = manifest_dir();
+    let cinema_player = root.join("src").join("ui").join("cinema_player.rs");
+    assert!(
+        cinema_player.is_file(),
+        "Expected full-window cinema player UI module at {}",
+        cinema_player.display()
+    );
+    let mut files = vec![root.join("src").join("app.rs")];
+    collect_rs_files(&root.join("src").join("ui"), &mut files);
+    assert!(
+        files.iter().any(|p| p == &cinema_player),
+        "src/ui/cinema_player.rs must be included in zero-emoji scan"
+    );
+    for rel in [
+        "src/ui/scroll.rs",
+        "src/ui/discover.rs",
+        "src/ui/search.rs",
+        "src/ui/home.rs",
+        "src/ui/library.rs",
+        "src/ui/shell.rs",
+        "src/ui/detail.rs",
+        "src/ui/addons_settings.rs",
+        "src/ui/preview_drawer.rs",
+        "src/ui/hover_stage.rs",
+        "src/ui/reviews.rs",
+    ] {
+        let p = root.join(rel);
+        assert!(
+            files.iter().any(|f| f == &p),
+            "{} must be included in zero-emoji scan",
+            rel
+        );
+    }
+    assert!(
+        files.len() >= 15,
+        "Expected at least 15 UI/app source files (including scroll.rs, hover_stage.rs, reviews.rs, preview_drawer.rs, discover.rs, search.rs, cinema_player.rs), found {}",
+        files.len()
+    );
+
+    let mut violations = Vec::new();
+    for file in files {
+        let content = fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {}", file.display(), e));
+        for (idx, line) in content.lines().enumerate() {
+            for ch in line.chars() {
+                if is_disallowed_emoji_char(ch) {
+                    violations.push(format!(
+                        "{}:{} contains disallowed emoji U+{:04X}: {}",
+                        file.display(),
+                        idx + 1,
+                        ch as u32,
+                        line.trim()
+                    ));
+                }
+            }
+            // Also block unicode escape sequences for astral/misc emoji ranges
+            for needle in ["\\u{1f", "\\u{1F", "\\u{26", "\\u{27", "\\u{fe0f", "\\u{FE0F"] {
+                if line.contains(needle) {
+                    violations.push(format!(
+                        "{}:{} contains disallowed emoji escape {}: {}",
+                        file.display(),
+                        idx + 1,
+                        needle,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Anti-slop UI emoji scan failed:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn all_five_themes_and_required_ui_modules_exist() {
+    let root = manifest_dir();
+    let required = [
+        "src/ui/theme.rs",
+        "src/ui/scroll.rs",
+        "src/ui/shell.rs",
+        "src/ui/home.rs",
+        "src/ui/discover.rs",
+        "src/ui/search.rs",
+        "src/ui/detail.rs",
+        "src/ui/library.rs",
+        "src/ui/preview_drawer.rs",
+        "src/ui/hover_stage.rs",
+        "src/ui/reviews.rs",
+        "src/ui/cinema_player.rs",
+        "src/ui/player_panel.rs",
+        "src/ui/addons_settings.rs",
+        "src/ui/command_palette.rs",
+        "src/api/discover.rs",
+        "src/api/trailer.rs",
+        "src/api/reviews.rs",
+        "src/core/ai_subtitles.rs",
+        "src/core/translate.rs",
+        "src/player/preview_trailer.rs",
+        "src/player/render_ctx.rs",
+        "src/player/shaders.rs",
+        "src/player/video_host.rs",
+        "assets/shaders/aether_cas_sharpen.glsl",
+        "assets/shaders/aether_cinema_clarity.glsl",
+        "assets/shaders/aether_anime_crisp.glsl",
+        "src/app.rs",
+    ];
+    for rel in required {
+        let p = root.join(rel);
+        assert!(p.exists(), "Missing required UI/player module: {}", p.display());
+    }
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).unwrap();
+    for token in [
+        "Route::Player",
+        "Route::Search",
+        "OpenDropdown",
+        "playing_trailer",
+        "play_trailer_for_meta",
+        "PreviewTrailerPlayer",
+        "tr_cache",
+        "reviews_cache",
+        "--demo-player",
+        "--search=",
+        "--preview=",
+        "--preview-tab=",
+        "--hover-preview=",
+        "--open-dropdown=",
+        "--trailer=",
+        "--scroll-y=",
+        "home_scroll",
+        "rail_scrolls",
+        "fetch_streams_progressive",
+        "library_visible_limit",
+        "fetch_title_reviews_raw",
+        "translate_reviews_priority",
+        "reset_addon_circuit_breaker",
+        "WindowBackgroundAppearance::Transparent",
+        "WindowBounds::Maximized",
+        "--windowed",
+        "--discover-theme=",
+        "--demo-ai-sub",
+        "prewarm_turkish_for_summaries",
+        "exceeds_hover_stillness_threshold",
+        "should_suppress_auto_hover",
+        "start_ai_translate_source",
+        "drop_image",
+    ] {
+        assert!(
+            app_src.contains(token),
+            "src/app.rs missing required token '{}'",
+            token
+        );
+    }
+
+    let hover_src = fs::read_to_string(root.join("src/ui/hover_stage.rs")).unwrap();
+    assert!(
+        hover_src.contains("Sayfaya Git") && hover_src.contains("render_reviews_list"),
+        "src/ui/hover_stage.rs must expose Detail-first 'Sayfaya Git' CTA and embedded reviews"
+    );
+    let preview_src = fs::read_to_string(root.join("src/ui/preview_drawer.rs")).unwrap();
+    assert!(
+        preview_src.contains("Sayfaya Git"),
+        "src/ui/preview_drawer.rs must expose Detail-first 'Sayfaya Git' CTA"
+    );
+    let home_src = fs::read_to_string(root.join("src/ui/home.rs")).unwrap();
+    assert!(
+        home_src.contains("İncele") && home_src.contains("render_horizontal_scroll_rail"),
+        "src/ui/home.rs must use Detail-first Hero CTA and smooth horizontal scroll rails"
+    );
+
+    let theme_src = fs::read_to_string(root.join("src/ui/theme.rs")).unwrap();
+    for token in ["Fusion", "Netflix", "Prime", "AppleGlass", "Amoled"] {
+        assert!(
+            theme_src.contains(token),
+            "src/ui/theme.rs missing theme variant {}",
+            token
+        );
+    }
+
+    let shell_src = fs::read_to_string(root.join("src/ui/shell.rs")).unwrap();
+    for nav_label in ["Ana Sayfa", "Keşfet", "Kütüphane", "Eklentiler", "Ayarlar"] {
+        assert!(
+            shell_src.contains(nav_label),
+            "src/ui/shell.rs missing navigation item '{}'",
+            nav_label
+        );
+    }
+}
+
+#[test]
+fn backup_module_never_leaks_auth_credentials() {
+    let root = manifest_dir();
+    let lib_src = fs::read_to_string(root.join("src/core/library.rs")).unwrap();
+    assert!(
+        lib_src.contains("export_backup_json") && lib_src.contains("import_backup_json"),
+        "Backup export/import functions missing from src/core/library.rs"
+    );
+    // Ensure backup struct does not contain auth_key or password fields
+    let backup_section = lib_src
+        .find("pub struct AetherBackup")
+        .map(|i| &lib_src[i..(i + 600).min(lib_src.len())])
+        .unwrap_or("");
+    assert!(
+        !backup_section.contains("auth_key") && !backup_section.contains("password"),
+        "Backup struct must never serialize auth_key or password"
+    );
+}
+
+fn find_libmpv_dll() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AETHER_LIBMPV_PATH") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data).join("Programs");
+        for rel in [
+            "stremio-enhanced\\libmpv-2.dll",
+            "Stremio\\libmpv-2.dll",
+            "mpv\\libmpv-2.dll",
+        ] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn live_libmpv_dll_ffi_init_and_version_query() {
+    let dll_path = find_libmpv_dll().expect(
+        "libmpv-2.dll must be present on this Windows machine (stremio-enhanced or Stremio install)",
+    );
+
+    type MpvCreateFn = unsafe extern "C" fn() -> *mut c_void;
+    type MpvSetOptionStringFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+    type MpvInitializeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type MpvGetPropertyStringFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+    type MpvFreeFn = unsafe extern "C" fn(*mut c_void);
+    type MpvTerminateDestroyFn = unsafe extern "C" fn(*mut c_void);
+
+    unsafe {
+        let lib = libloading::Library::new(&dll_path)
+            .unwrap_or_else(|e| panic!("Failed to load {}: {}", dll_path.display(), e));
+
+        let mpv_create: libloading::Symbol<MpvCreateFn> =
+            lib.get(b"mpv_create\0").expect("missing mpv_create");
+        let mpv_set_option_string: libloading::Symbol<MpvSetOptionStringFn> = lib
+            .get(b"mpv_set_option_string\0")
+            .expect("missing mpv_set_option_string");
+        let mpv_initialize: libloading::Symbol<MpvInitializeFn> =
+            lib.get(b"mpv_initialize\0").expect("missing mpv_initialize");
+        let mpv_get_property_string: libloading::Symbol<MpvGetPropertyStringFn> = lib
+            .get(b"mpv_get_property_string\0")
+            .expect("missing mpv_get_property_string");
+        let mpv_free: libloading::Symbol<MpvFreeFn> =
+            lib.get(b"mpv_free\0").expect("missing mpv_free");
+        let mpv_terminate_destroy: libloading::Symbol<MpvTerminateDestroyFn> = lib
+            .get(b"mpv_terminate_destroy\0")
+            .expect("missing mpv_terminate_destroy");
+
+        // Verify additional required exports exist
+        for sym in [
+            &b"mpv_command\0"[..],
+            &b"mpv_command_async\0"[..],
+            &b"mpv_set_property_string\0"[..],
+            &b"mpv_get_property\0"[..],
+            &b"mpv_observe_property\0"[..],
+            &b"mpv_wait_event\0"[..],
+        ] {
+            let _: libloading::Symbol<*const c_void> = lib
+                .get(sym)
+                .unwrap_or_else(|e| panic!("Missing required libmpv export {:?}: {}", sym, e));
+        }
+
+        let handle = mpv_create();
+        assert!(!handle.is_null(), "mpv_create returned null");
+
+        for (k, v) in [("vo", "null"), ("ao", "null"), ("vid", "no"), ("config", "no")] {
+            let ck = CString::new(k).unwrap();
+            let cv = CString::new(v).unwrap();
+            let rc = mpv_set_option_string(handle, ck.as_ptr(), cv.as_ptr());
+            assert!(rc >= 0, "mpv_set_option_string({}={}) failed: {}", k, v, rc);
+        }
+
+        let init_rc = mpv_initialize(handle);
+        assert!(init_rc >= 0, "mpv_initialize failed with code {}", init_rc);
+
+        let prop = CString::new("mpv-version").unwrap();
+        let ver_ptr = mpv_get_property_string(handle, prop.as_ptr());
+        assert!(!ver_ptr.is_null(), "mpv-version returned null");
+        let version = CStr::from_ptr(ver_ptr).to_string_lossy().into_owned();
+        mpv_free(ver_ptr as *mut c_void);
+
+        mpv_terminate_destroy(handle);
+
+        assert!(
+            version.to_ascii_lowercase().contains("mpv"),
+            "Unexpected mpv-version string: {}",
+            version
+        );
+    }
+}
+
+#[test]
+fn native_gpui_d3d11_binary_smoke_test() {
+    let exe = env!("CARGO_BIN_EXE_aether-gpui");
+    let start = Instant::now();
+    let output = Command::new(exe)
+        .arg("--smoke-test")
+        .output()
+        .unwrap_or_else(|e| panic!("Failed to launch {}: {}", exe, e));
+    let elapsed = start.elapsed();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "aether-gpui --smoke-test failed (status={:?}):\nSTDOUT: {}\nSTDERR: {}",
+        output.status.code(),
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("GPUI_SMOKE_OK"),
+        "Expected GPUI_SMOKE_OK marker in stdout, got:\nSTDOUT: {}\nSTDERR: {}",
+        stdout,
+        stderr
+    );
+    assert!(
+        elapsed.as_secs() < 15,
+        "Smoke test took too long ({:?}) — possible startup hang",
+        elapsed
+    );
+}
+
+#[cfg(target_os = "windows")]
+mod win32_window_probe {
+    use std::ffi::{c_char, c_int, c_void};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> c_int,
+            lparam: isize,
+        ) -> c_int;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> c_int;
+        fn GetClassNameA(hwnd: *mut c_void, lp_class_name: *mut c_char, n_max_count: c_int) -> c_int;
+        fn FindWindowA(lp_class_name: *const c_char, lp_window_name: *const c_char) -> *mut c_void;
+    }
+
+    struct EnumAcc {
+        target_pid: u32,
+        visible_count: usize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: *mut c_void, lparam: isize) -> c_int {
+        let acc = &mut *(lparam as *mut EnumAcc);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == acc.target_pid && IsWindowVisible(hwnd) != 0 {
+            let mut class_buf = [0u8; 64];
+            let n = GetClassNameA(
+                hwnd,
+                class_buf.as_mut_ptr() as *mut c_char,
+                class_buf.len() as c_int,
+            );
+            let cls = if n > 0 {
+                std::str::from_utf8(&class_buf[..n as usize]).unwrap_or("")
+            } else {
+                ""
+            };
+            // Ignore intentional borderless AetherVideoHost windows created by parallel GPU tests
+            if cls != "AetherVideoHost" {
+                acc.visible_count += 1;
+            }
+        }
+        1
+    }
+
+    pub fn count_visible_windows_for_pid(target_pid: u32) -> usize {
+        let mut acc = EnumAcc {
+            target_pid,
+            visible_count: 0,
+        };
+        unsafe {
+            EnumWindows(enum_cb, (&mut acc as *mut EnumAcc) as isize);
+        }
+        acc.visible_count
+    }
+
+    pub fn count_visible_windows_for_current_process() -> usize {
+        count_visible_windows_for_pid(unsafe { GetCurrentProcessId() })
+    }
+
+    pub fn has_external_mpv_window() -> bool {
+        unsafe { !FindWindowA(b"mpv\0".as_ptr() as *const c_char, std::ptr::null()).is_null() }
+    }
+}
+
+#[repr(C)]
+struct MpvRenderParam {
+    param_type: c_int,
+    data: *mut c_void,
+}
+
+struct QaRenderWake {
+    pending: Mutex<bool>,
+    cvar: Condvar,
+    seen_callback: AtomicBool,
+}
+
+unsafe extern "C" fn qa_mpv_update_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let wake = &*(ctx as *const QaRenderWake);
+    wake.seen_callback.store(true, Ordering::Release);
+    if let Ok(mut pending) = wake.pending.lock() {
+        *pending = true;
+        wake.cvar.notify_one();
+    }
+}
+
+static QA_MPV_WINDOW_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn embedded_mpv_render_context_65_frames_exact_bgra_and_zero_external_window() {
+    let _guard = QA_MPV_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dll_path = find_libmpv_dll().expect(
+        "libmpv-2.dll must be present on this Windows machine for embedded render_context QA",
+    );
+
+    const MPV_RENDER_PARAM_INVALID: c_int = 0;
+    const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+    const MPV_RENDER_PARAM_ADVANCED_CONTROL: c_int = 10;
+    const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+    const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
+    const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
+    const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
+    const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+    const MPV_RENDER_UPDATE_FRAME: u64 = 1 << 0;
+
+    type MpvCreateFn = unsafe extern "C" fn() -> *mut c_void;
+    type MpvSetOptionStringFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+    type MpvInitializeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type MpvCommandFn = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+    type MpvTerminateDestroyFn = unsafe extern "C" fn(*mut c_void);
+    type MpvRenderContextCreateFn = unsafe extern "C" fn(
+        *mut *mut c_void,
+        *mut c_void,
+        *const MpvRenderParam,
+    ) -> c_int;
+    type MpvRenderContextSetUpdateCbFn = unsafe extern "C" fn(
+        *mut c_void,
+        Option<unsafe extern "C" fn(*mut c_void)>,
+        *mut c_void,
+    );
+    type MpvRenderContextUpdateFn = unsafe extern "C" fn(*mut c_void) -> u64;
+    type MpvRenderContextRenderFn =
+        unsafe extern "C" fn(*mut c_void, *const MpvRenderParam) -> c_int;
+    type MpvRenderContextReportSwapFn = unsafe extern "C" fn(*mut c_void);
+    type MpvRenderContextFreeFn = unsafe extern "C" fn(*mut c_void);
+
+    unsafe {
+        let lib = libloading::Library::new(&dll_path)
+            .unwrap_or_else(|e| panic!("Failed to load {}: {}", dll_path.display(), e));
+
+        let mpv_create: libloading::Symbol<MpvCreateFn> =
+            lib.get(b"mpv_create\0").expect("missing mpv_create");
+        let mpv_set_option_string: libloading::Symbol<MpvSetOptionStringFn> = lib
+            .get(b"mpv_set_option_string\0")
+            .expect("missing mpv_set_option_string");
+        let mpv_initialize: libloading::Symbol<MpvInitializeFn> =
+            lib.get(b"mpv_initialize\0").expect("missing mpv_initialize");
+        let mpv_command: libloading::Symbol<MpvCommandFn> =
+            lib.get(b"mpv_command\0").expect("missing mpv_command");
+        let mpv_terminate_destroy: libloading::Symbol<MpvTerminateDestroyFn> = lib
+            .get(b"mpv_terminate_destroy\0")
+            .expect("missing mpv_terminate_destroy");
+
+        let mpv_render_context_create: libloading::Symbol<MpvRenderContextCreateFn> = lib
+            .get(b"mpv_render_context_create\0")
+            .expect("missing mpv_render_context_create");
+        let mpv_render_context_set_update_callback: libloading::Symbol<
+            MpvRenderContextSetUpdateCbFn,
+        > = lib
+            .get(b"mpv_render_context_set_update_callback\0")
+            .expect("missing mpv_render_context_set_update_callback");
+        let mpv_render_context_update: libloading::Symbol<MpvRenderContextUpdateFn> = lib
+            .get(b"mpv_render_context_update\0")
+            .expect("missing mpv_render_context_update");
+        let mpv_render_context_render: libloading::Symbol<MpvRenderContextRenderFn> = lib
+            .get(b"mpv_render_context_render\0")
+            .expect("missing mpv_render_context_render");
+        let mpv_render_context_report_swap: libloading::Symbol<MpvRenderContextReportSwapFn> = lib
+            .get(b"mpv_render_context_report_swap\0")
+            .expect("missing mpv_render_context_report_swap");
+        let mpv_render_context_free: libloading::Symbol<MpvRenderContextFreeFn> = lib
+            .get(b"mpv_render_context_free\0")
+            .expect("missing mpv_render_context_free");
+
+        let handle = mpv_create();
+        assert!(!handle.is_null(), "mpv_create returned null");
+
+        for (k, v) in [
+            ("vo", "libmpv"),
+            ("hwdec", "auto-copy"),
+            ("vid", "auto"),
+            ("ao", "null"),
+            ("force-window", "no"),
+            ("osc", "no"),
+            ("osd-bar", "no"),
+            ("keep-open", "yes"),
+            ("config", "no"),
+        ] {
+            let ck = CString::new(k).unwrap();
+            let cv = CString::new(v).unwrap();
+            let rc = mpv_set_option_string(handle, ck.as_ptr(), cv.as_ptr());
+            assert!(
+                rc >= 0,
+                "mpv_set_option_string({}={}) failed: {}",
+                k,
+                v,
+                rc
+            );
+        }
+
+        let init_rc = mpv_initialize(handle);
+        assert!(init_rc >= 0, "mpv_initialize(vo=libmpv) failed: {}", init_rc);
+
+        let mut rctx: *mut c_void = std::ptr::null_mut();
+        let mut adv_control: c_int = 1;
+        let create_params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_API_TYPE,
+                data: b"sw\0".as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_ADVANCED_CONTROL,
+                data: &mut adv_control as *mut c_int as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let rc = mpv_render_context_create(&mut rctx, handle, create_params.as_ptr());
+        assert!(
+            rc >= 0 && !rctx.is_null(),
+            "mpv_render_context_create(sw) failed: {}",
+            rc
+        );
+
+        let wake = Arc::new(QaRenderWake {
+            pending: Mutex::new(false),
+            cvar: Condvar::new(),
+            seen_callback: AtomicBool::new(false),
+        });
+        let cb_ptr = Arc::into_raw(Arc::clone(&wake));
+        mpv_render_context_set_update_callback(rctx, Some(qa_mpv_update_cb), cb_ptr as *mut c_void);
+
+        let render_bgra = |w: u32, h: u32| -> Vec<u8> {
+            let stride = (w as usize) * 4;
+            let mut buf = vec![0u8; stride * (h as usize)];
+            let mut size_param: [c_int; 2] = [w as c_int, h as c_int];
+            let mut stride_param: usize = stride;
+            let mut block_param: c_int = 0;
+            let params = [
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_SIZE,
+                    data: size_param.as_mut_ptr() as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_FORMAT,
+                    data: b"bgra\0".as_ptr() as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_STRIDE,
+                    data: &mut stride_param as *mut usize as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_POINTER,
+                    data: buf.as_mut_ptr() as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: &mut block_param as *mut c_int as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: std::ptr::null_mut(),
+                },
+            ];
+            let rrc = mpv_render_context_render(rctx, params.as_ptr());
+            assert!(
+                rrc >= 0,
+                "mpv_render_context_render({}x{}) failed: {}",
+                w,
+                h,
+                rrc
+            );
+            mpv_render_context_report_swap(rctx);
+            buf
+        };
+
+        let load_cmd = |url: &str| {
+            let c_cmd = CString::new("loadfile").unwrap();
+            let c_url = CString::new(url).unwrap();
+            let args = [c_cmd.as_ptr(), c_url.as_ptr(), std::ptr::null()];
+            let crc = mpv_command(handle, args.as_ptr());
+            assert!(crc >= 0, "loadfile({}) failed: {}", url, crc);
+        };
+
+        // Step 1: Verify exact BGRA color channel ordering on #FF2040 (R=255, G=32, B=64)
+        load_cmd("av://lavfi:color=c=0xFF2040:s=320x180:r=60:d=5");
+        let color_deadline = Instant::now() + Duration::from_secs(5);
+        let mut color_verified = false;
+        while Instant::now() < color_deadline {
+            {
+                let mut guard = wake.pending.lock().unwrap();
+                if !*guard {
+                    let (g, _) = wake
+                        .cvar
+                        .wait_timeout(guard, Duration::from_millis(50))
+                        .unwrap();
+                    guard = g;
+                }
+                *guard = false;
+            }
+            let flags = mpv_render_context_update(rctx);
+            if (flags & MPV_RENDER_UPDATE_FRAME) != 0 {
+                let buf = render_bgra(640, 360);
+                let center = ((180 * 640) + 320) * 4;
+                let (b, g, r, a) = (
+                    buf[center],
+                    buf[center + 1],
+                    buf[center + 2],
+                    buf[center + 3],
+                );
+                if a == 255 {
+                    assert!(
+                        r >= 245 && g <= 42 && (54..=74).contains(&b),
+                        "BGRA channel order mismatch for #FF2040 (possible R/B swap!): got B={b} G={g} R={r} A={a}"
+                    );
+                    color_verified = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            color_verified,
+            "Timed out waiting for opaque BGRA color frame from mpv_render_context"
+        );
+        assert!(
+            wake.seen_callback.load(Ordering::Acquire),
+            "mpv_render_context_set_update_callback was never invoked"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                win32_window_probe::count_visible_windows_for_current_process(),
+                0,
+                "Embedded vo=libmpv MUST spawn ZERO visible OS windows!"
+            );
+            assert!(
+                !win32_window_probe::has_external_mpv_window(),
+                "External 'mpv' OS popup window must NOT exist!"
+            );
+        }
+
+        // Step 2: Stress 65+ rapid BGRA frames on live 60fps testsrc2 with mid-stream resize
+        load_cmd("av://lavfi:testsrc2=size=640x360:rate=60:duration=10");
+        let stress_deadline = Instant::now() + Duration::from_secs(8);
+        let mut rendered_frames = 0usize;
+        let mut opaque_frames = 0usize;
+        while rendered_frames < 65 && Instant::now() < stress_deadline {
+            {
+                let mut guard = wake.pending.lock().unwrap();
+                if !*guard {
+                    let (g, _) = wake
+                        .cvar
+                        .wait_timeout(guard, Duration::from_millis(25))
+                        .unwrap();
+                    guard = g;
+                }
+                *guard = false;
+            }
+            let _ = mpv_render_context_update(rctx);
+            let (w, h) = if (25..45).contains(&rendered_frames) {
+                (800u32, 448u32)
+            } else {
+                (640u32, 360u32)
+            };
+            let buf = render_bgra(w, h);
+            assert_eq!(buf.len(), (w as usize) * (h as usize) * 4);
+            let center = (((h as usize) / 2) * (w as usize) + ((w as usize) / 2)) * 4;
+            if buf[center + 3] == 255 {
+                opaque_frames += 1;
+            }
+            rendered_frames += 1;
+        }
+        assert!(
+            rendered_frames >= 65,
+            "Expected at least 65 rapid mpv_render_context frames, got {}",
+            rendered_frames
+        );
+        assert!(
+            opaque_frames >= 40,
+            "Expected >= 40 opaque live frames across 65 rapid renders, got {}",
+            opaque_frames
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                win32_window_probe::count_visible_windows_for_current_process(),
+                0,
+                "Embedded vo=libmpv spawned a stray visible OS window during 65-frame stress!"
+            );
+            assert!(
+                !win32_window_probe::has_external_mpv_window(),
+                "External 'mpv' OS window appeared during 65-frame stress!"
+            );
+        }
+
+        // Step 3: Clean deterministic teardown (detach callback -> free render_ctx BEFORE terminate_destroy)
+        mpv_render_context_set_update_callback(rctx, None, std::ptr::null_mut());
+        mpv_render_context_free(rctx);
+        drop(Arc::from_raw(cb_ptr));
+        mpv_terminate_destroy(handle);
+    }
+}
+
+#[test]
+fn stremio_datastore_get_library_parity_and_datastore_put_serialization() {
+    use api::stremio::{
+        build_datastore_put_payload, format_stremio_episode_tag, parse_cloud_library_response,
+        parse_stremio_video_id,
+    };
+    use core::library::{
+        LibraryFilter, LibraryFilterTab, LibrarySort, LibraryStore, WatchStatus,
+    };
+    use serde_json::json;
+
+    // Verify Stremio video_id parsing -> S4 E8
+    assert_eq!(parse_stremio_video_id("tt16358384:4:8"), Some((4, 8)));
+    assert_eq!(format_stremio_episode_tag(4, 8), "S4 E8");
+    assert_eq!(parse_stremio_video_id("tt15239678"), None);
+
+    // Seed an existing store containing:
+    // - one previously synced Stremio item that will be marked removed:true, temp:false (must be cleaned up)
+    // - one previously synced Stremio item with local rating/favorite that will be removed from cloud (must preserve local metadata)
+    let mut store = LibraryStore::default();
+    let initial_payload = json!({
+        "result": [
+            {
+                "_id": "tt0111161",
+                "name": "The Shawshank Redemption",
+                "type": "movie",
+                "removed": false,
+                "temp": false,
+                "_ctime": "2025-01-01T10:00:00Z",
+                "_mtime": "2025-02-01T10:00:00Z",
+                "state": {
+                    "lastWatched": "2025-02-01T10:00:00Z",
+                    "timeOffset": 0,
+                    "duration": 8520000,
+                    "timesWatched": 0,
+                    "flaggedWatched": 0
+                }
+            },
+            {
+                "_id": "tt0068646",
+                "name": "The Godfather",
+                "type": "movie",
+                "removed": false,
+                "temp": false,
+                "_ctime": "2025-01-02T10:00:00Z",
+                "_mtime": "2025-02-02T10:00:00Z",
+                "state": {
+                    "timeOffset": 0,
+                    "duration": 10500000,
+                    "timesWatched": 1,
+                    "flaggedWatched": 1
+                }
+            }
+        ]
+    });
+    let initial_cloud =
+        parse_cloud_library_response(&initial_payload).expect("parse initial cloud library");
+    assert_eq!(initial_cloud.len(), 2);
+    store.merge_cloud_items(&initial_cloud);
+    // Attach local-only rating/favorite to The Godfather
+    store.set_rating("tt0068646", "movie", "The Godfather", Some(10));
+    store.toggle_favorite("tt0068646", "movie", "The Godfather", None, None);
+
+    // Now simulate full Stremio datastoreGet sync covering every parity edge case:
+    let datastore_get_json = json!({
+        "result": [
+            {
+                "_id": "tt16358384",
+                "name": "Tulsa King",
+                "type": "series",
+                "poster": "https://images.metahub.space/poster/medium/tt16358384/img",
+                "posterShape": "poster",
+                "removed": false,
+                "temp": false,
+                "_ctime": "2026-06-01T12:00:00Z",
+                "_mtime": "2026-12-20T21:00:00Z",
+                "state": {
+                    "lastWatched": "2026-12-20T21:00:00Z",
+                    "timeOffset": 1245000,
+                    "duration": 2520000,
+                    "timeWatched": 1245000,
+                    "overallTimeWatched": 18000000,
+                    "timesWatched": 0,
+                    "flaggedWatched": 0,
+                    "video_id": "tt16358384:4:8",
+                    "watched": "tt16358384:4:7:eJxjYGBgAAAABAAB",
+                    "noNotif": false
+                }
+            },
+            {
+                "_id": "tt15239678",
+                "name": "Dune: Part Two",
+                "type": "movie",
+                "posterShape": "poster",
+                "removed": true,
+                "temp": true,
+                "_ctime": "2026-12-22T18:00:00Z",
+                "_mtime": "2026-12-22T18:30:00Z",
+                "state": {
+                    "lastWatched": "2026-12-22T18:30:00Z",
+                    "timeOffset": 1800000,
+                    "duration": 9974000,
+                    "timeWatched": 1800000,
+                    "overallTimeWatched": 1800000,
+                    "timesWatched": 0,
+                    "flaggedWatched": 0,
+                    "video_id": "tt15239678",
+                    "noNotif": false
+                }
+            },
+            {
+                "_id": "tt0816692",
+                "name": "Interstellar",
+                "type": "movie",
+                "removed": false,
+                "temp": false,
+                "ctime": "2026-10-10T09:00:00Z",
+                "mtime": "2026-12-10T19:00:00Z",
+                "state": {
+                    "lastWatched": "2026-12-10T19:00:00Z",
+                    "timeOffset": 0,
+                    "duration": 10140000,
+                    "timesWatched": 1,
+                    "flaggedWatched": 1
+                }
+            },
+            {
+                "_id": "tt0111161",
+                "name": "The Shawshank Redemption",
+                "type": "movie",
+                "removed": true,
+                "temp": false,
+                "_ctime": "2025-01-01T10:00:00Z",
+                "_mtime": "2026-12-21T00:00:00Z",
+                "state": {
+                    "timeOffset": 0,
+                    "duration": 8520000,
+                    "timesWatched": 0,
+                    "flaggedWatched": 0
+                }
+            },
+            {
+                "_id": "tt0068646",
+                "name": "The Godfather",
+                "type": "movie",
+                "removed": true,
+                "temp": false,
+                "_ctime": "2025-01-02T10:00:00Z",
+                "_mtime": "2026-12-21T00:00:00Z",
+                "state": {
+                    "timeOffset": 0,
+                    "duration": 10500000,
+                    "timesWatched": 1,
+                    "flaggedWatched": 1
+                }
+            }
+        ]
+    });
+
+    let parsed =
+        parse_cloud_library_response(&datastore_get_json).expect("parse datastoreGet payload");
+    assert_eq!(parsed.len(), 5, "all 5 datastoreGet records must parse");
+
+    let stats = store.merge_cloud_items(&parsed);
+    assert!(stats.library_items >= 2, "expected saved library items");
+    assert!(
+        stats.continue_watching_items >= 1,
+        "expected temp Continue Watching items"
+    );
+    assert!(
+        stats.removed >= 1,
+        "expected removed:true stale synced item cleanup"
+    );
+
+    // 1. Tulsa King: in Stremio library, S4 E8 parsed, watched bitfield & resume preserved
+    let tulsa = store
+        .get("tt16358384")
+        .expect("Tulsa King must be synced into LibraryStore");
+    assert!(tulsa.in_stremio_library);
+    assert!(!tulsa.stremio_temp);
+    assert_eq!(tulsa.last_season, Some(4));
+    assert_eq!(tulsa.last_episode_num, Some(8));
+    assert_eq!(tulsa.last_episode.as_deref(), Some("S4 E8"));
+    assert_eq!(tulsa.stremio_video_id.as_deref(), Some("tt16358384:4:8"));
+    assert_eq!(
+        tulsa.stremio_watched_bitfield.as_deref(),
+        Some("tt16358384:4:7:eJxjYGBgAAAABAAB")
+    );
+    assert!((tulsa.resume_position_sec - 1245.0).abs() < 0.5);
+    assert_eq!(tulsa.status, Some(WatchStatus::Watching));
+
+    // 2. Dune: Part Two (`removed: true, temp: true` with timeOffset > 0):
+    //    NOT dropped, appears in ContinueWatching, NOT in StremioLibrary!
+    let dune = store
+        .get("tt15239678")
+        .expect("temp Continue Watching entry must NOT be dropped");
+    assert!(!dune.in_stremio_library);
+    assert!(dune.stremio_temp);
+    assert!(dune.is_continue_watching());
+
+    let stremio_lib = store.list(&LibraryFilter {
+        tab: LibraryFilterTab::StremioLibrary,
+        sort: LibrarySort::LastWatchedDesc,
+        ..Default::default()
+    });
+    let stremio_ids: Vec<&str> = stremio_lib.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        stremio_ids,
+        vec!["tt16358384", "tt0816692"],
+        "StremioLibrary must contain only !removed && !temp items sorted by lastWatched DESC"
+    );
+
+    let cw_list = store.list(&LibraryFilter {
+        tab: LibraryFilterTab::ContinueWatching,
+        sort: LibrarySort::LastWatchedDesc,
+        ..Default::default()
+    });
+    let cw_ids: Vec<&str> = cw_list.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        cw_ids,
+        vec!["tt15239678", "tt16358384"],
+        "ContinueWatching must include temp Dune (Dec 22) ahead of Tulsa King (Dec 20)"
+    );
+
+    // 3. Stale removed:true without local metadata was removed; Godfather kept local metadata
+    assert!(
+        store.get("tt0111161").is_none(),
+        "stale synced item with removed:true and no local metadata must be removed"
+    );
+    let godfather = store
+        .get("tt0068646")
+        .expect("item with local rating/favorite must survive cloud removal");
+    assert!(!godfather.in_stremio_library);
+    assert!(godfather.favorite);
+    assert_eq!(godfather.rating, Some(10));
+
+    // 4. AddedDesc sort matches Stremio _ctime order (Interstellar Oct 2026 > Tulsa King Jun 2026)
+    let by_added = store.list(&LibraryFilter {
+        tab: LibraryFilterTab::StremioLibrary,
+        sort: LibrarySort::AddedDesc,
+        ..Default::default()
+    });
+    let added_ids: Vec<&str> = by_added.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(added_ids, vec!["tt0816692", "tt16358384"]);
+
+    // 5. Two-way datastorePut serialization fidelity
+    let put_item = tulsa.to_cloud_put_item(false);
+    let put_payload = build_datastore_put_payload("test-auth-key-123", &[put_item]);
+    assert_eq!(put_payload["type"], "DatastorePut");
+    assert_eq!(put_payload["authKey"], "test-auth-key-123");
+    assert_eq!(put_payload["collection"], "libraryItem");
+    let ch0 = &put_payload["changes"][0];
+    assert_eq!(ch0["_id"], "tt16358384");
+    assert_eq!(ch0["name"], "Tulsa King");
+    assert_eq!(ch0["type"], "series");
+    assert_eq!(ch0["removed"], false);
+    assert_eq!(ch0["temp"], false);
+    assert_eq!(ch0["posterShape"], "poster");
+    assert!(ch0["_ctime"].as_str().is_some(), "_ctime must serialize");
+    assert!(ch0["_mtime"].as_str().is_some(), "_mtime must serialize");
+    assert_eq!(ch0["state"]["video_id"], "tt16358384:4:8");
+    assert_eq!(ch0["state"]["timeOffset"], 1245000);
+    assert_eq!(ch0["state"]["duration"], 2520000);
+    assert_eq!(ch0["state"]["watched"], "tt16358384:4:7:eJxjYGBgAAAABAAB");
+}
+
+#[test]
+fn addon_manifest_catalogs_and_multi_filter_discovery_with_random_pick() {
+    use api::stremio::{
+        filter_and_sort_metas, parse_manifest_to_addon, pick_random_recommendation,
+        DiscoverFilter, DiscoverSort, DiscoverYearRange, MetaSummary, StremioSession,
+    };
+    use serde_json::json;
+
+    // 1. Parse third-party catalog addon manifest with browsable + search-only catalogs
+    let manifest = json!({
+        "id": "org.aether.cybercatalog",
+        "name": "CyberCatalog",
+        "version": "1.2.0",
+        "description": "Curated Sci-Fi & Cinema lists",
+        "resources": ["catalog", "meta"],
+        "types": ["movie", "series"],
+        "catalogs": [
+            {
+                "id": "cyber_top",
+                "type": "movie",
+                "name": "Cyber Top Movies",
+                "extra": [
+                    { "name": "genre", "options": ["Sci-Fi", "Thriller", "Drama"] },
+                    { "name": "skip" }
+                ]
+            },
+            {
+                "id": "cyber_search_only",
+                "type": "movie",
+                "name": "Search Only",
+                "extra": [
+                    { "name": "search", "isRequired": true }
+                ]
+            },
+            {
+                "id": "cyber_series",
+                "type": "series",
+                "name": "Cyber Series",
+                "extra": [
+                    { "name": "search" },
+                    { "name": "skip" }
+                ]
+            }
+        ]
+    });
+
+    let addon = parse_manifest_to_addon(
+        &manifest,
+        "https://cyber.example.com/manifest.json",
+        false,
+    )
+    .expect("manifest.catalogs must parse");
+    assert_eq!(addon.catalogs.len(), 3);
+    assert!(addon.supports_catalog());
+    assert!(addon.supports_search_catalog());
+
+    let browsable = addon.browsable_catalogs();
+    assert_eq!(
+        browsable.len(),
+        2,
+        "search-only required-extra catalog must be excluded from browsable catalogs"
+    );
+    assert_eq!(browsable[0].id, "cyber_top");
+    assert_eq!(browsable[0].genres, vec!["Sci-Fi", "Thriller", "Drama"]);
+    assert!(browsable[0].supports_skip);
+
+    let mut session = StremioSession::guest();
+    session.add_or_update_addon(addon);
+    let movie_catalogs = session.discoverable_catalogs(Some("movie"));
+    assert!(
+        movie_catalogs.iter().any(|c| c.is_cinemeta && c.catalog.id == "imdbRating"),
+        "Cinemeta imdbRating catalog must be discoverable"
+    );
+    assert!(
+        movie_catalogs
+            .iter()
+            .any(|c| !c.is_cinemeta && c.addon_id == "org.aether.cybercatalog" && c.catalog.id == "cyber_top"),
+        "Third-party browsable catalog must be exposed in StremioSession::discoverable_catalogs"
+    );
+    assert!(
+        !movie_catalogs.iter().any(|c| c.catalog.id == "cyber_search_only"),
+        "Required-extra search-only catalog must NOT appear in discoverable_catalogs"
+    );
+
+    // 2. Multi-dimensional Discovery filter + hide_completed + sort + random_pick
+    let mk = |id: &str, name: &str, year: &str, imdb: &str, genres: &[&str]| MetaSummary {
+        id: id.to_string(),
+        media_type: "movie".to_string(),
+        name: name.to_string(),
+        poster: None,
+        background: None,
+        logo: None,
+        description: None,
+        release_info: Some(year.to_string()),
+        imdb_rating: Some(imdb.to_string()),
+        genres: genres.iter().map(|s| (*s).to_string()).collect(),
+        runtime: None,
+    };
+
+    let pool = vec![
+        mk("tt15239678", "Dune: Part Two", "2024", "8.5", &["Sci-Fi", "Action"]),
+        mk("tt9900001", "Neon Horizon", "2025", "8.2", &["Sci-Fi", "Thriller"]),
+        mk("tt9900002", "Solar Drift", "2026", "7.4", &["Sci-Fi"]),
+        mk("tt0816692", "Interstellar", "2014", "8.7", &["Sci-Fi", "Drama"]),
+        mk("tt0083658", "Blade Runner", "1982", "8.1", &["Sci-Fi", "Thriller"]),
+    ];
+
+    let mut completed = HashSet::new();
+    completed.insert("tt0816692".to_string());
+
+    // Year + min_imdb + hide_completed + ImdbDesc
+    let recent_high = filter_and_sort_metas(
+        &pool,
+        &DiscoverFilter {
+            year_range: DiscoverYearRange::Recent2025_2026,
+            min_imdb: Some(8.0),
+            hide_completed: true,
+            sort: DiscoverSort::ImdbDesc,
+            ..Default::default()
+        },
+        Some(&completed),
+    );
+    assert_eq!(recent_high.len(), 1);
+    assert_eq!(recent_high[0].id, "tt9900001");
+
+    // All years + min_imdb 8.0 + hide_completed -> Interstellar excluded, sorted by IMDb DESC
+    let all_unwatched_8plus = filter_and_sort_metas(
+        &pool,
+        &DiscoverFilter {
+            min_imdb: Some(8.0),
+            hide_completed: true,
+            sort: DiscoverSort::ImdbDesc,
+            ..Default::default()
+        },
+        Some(&completed),
+    );
+    let ids: Vec<&str> = all_unwatched_8plus.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["tt15239678", "tt9900001", "tt0083658"]);
+
+    // Classics filter + TitleAsc
+    let classics = filter_and_sort_metas(
+        &pool,
+        &DiscoverFilter {
+            year_range: DiscoverYearRange::Classics,
+            sort: DiscoverSort::TitleAsc,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(classics.len(), 1);
+    assert_eq!(classics[0].id, "tt0083658");
+
+    // Random pick excludes completed items across seeds
+    for seed in 0..16u64 {
+        let pick = pick_random_recommendation(&pool, &completed, seed)
+            .expect("random pick must return an unwatched recommendation");
+        assert_ne!(
+            pick.id, "tt0816692",
+            "random_pick should exclude completed titles when unwatched candidates exist"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn live_gpu_shader_compilation_active_execution_and_fps_stability() {
+    let _guard = QA_MPV_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use player::shaders::{
+        discover_shader_files, ensure_bundled_shaders, format_mpv_shader_list,
+        parse_active_shader_names, ShaderProfile, SHADER_ANIME_CRISP_NAME,
+        SHADER_CAS_SHARPEN_NAME, SHADER_CINEMA_CLARITY_NAME,
+    };
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    let dll_path = find_libmpv_dll()
+        .expect("libmpv-2.dll must be present on Windows for real GPU shader verification");
+    let bundled = ensure_bundled_shaders().expect("materialize bundled GLSL shaders");
+    assert!(bundled.cas_sharpen.is_file());
+    assert!(bundled.cinema_clarity.is_file());
+    assert!(bundled.anime_crisp.is_file());
+
+    // Minimal hidden/borderless WS_POPUP | WS_EX_TOOLWINDOW Win32 host HWND for real D3D11 vo=gpu-next
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
+    }
+
+    unsafe extern "system" fn qa_host_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    const WS_CAPTION: i32 = 0x00C0_0000;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+
+    // libmpv C ABI declarations
+    const MPV_EVENT_NONE: c_int = 0;
+    const MPV_EVENT_LOG_MESSAGE: c_int = 2;
+    const MPV_FORMAT_DOUBLE: c_int = 5;
+
+    #[repr(C)]
+    struct MpvEvent {
+        event_id: c_int,
+        error: c_int,
+        reply_userdata: u64,
+        data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct MpvLogMsg {
+        prefix: *const c_char,
+        level: *const c_char,
+        text: *const c_char,
+        log_level: c_int,
+    }
+
+    type MpvCreateFn = unsafe extern "C" fn() -> *mut c_void;
+    type MpvSetOptionStringFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+    type MpvSetPropertyStringFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+    type MpvGetPropertyStringFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+    type MpvGetPropertyFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+    type MpvRequestLogMessagesFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+    type MpvInitializeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type MpvCommandFn = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+    type MpvWaitEventFn = unsafe extern "C" fn(*mut c_void, f64) -> *mut MpvEvent;
+    type MpvFreeFn = unsafe extern "C" fn(*mut c_void);
+    type MpvTerminateDestroyFn = unsafe extern "C" fn(*mut c_void);
+
+    unsafe {
+        let class_name: Vec<u16> = "AetherQaGpuHost\0".encode_utf16().collect();
+        let hinst = GetModuleHandleW(null());
+        let wc = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(qa_host_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: null_mut(),
+            h_cursor: null_mut(),
+            hbr_background: null_mut(),
+            lpsz_menu_name: null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            class_name.as_ptr(),
+            null(),
+            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            40,
+            40,
+            1280,
+            720,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        assert!(!hwnd.is_null(), "failed to create borderless Win32 GPU host HWND");
+        // Place at HWND_BOTTOM (1) with SWP_NOACTIVATE | SWP_SHOWWINDOW on primary monitor so DXGI swapchain binds real output
+        let _ = SetWindowPos(hwnd, 1isize as *mut c_void, 40, 40, 1280, 720, 0x0010 | 0x0040);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        assert_eq!(style & WS_CAPTION, 0, "GPU host HWND must have ZERO titlebar");
+        assert_ne!(
+            ex_style & (WS_EX_TOOLWINDOW as i32),
+            0,
+            "GPU host HWND must be WS_EX_TOOLWINDOW (zero taskbar / Alt-Tab entry)"
+        );
+
+        let lib = libloading::Library::new(&dll_path)
+            .unwrap_or_else(|e| panic!("Failed to load {}: {}", dll_path.display(), e));
+        let mpv_create: libloading::Symbol<MpvCreateFn> = lib.get(b"mpv_create\0").unwrap();
+        let mpv_set_option_string: libloading::Symbol<MpvSetOptionStringFn> =
+            lib.get(b"mpv_set_option_string\0").unwrap();
+        let mpv_set_property_string: libloading::Symbol<MpvSetPropertyStringFn> =
+            lib.get(b"mpv_set_property_string\0").unwrap();
+        let mpv_get_property_string: libloading::Symbol<MpvGetPropertyStringFn> =
+            lib.get(b"mpv_get_property_string\0").unwrap();
+        let mpv_get_property: libloading::Symbol<MpvGetPropertyFn> =
+            lib.get(b"mpv_get_property\0").unwrap();
+        let mpv_request_log_messages: libloading::Symbol<MpvRequestLogMessagesFn> =
+            lib.get(b"mpv_request_log_messages\0").unwrap();
+        let mpv_initialize: libloading::Symbol<MpvInitializeFn> =
+            lib.get(b"mpv_initialize\0").unwrap();
+        let mpv_command: libloading::Symbol<MpvCommandFn> = lib.get(b"mpv_command\0").unwrap();
+        let mpv_wait_event: libloading::Symbol<MpvWaitEventFn> =
+            lib.get(b"mpv_wait_event\0").unwrap();
+        let mpv_free: libloading::Symbol<MpvFreeFn> = lib.get(b"mpv_free\0").unwrap();
+        let mpv_terminate_destroy: libloading::Symbol<MpvTerminateDestroyFn> =
+            lib.get(b"mpv_terminate_destroy\0").unwrap();
+
+        let handle = mpv_create();
+        assert!(!handle.is_null(), "mpv_create returned null");
+        let _ = mpv_request_log_messages(handle, b"warn\0".as_ptr() as *const c_char);
+
+        let wid_str = (hwnd as isize).to_string();
+        for (k, v) in [
+            ("vo", "gpu-next"),
+            ("gpu-api", "d3d11"),
+            ("hwdec", "d3d11va,auto-safe"),
+            ("wid", wid_str.as_str()),
+            ("force-window", "yes"),
+            ("d3d11-flip", "yes"),
+            ("osc", "no"),
+            ("osd-bar", "no"),
+            ("osd-level", "0"),
+            ("ao", "null"),
+            ("keep-open", "yes"),
+            ("config", "no"),
+        ] {
+            let ck = CString::new(k).unwrap();
+            let cv = CString::new(v).unwrap();
+            let rc = mpv_set_option_string(handle, ck.as_ptr(), cv.as_ptr());
+            assert!(rc >= 0, "mpv_set_option_string({k}={v}) failed: {rc}");
+        }
+
+        let init_rc = mpv_initialize(handle);
+        assert!(init_rc >= 0, "mpv_initialize(vo=gpu-next,d3d11) failed: {init_rc}");
+
+        let get_str = |name: &str| -> Option<String> {
+            let cname = CString::new(name).unwrap();
+            let ptr = mpv_get_property_string(handle, cname.as_ptr());
+            if ptr.is_null() {
+                None
+            } else {
+                let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                mpv_free(ptr as *mut c_void);
+                Some(s)
+            }
+        };
+
+        let get_f64 = |name: &str| -> Option<f64> {
+            let cname = CString::new(name).unwrap();
+            let mut val = 0.0f64;
+            let rc = mpv_get_property(
+                handle,
+                cname.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut val as *mut f64 as *mut c_void,
+            );
+            if rc >= 0 && val.is_finite() {
+                Some(val)
+            } else {
+                None
+            }
+        };
+
+        let set_prop = |name: &str, val: &str| {
+            let ck = CString::new(name).unwrap();
+            let cv = CString::new(val).unwrap();
+            let rc = mpv_set_property_string(handle, ck.as_ptr(), cv.as_ptr());
+            assert!(rc >= 0, "mpv_set_property_string({name}={val}) failed: {rc}");
+        };
+
+        let mut shader_errors: Vec<String> = Vec::new();
+        let mut drain_events = |duration: Duration| -> Vec<f64> {
+            let end = Instant::now() + duration;
+            let mut fps_samples = Vec::new();
+            let mut next_sample = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < end {
+                let ev = mpv_wait_event(handle, 0.03);
+                if !ev.is_null() {
+                    let ev_ref = &*ev;
+                    if ev_ref.event_id == MPV_EVENT_LOG_MESSAGE && !ev_ref.data.is_null() {
+                        let log_msg = &*(ev_ref.data as *const MpvLogMsg);
+                        let prefix = if log_msg.prefix.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(log_msg.prefix).to_string_lossy().into_owned()
+                        };
+                        let level = if log_msg.level.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(log_msg.level).to_string_lossy().into_owned()
+                        };
+                        let text = if log_msg.text.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(log_msg.text).to_string_lossy().trim().to_string()
+                        };
+                        let lower = text.to_ascii_lowercase();
+                        let is_shader_err = (level == "error" || level == "fatal")
+                            && (lower.contains("shader")
+                                || lower.contains("glsl")
+                                || lower.contains("hook")
+                                || lower.contains("spirv")
+                                || lower.contains("libplacebo")
+                                || prefix.contains("vo/gpu"));
+                        if is_shader_err {
+                            shader_errors.push(format!("[{prefix}/{level}] {text}"));
+                        }
+                    } else if ev_ref.event_id == MPV_EVENT_NONE {
+                        // idle tick
+                    }
+                }
+                if Instant::now() >= next_sample {
+                    if let Some(fps) = get_f64("estimated-vf-fps").filter(|f| *f > 1.0) {
+                        fps_samples.push(fps);
+                    }
+                    next_sample = Instant::now() + Duration::from_millis(120);
+                }
+            }
+            fps_samples
+        };
+
+        // Load real 1080p @ 60fps test stream into D3D11 GPU pipeline
+        let c_cmd = CString::new("loadfile").unwrap();
+        let c_url = CString::new("av://lavfi:testsrc2=size=1920x1080:rate=60:duration=25").unwrap();
+        let args = [c_cmd.as_ptr(), c_url.as_ptr(), null()];
+        assert!(mpv_command(handle, args.as_ptr()) >= 0, "loadfile failed");
+
+        // Warm up GPU VO & measure baseline Off FPS
+        let _ = drain_events(Duration::from_millis(700));
+        let active_vo = get_str("current-vo").unwrap_or_default();
+        assert!(
+            active_vo == "gpu-next" || active_vo == "gpu",
+            "Expected active GPU VO (gpu-next/gpu), got '{active_vo}'"
+        );
+        assert!(
+            !win32_window_probe::has_external_mpv_window(),
+            "External 'mpv' OS window must NOT exist during GPU shader playback!"
+        );
+
+        let off_samples = drain_events(Duration::from_millis(900));
+        assert!(
+            !off_samples.is_empty(),
+            "Expected live estimated-vf-fps samples during baseline playback"
+        );
+        let baseline_fps = off_samples.iter().copied().sum::<f64>() / off_samples.len() as f64;
+        assert!(
+            baseline_fps >= 45.0,
+            "Baseline 1080p60 GPU FPS unexpectedly low: {baseline_fps:.2} fps"
+        );
+
+        // Test CinemaClarity, AnimeCrisp, and Fast1080p live on GPU
+        let profiles = [
+            (
+                ShaderProfile::CinemaClarity,
+                "spline36",
+                "yes",
+                vec![SHADER_CAS_SHARPEN_NAME, SHADER_CINEMA_CLARITY_NAME],
+            ),
+            (
+                ShaderProfile::AnimeCrisp,
+                "spline36",
+                "yes",
+                vec![SHADER_ANIME_CRISP_NAME, SHADER_CAS_SHARPEN_NAME],
+            ),
+            (
+                ShaderProfile::Fast1080p,
+                "bilinear",
+                "no",
+                vec![SHADER_CAS_SHARPEN_NAME],
+            ),
+        ];
+
+        for (profile, scale, deband, expected_names) in profiles {
+            let shader_files = discover_shader_files(profile);
+            let shader_list = format_mpv_shader_list(&shader_files);
+            set_prop("scale", scale);
+            set_prop("deband", deband);
+            set_prop("glsl-shaders", &shader_list);
+
+            // Allow shader compile + warm-up, then measure FPS
+            let _ = drain_events(Duration::from_millis(350));
+            let samples = drain_events(Duration::from_millis(900));
+            assert!(
+                !samples.is_empty(),
+                "No FPS samples recorded for shader profile {:?}",
+                profile
+            );
+            let avg_fps = samples.iter().copied().sum::<f64>() / samples.len() as f64;
+            let raw_active = get_str("glsl-shaders");
+            let active_names = parse_active_shader_names(raw_active.as_deref());
+            let expected: Vec<String> = expected_names.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                active_names, expected,
+                "Active libmpv glsl-shaders mismatch for {:?}",
+                profile
+            );
+            assert!(
+                avg_fps >= 45.0 && avg_fps >= baseline_fps * 0.80,
+                "GPU FPS collapsed on {:?}: {avg_fps:.2} fps vs baseline {baseline_fps:.2} fps",
+                profile
+            );
+        }
+
+        assert!(
+            shader_errors.is_empty(),
+            "libmpv reported GLSL shader compile/runtime errors:\n{}",
+            shader_errors.join("\n")
+        );
+
+        mpv_terminate_destroy(handle);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn cinemeta_trailer_parsing_ranking_and_cache_integration() {
+    use api::stremio::{parse_cinemeta_trailers, MetaDetail};
+    use api::trailer::{
+        best_trailer_watch_url, get_cached_trailer, resolve_trailer_stream,
+        select_best_imdb_trailer, youtube_watch_url,
+    };
+    use serde_json::json;
+
+    // 1. Parse and deduplicate both `meta.trailers` and `meta.trailerStreams`
+    let raw_meta = json!({
+        "trailers": [
+            { "source": "U2Qp5pL3ovA", "type": "Trailer" },
+            { "source": "https://youtu.be/_YUzQa_1RCE?si=test", "type": "Teaser" }
+        ],
+        "trailerStreams": [
+            { "title": "Dune: Part Two | Official Trailer", "ytId": "U2Qp5pL3ovA" },
+            { "title": "Dune: Part Two | Trailer 3", "ytId": "Way9Dexny3w" }
+        ]
+    });
+    let parsed = parse_cinemeta_trailers(&raw_meta);
+    assert_eq!(parsed.len(), 3, "must merge & deduplicate trailers + trailerStreams");
+    assert_eq!(parsed[0].source, "U2Qp5pL3ovA");
+    assert_eq!(
+        parsed[0].title.as_deref(),
+        Some("Dune: Part Two | Official Trailer"),
+        "trailerStreams title should enrich matching trailers entry"
+    );
+    assert_eq!(parsed[1].source, "_YUzQa_1RCE");
+    assert_eq!(parsed[2].source, "Way9Dexny3w");
+
+    let detail = MetaDetail {
+        id: "tt15239678".to_string(),
+        media_type: "movie".to_string(),
+        name: "Dune: Part Two".to_string(),
+        poster: None,
+        background: None,
+        logo: None,
+        description: None,
+        release_info: Some("2024".to_string()),
+        year: Some("2024".to_string()),
+        imdb_rating: Some("8.5".to_string()),
+        runtime: Some("166 min".to_string()),
+        genres: vec!["Sci-Fi".to_string()],
+        director: vec![],
+        writer: Vec::new(),
+        cast: vec![],
+        trailer_yt_id: Some("U2Qp5pL3ovA".to_string()),
+        trailers: parsed,
+        seasons: vec![],
+        episodes: vec![],
+    };
+    assert!(detail.has_resolvable_trailer());
+    assert_eq!(
+        detail.trailer_yt_ids(),
+        vec!["U2Qp5pL3ovA", "_YUzQa_1RCE", "Way9Dexny3w"]
+    );
+    assert_eq!(
+        youtube_watch_url("U2Qp5pL3ovA"),
+        "https://www.youtube.com/watch?v=U2Qp5pL3ovA"
+    );
+    assert_eq!(
+        best_trailer_watch_url("tt15239678", &[], "Dune: Part Two"),
+        "https://www.imdb.com/title/tt15239678/videogallery/"
+    );
+
+    // 2. Smart IMDb trailer ranking skips short TV spots & selects 1080p MP4 over WebM/720p
+    let imdb_payload = json!({
+        "data": {
+            "title": {
+                "id": "tt16358384",
+                "titleText": { "text": "Tulsa King" },
+                "primaryVideos": {
+                    "edges": [
+                        {
+                            "node": {
+                                "id": "vi10001",
+                                "name": { "value": "Now Streaming" },
+                                "runtime": { "value": 16 },
+                                "contentType": { "displayName": { "value": "Trailer" } },
+                                "playbackURLs": [
+                                    {
+                                        "videoDefinition": "DEF_1080p",
+                                        "videoMimeType": "MP4",
+                                        "url": "https://imdb-video.media-imdb.com/spot.mp4"
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "node": {
+                                "id": "vi10002",
+                                "name": { "value": "Official Trailer - Season 3" },
+                                "runtime": { "value": 109 },
+                                "contentType": { "displayName": { "value": "Trailer" } },
+                                "playbackURLs": [
+                                    {
+                                        "videoDefinition": "DEF_1080p",
+                                        "videoMimeType": "WEBM",
+                                        "url": "https://imdb-video.media-imdb.com/tulsa.webm"
+                                    },
+                                    {
+                                        "videoDefinition": "DEF_1080p",
+                                        "videoMimeType": "MP4",
+                                        "url": "https://imdb-video.media-imdb.com/tulsa-1080.mp4"
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let best = select_best_imdb_trailer(
+        &imdb_payload,
+        "tt16358384",
+        &["aaQSScwZPbA".to_string()],
+        "Tulsa King",
+    )
+    .expect("must pick official 1080p MP4 trailer");
+    assert_eq!(best.stream_url, "https://imdb-video.media-imdb.com/tulsa-1080.mp4");
+    assert_eq!(best.source_label, "IMDb · 1080p MP4");
+
+    // 3. Direct MP4 pass-through + in-memory trailer cache round-trip (isolated unique key)
+    let direct_url = "https://cdn.example.com/qa-integration-dune-trailer.mp4".to_string();
+    let resolved = tokio_runtime()
+        .block_on(resolve_trailer_stream(
+            "qa-integration-direct-9999",
+            std::slice::from_ref(&direct_url),
+            "Dune: Part Two",
+        ))
+        .expect("direct MP4 pass-through must succeed");
+    assert_eq!(resolved.stream_url, direct_url);
+    assert_eq!(resolved.source_label, "Addon · MP4");
+    let cached = get_cached_trailer(
+        "qa-integration-direct-9999",
+        std::slice::from_ref(&direct_url),
+    )
+    .expect("resolved trailer must be cached in memory");
+    assert_eq!(cached.stream_url, direct_url);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn live_trailer_resolution_and_libmpv_d3d11_playback_dune_and_tulsa_king() {
+    let _guard = QA_MPV_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use api::trailer::resolve_trailer_stream;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    let rt = tokio_runtime();
+    let resolved_streams = rt.block_on(async {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("libmpv")
+            .build()
+            .expect("qa reqwest client");
+
+        let mut out = Vec::new();
+        for (imdb_id, yt_id, title) in [
+            ("tt15239678", "U2Qp5pL3ovA", "Dune: Part Two"),
+            ("tt16358384", "aaQSScwZPbA", "Tulsa King"),
+        ] {
+            let resolved = resolve_trailer_stream(imdb_id, &[yt_id.to_string()], title)
+                .await
+                .unwrap_or_else(|e| panic!("Live resolve_trailer_stream failed for {imdb_id}: {e}"));
+            assert!(
+                resolved.stream_url.starts_with("https://"),
+                "Expected HTTPS stream URL for {imdb_id}, got {}",
+                resolved.stream_url
+            );
+            assert!(
+                resolved.source_label.contains("IMDb"),
+                "Expected IMDb source label for {imdb_id}, got {}",
+                resolved.source_label
+            );
+
+            // Verify instant in-memory cache hit
+            let cache_t0 = Instant::now();
+            let cached = resolve_trailer_stream(imdb_id, &[yt_id.to_string()], title)
+                .await
+                .expect("cached resolve_trailer_stream should succeed");
+            assert_eq!(cached.stream_url, resolved.stream_url);
+            assert!(
+                cache_t0.elapsed() < Duration::from_millis(25),
+                "Cached trailer lookup took too long: {:?}",
+                cache_t0.elapsed()
+            );
+
+            // Verify real playable HTTP 200 (HEAD) & HTTP 206 (Range bytes=0-65535) with bare libmpv UA
+            let head_resp = http
+                .head(&resolved.stream_url)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("HEAD failed for {imdb_id}: {e}"));
+            assert!(
+                head_resp.status().is_success(),
+                "Expected HTTP 200 HEAD for {imdb_id}, got {}",
+                head_resp.status()
+            );
+            let range_resp = http
+                .get(&resolved.stream_url)
+                .header(reqwest::header::RANGE, "bytes=0-65535")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("Range GET failed for {imdb_id}: {e}"));
+            let range_status = range_resp.status();
+            let content_type = range_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bytes = range_resp
+                .bytes()
+                .await
+                .expect("read trailer range bytes");
+            assert!(
+                range_status.is_success(),
+                "Expected HTTP 200/206 Range GET for {imdb_id}, got {range_status}"
+            );
+            assert!(
+                content_type.contains("video/")
+                    || content_type.contains("mpegurl")
+                    || content_type.contains("octet-stream"),
+                "Unexpected trailer content-type '{content_type}' for {imdb_id}"
+            );
+            assert!(
+                bytes.len() >= 1024,
+                "Expected >=1KB video bytes for {imdb_id}, got {}",
+                bytes.len()
+            );
+
+            out.push((imdb_id, resolved));
+        }
+        out
+    });
+
+    // Prove live playback of BOTH resolved trailers inside libmpv (vo=gpu-next D3D11)
+    let dll_path = find_libmpv_dll()
+        .expect("libmpv-2.dll must be present on Windows for live trailer playback verification");
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn qa_trailer_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    const MPV_FORMAT_INT64: c_int = 4;
+    const MPV_FORMAT_DOUBLE: c_int = 5;
+
+    #[repr(C)]
+    struct MpvEvent {
+        event_id: c_int,
+        error: c_int,
+        reply_userdata: u64,
+        data: *mut c_void,
+    }
+
+    type MpvCreateFn = unsafe extern "C" fn() -> *mut c_void;
+    type MpvSetOptionStringFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+    type MpvGetPropertyStringFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+    type MpvGetPropertyFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+    type MpvInitializeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type MpvCommandFn = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+    type MpvWaitEventFn = unsafe extern "C" fn(*mut c_void, f64) -> *mut MpvEvent;
+    type MpvFreeFn = unsafe extern "C" fn(*mut c_void);
+    type MpvTerminateDestroyFn = unsafe extern "C" fn(*mut c_void);
+
+    unsafe {
+        let class_name: Vec<u16> = "AetherQaTrailerHost\0".encode_utf16().collect();
+        let hinst = GetModuleHandleW(null());
+        let wc = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(qa_trailer_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: null_mut(),
+            h_cursor: null_mut(),
+            hbr_background: null_mut(),
+            lpsz_menu_name: null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0x0000_0080 | 0x0800_0000 | 0x0000_0020,
+            class_name.as_ptr(),
+            null(),
+            0x8000_0000 | 0x0400_0000 | 0x0200_0000,
+            40,
+            40,
+            1280,
+            720,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        assert!(!hwnd.is_null(), "failed to create Win32 trailer host HWND");
+        let _ = SetWindowPos(hwnd, 1isize as *mut c_void, 40, 40, 1280, 720, 0x0010 | 0x0040);
+        ShowWindow(hwnd, 4);
+
+        let lib = libloading::Library::new(&dll_path)
+            .unwrap_or_else(|e| panic!("Failed to load {}: {}", dll_path.display(), e));
+        let mpv_create: libloading::Symbol<MpvCreateFn> = lib.get(b"mpv_create\0").unwrap();
+        let mpv_set_option_string: libloading::Symbol<MpvSetOptionStringFn> =
+            lib.get(b"mpv_set_option_string\0").unwrap();
+        let mpv_get_property_string: libloading::Symbol<MpvGetPropertyStringFn> =
+            lib.get(b"mpv_get_property_string\0").unwrap();
+        let mpv_get_property: libloading::Symbol<MpvGetPropertyFn> =
+            lib.get(b"mpv_get_property\0").unwrap();
+        let mpv_initialize: libloading::Symbol<MpvInitializeFn> =
+            lib.get(b"mpv_initialize\0").unwrap();
+        let mpv_command: libloading::Symbol<MpvCommandFn> = lib.get(b"mpv_command\0").unwrap();
+        let mpv_wait_event: libloading::Symbol<MpvWaitEventFn> =
+            lib.get(b"mpv_wait_event\0").unwrap();
+        let mpv_free: libloading::Symbol<MpvFreeFn> = lib.get(b"mpv_free\0").unwrap();
+        let mpv_terminate_destroy: libloading::Symbol<MpvTerminateDestroyFn> =
+            lib.get(b"mpv_terminate_destroy\0").unwrap();
+
+        let handle = mpv_create();
+        assert!(!handle.is_null());
+        let wid_str = (hwnd as isize).to_string();
+        for (k, v) in [
+            ("vo", "gpu-next"),
+            ("gpu-api", "d3d11"),
+            ("hwdec", "d3d11va,auto-safe"),
+            ("wid", wid_str.as_str()),
+            ("force-window", "yes"),
+            ("d3d11-flip", "yes"),
+            ("osc", "no"),
+            ("osd-bar", "no"),
+            ("ao", "null"),
+            ("keep-open", "yes"),
+            ("config", "no"),
+        ] {
+            let ck = CString::new(k).unwrap();
+            let cv = CString::new(v).unwrap();
+            assert!(mpv_set_option_string(handle, ck.as_ptr(), cv.as_ptr()) >= 0);
+        }
+        assert!(mpv_initialize(handle) >= 0, "mpv_initialize failed");
+
+        let get_str = |name: &str| -> Option<String> {
+            let cname = CString::new(name).unwrap();
+            let ptr = mpv_get_property_string(handle, cname.as_ptr());
+            if ptr.is_null() {
+                None
+            } else {
+                let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                mpv_free(ptr as *mut c_void);
+                Some(s)
+            }
+        };
+        let get_i64 = |name: &str| -> Option<i64> {
+            let cname = CString::new(name).unwrap();
+            let mut val = 0i64;
+            let rc = mpv_get_property(
+                handle,
+                cname.as_ptr(),
+                MPV_FORMAT_INT64,
+                &mut val as *mut i64 as *mut c_void,
+            );
+            (rc >= 0).then_some(val)
+        };
+        let get_f64 = |name: &str| -> Option<f64> {
+            let cname = CString::new(name).unwrap();
+            let mut val = 0.0f64;
+            let rc = mpv_get_property(
+                handle,
+                cname.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut val as *mut f64 as *mut c_void,
+            );
+            (rc >= 0 && val.is_finite()).then_some(val)
+        };
+
+        for (imdb_id, resolved) in &resolved_streams {
+            let c_cmd = CString::new("loadfile").unwrap();
+            let c_url = CString::new(resolved.stream_url.as_str()).unwrap();
+            let args = [c_cmd.as_ptr(), c_url.as_ptr(), null()];
+            assert!(
+                mpv_command(handle, args.as_ptr()) >= 0,
+                "loadfile failed for {imdb_id}"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut decoded = false;
+            while Instant::now() < deadline {
+                let _ = mpv_wait_event(handle, 0.04);
+                let w = get_i64("width").unwrap_or(0);
+                let h = get_i64("height").unwrap_or(0);
+                let pos = get_f64("time-pos").unwrap_or(0.0);
+                let vo = get_str("current-vo").unwrap_or_default();
+                if w >= 640 && h >= 360 && pos > 0.05 && (vo == "gpu-next" || vo == "gpu") {
+                    decoded = true;
+                    break;
+                }
+            }
+            assert!(
+                decoded,
+                "Live libmpv vo=gpu-next D3D11 did not decode & advance frames for {imdb_id} ({})",
+                resolved.title
+            );
+            assert!(
+                !win32_window_probe::has_external_mpv_window(),
+                "External 'mpv' OS window appeared while playing live trailer {imdb_id}!"
+            );
+        }
+
+        mpv_terminate_destroy(handle);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn turkish_detection_cache_roundtrip_and_live_synopsis_translation() {
+    use core::translate::{
+        get_cached_turkish, is_likely_turkish, translate_batch_to_turkish, translate_to_turkish,
+        TranslateCacheStore,
+    };
+
+    // 1. Turkish language detection accuracy (true positives & false-positive resistance)
+    assert!(is_likely_turkish(
+        "Paul Atreides, ailesini yok eden komploculara karşı intikam yolunda Chani ve Fremenlerle birleşir."
+    ));
+    assert!(is_likely_turkish(
+        "Görsel efektler, oyunculuk ve yönetmenlik gerçekten çok etkileyici olmuş."
+    ));
+    assert!(!is_likely_turkish(
+        "Follow the mythic journey of Paul Atreides as he unites with Chani and the Fremen while on a warpath of revenge against the conspirators who destroyed his family."
+    ));
+    assert!(!is_likely_turkish(
+        "I've never seen a sci-fi movie filmed near Istanbul look this extraordinary on the big screen."
+    ));
+
+    // 2. Persistent tr_cache.json round-trip on disk in an isolated temp path
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "aether_qa_tr_cache_{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_cache);
+
+    let sample_en = "Just after he is released from prison after 25 years, New York mafia capo Dwight Manfredi is unceremoniously exiled by his boss to set up shop in Tulsa, Oklahoma.";
+    let sample_tr = "25 yılın ardından hapisten yeni çıkan New York mafya lideri Dwight Manfredi, patronu tarafından Tulsa, Oklahoma'da yeni bir düzen kurması için sürgün edilir.";
+    let mut store = TranslateCacheStore::default();
+    assert!(store.is_empty());
+    assert!(store.insert(sample_en, sample_tr));
+    assert_eq!(store.len(), 1);
+    store
+        .save_to(&tmp_cache)
+        .expect("save isolated tr_cache.json");
+
+    let reloaded = TranslateCacheStore::load_from(&tmp_cache);
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(
+        reloaded.get(sample_en).as_deref(),
+        Some(sample_tr),
+        "tr_cache.json round-trip must preserve exact UTF-8 Turkish translation"
+    );
+    // Whitespace normalization hits the same key
+    assert_eq!(
+        reloaded.get(&format!("  {}  \n", sample_en)).as_deref(),
+        Some(sample_tr)
+    );
+    let _ = fs::remove_file(&tmp_cache);
+
+    // 3. Live Turkish translation of a real English synopsis + mixed TR/EN batch (no sl=auto poisoning)
+    let rt = tokio_runtime();
+    let dune_en = "Follow the mythic journey of Paul Atreides as he unites with Chani and the Fremen while on a warpath of revenge against the conspirators who destroyed his family.";
+    let translated = rt
+        .block_on(translate_to_turkish(dune_en))
+        .expect("live translate_to_turkish must succeed");
+    assert!(!translated.trim().is_empty());
+    assert_ne!(
+        translated.to_ascii_lowercase(),
+        dune_en.to_ascii_lowercase(),
+        "translated synopsis must not echo English verbatim"
+    );
+    assert!(
+        is_likely_turkish(&translated),
+        "live translated synopsis must be recognized as Turkish, got: {translated}"
+    );
+    assert!(
+        translated
+            .chars()
+            .any(|c| matches!(c, 'ğ' | 'Ğ' | 'ü' | 'Ü' | 'ş' | 'Ş' | 'ı' | 'İ' | 'ö' | 'Ö' | 'ç' | 'Ç')),
+        "expected clean UTF-8 Turkish diacritics in translated synopsis, got: {translated}"
+    );
+    assert!(
+        !translated.contains("[[[999111]]]") && !translated.contains("Ã"),
+        "translated synopsis must have zero sentinel leaks or UTF-8 mojibake: {translated}"
+    );
+
+    // Synchronous 0ms cache lookup after live translation
+    let cache_t0 = Instant::now();
+    let cached = get_cached_turkish(dune_en).expect("live translation must populate cache");
+    assert_eq!(cached, translated);
+    assert!(
+        cache_t0.elapsed() < Duration::from_millis(10),
+        "synchronous get_cached_turkish should be instant"
+    );
+
+    // Mixed Turkish + English batch must keep Turkish untouched and translate English cleanly
+    let existing_tr = "Bu dizi kesinlikle izlenmesi gereken güçlü bir suç draması.";
+    let tulsa_ep_en = "Dwight navigates treacherous new alliances as his empire expands across Tulsa while rivals close in from every side.";
+    let batch = rt.block_on(translate_batch_to_turkish(&[
+        existing_tr.to_string(),
+        tulsa_ep_en.to_string(),
+    ]));
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].as_deref(), Some(existing_tr));
+    let ep_tr = batch[1]
+        .as_deref()
+        .expect("English item in mixed batch must translate to Turkish");
+    assert!(
+        is_likely_turkish(ep_tr),
+        "mixed batch English item must NOT suffer sl=auto poisoning, got: {ep_tr}"
+    );
+    assert!(!ep_tr.contains("[[[999111]]]"));
+}
+
+#[test]
+fn live_imdb_reviews_and_turkish_translation_dune_and_tulsa_king() {
+    use api::reviews::{fetch_title_reviews, format_vote_count_tr, get_cached_reviews};
+    use core::translate::is_likely_turkish;
+
+    assert_eq!(format_vote_count_tr(642_000), "642B oy");
+    assert_eq!(format_vote_count_tr(1_250_000), "1.3M oy");
+
+    let rt = tokio_runtime();
+    for (imdb_id, title) in [("tt15239678", "Dune: Part Two"), ("tt16358384", "Tulsa King")] {
+        let bundle = rt
+            .block_on(fetch_title_reviews(imdb_id, 6, true))
+            .unwrap_or_else(|e| panic!("Live fetch_title_reviews failed for {imdb_id} ({title}): {e}"));
+
+        assert_eq!(bundle.imdb_id, imdb_id);
+        let avg = bundle
+            .aggregate_rating
+            .unwrap_or_else(|| panic!("Expected aggregate IMDb rating for {imdb_id}"));
+        assert!(avg >= 6.5 && avg <= 10.0, "Unexpected rating {avg} for {imdb_id}");
+        let votes = bundle
+            .vote_count
+            .unwrap_or_else(|| panic!("Expected IMDb vote count for {imdb_id}"));
+        assert!(votes >= 50_000, "Unexpected low vote count {votes} for {imdb_id}");
+        let formatted_votes = format_vote_count_tr(votes);
+        assert!(
+            formatted_votes.ends_with("B oy") || formatted_votes.ends_with("M oy"),
+            "Unexpected formatted votes '{formatted_votes}' for {imdb_id}"
+        );
+
+        assert!(
+            bundle.reviews.len() >= 3,
+            "Expected >= 3 real IMDb reviews for {imdb_id} ({title}), got {}",
+            bundle.reviews.len()
+        );
+
+        let mut translated_count = 0usize;
+        for rev in &bundle.reviews {
+            assert!(!rev.id.trim().is_empty(), "review id empty for {imdb_id}");
+            assert!(!rev.author.trim().is_empty(), "review author empty for {imdb_id}");
+            assert!(
+                !rev.body_original.trim().is_empty(),
+                "review body_original empty for {imdb_id}"
+            );
+            assert!(
+                rev.body_original.chars().count() <= 1410,
+                "review body exceeded word-bounded cap: {} chars",
+                rev.body_original.chars().count()
+            );
+            if rev.translated {
+                let body_tr = rev
+                    .body_tr
+                    .as_deref()
+                    .expect("translated review must populate body_tr");
+                assert!(
+                    is_likely_turkish(body_tr),
+                    "review body_tr must be clean Turkish for {imdb_id} ({}): {body_tr}",
+                    rev.id
+                );
+                assert!(
+                    !body_tr.contains("[[[999111]]]"),
+                    "sentinel leaked in translated review body"
+                );
+                assert_eq!(rev.display_body(false), body_tr);
+                assert_eq!(rev.display_body(true), rev.body_original.as_str());
+                translated_count += 1;
+            }
+        }
+        assert!(
+            translated_count * 5 >= bundle.reviews.len() * 4,
+            "Expected >=80% foreign reviews translated to Turkish for {imdb_id}, got {translated_count}/{}",
+            bundle.reviews.len()
+        );
+
+        // Instant in-memory cache hit
+        let t0 = Instant::now();
+        let cached = get_cached_reviews(imdb_id)
+            .unwrap_or_else(|| panic!("Expected cached reviews for {imdb_id}"));
+        assert_eq!(cached.reviews.len(), bundle.reviews.len());
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "get_cached_reviews took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn preview_trailer_player_live_bgra_switch_stop_cleanup_mute_and_zero_os_window() {
+    let _guard = QA_MPV_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use api::trailer::resolve_trailer_stream;
+    use player::preview_trailer::{
+        PreviewTrailerPlayer, PREVIEW_RENDER_HEIGHT, PREVIEW_RENDER_WIDTH,
+    };
+
+    let rt = tokio_runtime();
+    let resolved = rt
+        .block_on(resolve_trailer_stream(
+            "tt15239678",
+            &["U2Qp5pL3ovA".to_string()],
+            "Dune: Part Two",
+        ))
+        .expect("resolve live IMDb trailer for PreviewTrailerPlayer integration QA");
+
+    // 1. Lazy init guarantee
+    let player = PreviewTrailerPlayer::new();
+    assert!(!player.is_initialized(), "PreviewTrailerPlayer must be strictly lazy");
+    assert!(player.is_muted(), "PreviewTrailerPlayer must start muted by default");
+    assert!(player.latest_frame().is_none());
+
+    // 2. Live real IMDb trailer BGRA frame decode at 848x480
+    player
+        .play_url("stage:tt15239678", &resolved.stream_url)
+        .expect("play_url real IMDb trailer");
+    assert!(player.is_initialized());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut first_frame = None;
+    let mut advanced_frame = None;
+    while Instant::now() < deadline {
+        if let Some(frame) = player.latest_frame() {
+            if first_frame.is_none() {
+                first_frame = Some(frame);
+            } else if frame.seq > first_frame.as_ref().unwrap().seq
+                && player.current_time_pos() > 0.05
+            {
+                advanced_frame = Some(frame);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let first_frame = first_frame.expect("Timed out waiting for first live IMDb trailer BGRA frame");
+    let advanced_frame =
+        advanced_frame.expect("Timed out waiting for advancing live IMDb trailer frames");
+    assert_eq!(first_frame.width, PREVIEW_RENDER_WIDTH);
+    assert_eq!(first_frame.height, PREVIEW_RENDER_HEIGHT);
+    assert_eq!(advanced_frame.width, PREVIEW_RENDER_WIDTH);
+    assert_eq!(advanced_frame.height, PREVIEW_RENDER_HEIGHT);
+    // Replaced frame must have Arc::strong_count == 1 (ZERO internal retention leak)
+    assert_eq!(
+        Arc::strong_count(&first_frame.image),
+        1,
+        "Replaced PreviewTrailerPlayer frame must not be retained internally"
+    );
+
+    // 3. Mute / Unmute toggle cleanly without restarting
+    assert!(!player.toggle_mute());
+    assert!(!player.is_muted());
+    assert!(!player.state().muted);
+    assert!(player.toggle_mute());
+    assert!(player.is_muted());
+    assert!(player.state().muted);
+    player.set_muted(false);
+    assert!(!player.is_muted());
+    player.set_muted(true);
+    assert!(player.is_muted());
+
+    // 4. Zero external MPV window & zero stray visible OS windows
+    assert!(
+        !win32_window_probe::has_external_mpv_window(),
+        "PreviewTrailerPlayer MUST NEVER spawn an external 'mpv' OS window!"
+    );
+    assert_eq!(
+        win32_window_probe::count_visible_windows_for_current_process(),
+        0,
+        "PreviewTrailerPlayer MUST NEVER spawn any visible OS window!"
+    );
+
+    // 5. Rapid A -> B switch cancellation & fresh frame decode
+    player
+        .play_test_pattern("stage:tt16358384")
+        .expect("rapid switch A");
+    player
+        .play_test_pattern("stage:rapid_switch_b")
+        .expect("rapid switch B");
+    assert_eq!(player.active_key().as_deref(), Some("stage:rapid_switch_b"));
+
+    let switch_deadline = Instant::now() + Duration::from_secs(6);
+    let mut switched_frame = None;
+    while Instant::now() < switch_deadline {
+        if let Some(frame) = player.latest_frame() {
+            if frame.seq > advanced_frame.seq {
+                switched_frame = Some(frame);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let switched_frame = switched_frame.expect("Expected fresh BGRA frame after rapid switch");
+    assert_eq!(
+        Arc::strong_count(&advanced_frame.image),
+        1,
+        "Old frame from prior title must be evicted with Arc::strong_count == 1"
+    );
+
+    // 6. Immediate stop() cancellation & Arc::strong_count == 1 frame cleanup
+    player.stop();
+    assert!(player.latest_frame().is_none(), "stop() must clear latest_frame immediately");
+    assert!(player.active_key().is_none(), "stop() must clear active_key immediately");
+    assert!(!player.state().playing, "stop() must set playing=false");
+    assert_eq!(
+        Arc::strong_count(&switched_frame.image),
+        1,
+        "stop() must release internal Arc<RenderImage> so Arc::strong_count == 1"
+    );
+    assert!(!win32_window_probe::has_external_mpv_window());
+
+    player.shutdown();
+    assert!(!player.is_initialized());
+}
+
+#[test]
+fn reviews_disk_cache_and_two_phase_progressive_turkish_reviews_speed() {
+    use api::reviews::{
+        clear_reviews_cache, fetch_title_reviews_raw, get_cached_reviews,
+        has_pending_review_translations, select_priority_review_indices,
+        translate_reviews_priority, translate_reviews_remaining, ReviewsCacheStore,
+        TitleReviewsBundle, UserReview,
+    };
+    use core::translate::is_likely_turkish;
+
+    // 1. Isolated reviews_cache.json disk persistence + 0ms warm lookup
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "aether_qa_reviews_cache_{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_cache);
+
+    let sample_bundle = TitleReviewsBundle {
+        imdb_id: "tt15239678".to_string(),
+        aggregate_rating: Some(8.5),
+        vote_count: Some(833_000),
+        reviews: vec![UserReview {
+            id: "rw-qa-1".to_string(),
+            author: "CinemaCritic".to_string(),
+            rating: Some(10),
+            title_original: "A towering sci-fi achievement".to_string(),
+            title_tr: Some("Görkemli bir bilim kurgu başyapıtı".to_string()),
+            body_original: "Denis Villeneuve delivers breathtaking visuals and sound design.".to_string(),
+            body_tr: Some("Denis Villeneuve nefes kesen görseller ve ses tasarımı sunuyor.".to_string()),
+            date: Some("2024-03-01".to_string()),
+            spoiler: false,
+            up_votes: 420,
+            down_votes: 12,
+            translated: true,
+        }],
+    };
+
+    let mut store = ReviewsCacheStore::default();
+    assert!(store.is_empty());
+    assert!(store.insert(sample_bundle.clone(), 6, true));
+    assert_eq!(store.len(), 1);
+    store
+        .save_to(&tmp_cache)
+        .expect("save isolated reviews_cache.json");
+
+    let reloaded = ReviewsCacheStore::load_from(&tmp_cache);
+    let t_warm = Instant::now();
+    let hit = reloaded
+        .get("tt15239678")
+        .expect("reloaded reviews_cache.json must yield warm hit");
+    let warm_disk_us = t_warm.elapsed().as_micros();
+    assert_eq!(hit.reviews.len(), 1);
+    assert_eq!(
+        hit.reviews[0].body_tr.as_deref(),
+        Some("Denis Villeneuve nefes kesen görseller ve ses tasarımı sunuyor.")
+    );
+    assert!(
+        warm_disk_us < 5_000,
+        "Disk-hydrated warm review lookup should be <5ms, got {}us",
+        warm_disk_us
+    );
+    let _ = fs::remove_file(&tmp_cache);
+
+    // 2. Live two-phase progressive reviews benchmark on tt15239678 & tt16358384
+    let rt = tokio_runtime();
+    for (imdb_id, label) in [("tt15239678", "Dune: Part Two"), ("tt16358384", "Tulsa King")] {
+        clear_reviews_cache();
+
+        let t_cold = Instant::now();
+        let mut bundle = rt
+            .block_on(fetch_title_reviews_raw(imdb_id, 6))
+            .unwrap_or_else(|e| panic!("fetch_title_reviews_raw failed for {imdb_id}: {e}"));
+        let raw_ms = t_cold.elapsed().as_millis();
+        assert!(
+            bundle.reviews.len() >= 3,
+            "Expected >=3 raw reviews for {imdb_id}, got {}",
+            bundle.reviews.len()
+        );
+        assert!(
+            bundle.aggregate_rating.is_some() && bundle.vote_count.is_some(),
+            "Raw reviews phase must return aggregate IMDb rating & vote count immediately"
+        );
+
+        let t_prio = Instant::now();
+        rt.block_on(translate_reviews_priority(&mut bundle, 3));
+        let prio_ms = t_prio.elapsed().as_millis();
+        let cold_first_tr_ms = t_cold.elapsed().as_millis();
+
+        // Top 3 priority reviews (non-spoiler prioritized) must be cleanly translated into Turkish
+        let prio_indices = select_priority_review_indices(&bundle.reviews, 3);
+        let mut prio_translated = 0usize;
+        for &idx in &prio_indices {
+            let rev = &bundle.reviews[idx];
+            if rev.translated {
+                let body_tr = rev
+                    .body_tr
+                    .as_deref()
+                    .expect("priority translated review must have body_tr");
+                assert!(
+                    is_likely_turkish(body_tr),
+                    "priority review for {imdb_id} must be clean Turkish, got: {body_tr}"
+                );
+                assert!(
+                    !body_tr.contains("[[[999111]]]"),
+                    "sentinel leaked in priority Turkish review"
+                );
+                prio_translated += 1;
+            }
+        }
+        assert!(
+            prio_translated >= 2,
+            "Expected at least 2/3 priority reviews translated to Turkish for {imdb_id}, got {prio_translated}"
+        );
+
+        // Background remaining pass completes all reviews & writes to reviews_cache.json
+        rt.block_on(translate_reviews_remaining(&mut bundle, 3));
+        assert!(
+            !has_pending_review_translations(&bundle),
+            "Expected zero pending translations after translate_reviews_remaining for {imdb_id}"
+        );
+
+        // Warm 0ms cached hit
+        let t_cached = Instant::now();
+        let cached = get_cached_reviews(imdb_id)
+            .unwrap_or_else(|| panic!("Expected warm cached reviews for {imdb_id}"));
+        let warm_ms = t_cached.elapsed().as_micros();
+        assert_eq!(cached.reviews.len(), bundle.reviews.len());
+        assert!(
+            warm_ms < 5_000,
+            "Warm get_cached_reviews({imdb_id}) must be ~0ms (<5ms), took {}us",
+            warm_ms
+        );
+
+        eprintln!(
+            "[QA_BENCH_REVIEWS] {imdb_id} ({label}): raw={raw_ms}ms, priority_tr3={prio_ms}ms, cold_first_tr={cold_first_tr_ms}ms, warm_cache={warm_ms}us ({} reviews)",
+            cached.reviews.len()
+        );
+    }
+}
+
+static QA_CIRCUIT_BREAKER_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn dead_addon_circuit_breaker_and_progressive_fast_stream_emission() {
+    let _cb_guard = QA_CIRCUIT_BREAKER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use api::stremio::{
+        is_addon_circuit_open, open_addon_circuit_count, FailedAddonTracker, InstalledAddon,
+        StremioClient,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Deterministic FailedAddonTracker unit/state machine check
+    let mut tracker = FailedAddonTracker::with_policy(2, Duration::from_secs(600));
+    let dead_key = "http://dead-addon.invalid";
+    assert!(!tracker.is_open(dead_key));
+    assert!(!tracker.record_failure(dead_key, Some("timeout #1".to_string())));
+    assert_eq!(tracker.consecutive_failures(dead_key), 1);
+    assert!(!tracker.is_open(dead_key));
+    assert!(tracker.record_failure(dead_key, Some("timeout #2".to_string())));
+    assert!(tracker.is_open(dead_key));
+    assert_eq!(tracker.open_count(), 1);
+    tracker.record_success(dead_key);
+    assert!(!tracker.is_open(dead_key));
+    assert_eq!(tracker.open_count(), 0);
+
+    // 2. Live local mock servers proving progressive fast-stream arrival BEFORE slow/dead addons
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        let dead_trip_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_trip_port = dead_trip_listener.local_addr().unwrap().port();
+
+        let dead_hits = Arc::new(AtomicUsize::new(0));
+        let dead_hits_srv = Arc::clone(&dead_hits);
+
+        let fast_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                if let Ok((mut sock, _)) = fast_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"streams":[{"name":"Torrentio\n[RD+] 4K","title":"Dune.Part.Two.2024.2160p.DV.HDR.Atmos.mkv","url":"https://rd.example.invalid/dune-4k.mkv"},{"name":"Torrentio\n[RD+] 1080p","title":"Dune.Part.Two.2024.1080p.BluRay.mkv","url":"https://rd.example.invalid/dune-1080p.mkv"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let slow_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(2400)).await;
+                let body = r#"{"streams":[{"name":"SlowAddon 720p","title":"Slow.Stream.mkv","url":"https://slow.example.invalid/slow.mkv"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dead_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                if let Ok((mut sock, _)) = dead_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let body = "503 Service Unavailable";
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let dead_trip_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                if let Ok((mut sock, _)) = dead_trip_listener.accept().await {
+                    let hits = Arc::clone(&dead_hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let body = "503 Service Unavailable";
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let mk_addon = |id: &str, name: &str, port: u16| InstalledAddon {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            transport_url: format!("http://127.0.0.1:{port}/manifest.json"),
+            resources: vec!["stream".to_string()],
+            types: vec!["movie".to_string()],
+            catalogs: vec![],
+            enabled: true,
+            official: false,
+        };
+
+        let fast_addon = mk_addon("org.qa.torrentio.rd", "Torrentio RD", fast_port);
+        let slow_addon = mk_addon("org.qa.slow", "Slow Addon", slow_port);
+        let dead_addon = mk_addon("org.qa.dead", "Dead 503 Addon", dead_port);
+
+        let client = StremioClient::new();
+        let started = Instant::now();
+        let first_stream_ms = Arc::new(Mutex::new(None::<u128>));
+        let first_stream_ms_cb = Arc::clone(&first_stream_ms);
+        let update_count = Arc::new(AtomicUsize::new(0));
+        let update_count_cb = Arc::clone(&update_count);
+
+        let report1 = client
+            .fetch_streams_progressive(
+                &[slow_addon.clone(), dead_addon.clone(), fast_addon.clone()],
+                "movie",
+                "tt15239678",
+                move |partial| {
+                    update_count_cb.fetch_add(1, Ordering::SeqCst);
+                    if !partial.streams.is_empty() {
+                        let mut slot = first_stream_ms_cb.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(started.elapsed().as_millis());
+                        }
+                    }
+                },
+            )
+            .await;
+        let total_ms = started.elapsed().as_millis();
+        let arrived_ms = first_stream_ms
+            .lock()
+            .unwrap()
+            .expect("progressive callback must emit fast streams immediately");
+
+        assert!(
+            arrived_ms < 800,
+            "Fast Debrid streams must emit immediately (<800ms), got {arrived_ms}ms"
+        );
+        assert!(
+            arrived_ms + 1200 < total_ms,
+            "Fast streams ({arrived_ms}ms) must arrive well BEFORE slow addon completes ({total_ms}ms)"
+        );
+        assert!(update_count.load(Ordering::SeqCst) >= 2);
+        assert_eq!(report1.streams.len(), 3);
+
+        // Now verify deterministic 2-failure Dead-Addon Circuit Breaker trip & 0ms skip
+        // using a dedicated ephemeral port (never resets parallel tests' global breaker entries).
+        let fresh_dead_addon = mk_addon("org.qa.dead.trip", "Dead 503 Trip", dead_trip_port);
+        assert!(!is_addon_circuit_open(&fresh_dead_addon));
+
+        let _probe1 = client
+            .fetch_streams_progressive(
+                &[fast_addon.clone(), fresh_dead_addon.clone()],
+                "movie",
+                "tt15239678",
+                |_| {},
+            )
+            .await;
+        assert!(
+            !is_addon_circuit_open(&fresh_dead_addon),
+            "1 failure must not trip circuit breaker yet (threshold = 2)"
+        );
+
+        let _probe2 = client
+            .fetch_streams_progressive(
+                &[fast_addon.clone(), fresh_dead_addon.clone()],
+                "movie",
+                "tt15239678",
+                |_| {},
+            )
+            .await;
+        assert!(
+            is_addon_circuit_open(&fresh_dead_addon),
+            "2 consecutive 503 failures must open circuit breaker for fresh_dead_addon"
+        );
+        assert!(open_addon_circuit_count() >= 1);
+
+        // Third fetch must skip fresh_dead_addon in 0ms without making ANY HTTP request to it!
+        let hits_before_skip = dead_hits.load(Ordering::SeqCst);
+        let t_skip = Instant::now();
+        let report3 = client
+            .fetch_streams_progressive(
+                &[fast_addon.clone(), fresh_dead_addon.clone()],
+                "movie",
+                "tt15239678",
+                |_| {},
+            )
+            .await;
+        let skip_total_ms = t_skip.elapsed().as_millis();
+        assert_eq!(
+            report3.skipped_circuit_count(),
+            1,
+            "Expected fresh_dead_addon to be skipped by circuit breaker"
+        );
+        assert_eq!(
+            dead_hits.load(Ordering::SeqCst),
+            hits_before_skip,
+            "Circuit-open dead addon must receive ZERO network requests"
+        );
+        assert!(
+            skip_total_ms < 500,
+            "Fast addon + skipped circuit addon should finish in <500ms, got {skip_total_ms}ms"
+        );
+
+        // Clean up only our ephemeral port entry without wiping other parallel tests
+        let cb_key = FailedAddonTracker::key_for_addon(&fresh_dead_addon);
+        api::stremio::global_addon_circuit_breaker()
+            .write()
+            .record_success(&cb_key);
+        assert!(!is_addon_circuit_open(&fresh_dead_addon));
+
+        fast_task.abort();
+        slow_task.abort();
+        dead_task.abort();
+        dead_trip_task.abort();
+    });
+}
+
+#[test]
+fn smooth_scroll_state_damped_convergence_clamping_and_rail_drag() {
+    use gpui::px;
+    use ui::scroll::{
+        RailDragState, SmoothScrollState, RAIL_ARROW_STEP_PX, SMOOTH_SCROLL_SNAP_EPSILON,
+    };
+
+    let mut sc = SmoothScrollState::new();
+    sc.set_test_max_offset(1920.0, 2600.0);
+
+    // 1. Vertical damped convergence reaches exact target & stops at <0.5px (0% idle CPU)
+    sc.scroll_y_by(-480.0);
+    assert!(sc.is_animating());
+    assert_eq!(sc.target().y, px(-480.0));
+
+    let mut prev_dist = 480.0f32;
+    let mut frames = 0usize;
+    while sc.step_dt(1.0 / 120.0) && frames < 300 {
+        frames += 1;
+        let cur_dist = (sc.target().y - sc.offset().y).as_f32().abs();
+        assert!(
+            cur_dist < prev_dist,
+            "Damped smooth scroll must converge monotonically without overshoot"
+        );
+        if sc.is_animating() {
+            assert!(
+                cur_dist >= SMOOTH_SCROLL_SNAP_EPSILON,
+                "Must stop animating once residual < {}px",
+                SMOOTH_SCROLL_SNAP_EPSILON
+            );
+        }
+        prev_dist = cur_dist;
+    }
+    assert!(!sc.is_animating(), "SmoothScrollState must stop animating at <0.5px");
+    assert_eq!(sc.offset().y, px(-480.0));
+    assert_eq!(sc.handle().offset().y, px(-480.0));
+    assert!(!sc.step_dt(1.0 / 120.0), "Settled scroll state must return false (idle 0% CPU)");
+
+    // 2. Horizontal rail step & strict clamping to [-max_x, 0.0]
+    assert!(!sc.can_scroll_left());
+    assert!(sc.can_scroll_right(false));
+    sc.scroll_x_by(-RAIL_ARROW_STEP_PX);
+    assert_eq!(sc.target().x, px(-RAIL_ARROW_STEP_PX));
+    while sc.step_dt(1.0 / 120.0) {}
+    assert_eq!(sc.offset().x, px(-RAIL_ARROW_STEP_PX));
+    assert!(sc.can_scroll_left());
+    assert!(sc.can_scroll_right(false));
+
+    // Over-scroll past right edge clamps cleanly to -1920.0
+    sc.scroll_x_by(-5000.0);
+    assert_eq!(sc.target().x, px(-1920.0));
+    while sc.step_dt(1.0 / 120.0) {}
+    assert_eq!(sc.offset().x, px(-1920.0));
+    assert!(sc.can_scroll_left());
+    assert!(!sc.can_scroll_right(true));
+
+    // Over-scroll past left origin clamps cleanly to 0.0 (never positive!)
+    sc.scroll_x_by(4000.0);
+    assert_eq!(sc.target().x, px(0.0));
+    while sc.step_dt(1.0 / 120.0) {}
+    assert_eq!(sc.offset().x, px(0.0));
+    assert!(!sc.can_scroll_left());
+
+    // Vertical over-scroll clamping & near_bottom detection
+    sc.scroll_y_by(-9999.0);
+    assert_eq!(sc.target().y, px(-2600.0));
+    while sc.step_dt(1.0 / 120.0) {}
+    assert_eq!(sc.offset().y, px(-2600.0));
+    assert!(sc.near_bottom(520.0));
+
+    sc.scroll_y_by(9999.0);
+    assert_eq!(sc.target().y, px(0.0));
+    while sc.step_dt(1.0 / 120.0) {}
+    assert_eq!(sc.offset().y, px(0.0));
+    assert!(!sc.near_bottom(520.0));
+
+    // 3. Direct mouse drag + subtle inertia + click-safe 6px threshold + reset
+    sc.drag_x_by(-300.0);
+    assert!(!sc.is_animating());
+    assert_eq!(sc.offset().x, px(-300.0));
+    sc.release_drag_inertia_x(-1400.0);
+    assert!(sc.is_animating());
+    assert!(sc.target().x < px(-300.0));
+    while sc.step_dt(1.0 / 120.0) {}
+    assert!(!sc.is_animating());
+    assert_eq!(sc.offset().x, sc.target().x);
+
+    let mut drag = RailDragState::begin("row-top10-movies", px(400.0));
+    assert_eq!(drag.update(px(404.0)), None, "<6px jitter must NOT start drag");
+    assert!(!drag.dragged);
+    assert!(drag.update(px(392.0)).is_some(), ">=6px movement must start drag");
+    assert!(drag.dragged);
+
+    sc.reset();
+    assert!(!sc.is_animating());
+    assert_eq!(sc.offset().x, px(0.0));
+    assert_eq!(sc.offset().y, px(0.0));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn preview_trailer_non_black_initial_frame_skip_and_zero_os_window() {
+    let _guard = QA_MPV_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use player::preview_trailer::{
+        sample_bgra_center_avg_luma, should_hold_black_initial_frame, PreviewTrailerPlayer,
+        PREVIEW_RENDER_HEIGHT, PREVIEW_RENDER_WIDTH,
+    };
+
+    // 1. Center-70% luminance sampling & black-frame skip heuristic checks
+    let w = PREVIEW_RENDER_WIDTH as usize;
+    let h = PREVIEW_RENDER_HEIGHT as usize;
+    let mut black_opaque = vec![0u8; w * h * 4];
+    for px in black_opaque.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    assert_eq!(
+        sample_bgra_center_avg_luma(&black_opaque, PREVIEW_RENDER_WIDTH, PREVIEW_RENDER_HEIGHT),
+        0
+    );
+    assert!(should_hold_black_initial_frame(0, 0.25, 0.30));
+    assert!(should_hold_black_initial_frame(6, 1.20, 1.10));
+    assert!(
+        !should_hold_black_initial_frame(0, 1.85, 0.90),
+        "Must release once time_pos >= 1.8s"
+    );
+    assert!(
+        !should_hold_black_initial_frame(0, 0.50, 1.85),
+        "Must release once ready_elapsed >= 1.8s"
+    );
+    assert!(
+        !should_hold_black_initial_frame(24, 0.10, 0.10),
+        "Real scene frame (luma >= 10) must publish immediately"
+    );
+
+    // Letterboxed frame (pure black top/bottom bars + bright center) must NOT be mistaken for black!
+    let mut letterboxed = black_opaque.clone();
+    for y in (h / 4)..((h * 3) / 4) {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            letterboxed[i] = 180;
+            letterboxed[i + 1] = 190;
+            letterboxed[i + 2] = 200;
+            letterboxed[i + 3] = 255;
+        }
+    }
+    let lb_luma =
+        sample_bgra_center_avg_luma(&letterboxed, PREVIEW_RENDER_WIDTH, PREVIEW_RENDER_HEIGHT);
+    assert!(
+        lb_luma >= 120,
+        "Letterboxed scene center luma should be bright, got {lb_luma}"
+    );
+    assert!(!should_hold_black_initial_frame(lb_luma, 0.1, 0.1));
+
+    // 2. Live PreviewTrailerPlayer black-frame skip + real non-black publish + zero OS windows
+    let player = PreviewTrailerPlayer::new();
+    player
+        .play_url(
+            "stage:qa_black_intro",
+            "av://lavfi:color=c=black:s=640x360:r=30:d=3",
+        )
+        .expect("load pitch-black lavfi stream");
+
+    // Hold back pitch-black frames during initial window (<1.0s) so backdrop stays visible
+    let hold_deadline = Instant::now() + Duration::from_millis(650);
+    while Instant::now() < hold_deadline {
+        assert!(
+            !player.has_visible_frame(),
+            "Pitch-black initial frames must be held back during early fade-in"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        !win32_window_probe::has_external_mpv_window(),
+        "Zero external mpv OS windows during black-frame skip"
+    );
+    assert_eq!(
+        win32_window_probe::count_visible_windows_for_current_process(),
+        0,
+        "Zero visible OS windows for PreviewTrailerPlayer"
+    );
+
+    // Switch to bright non-black scene -> publishes immediately & marks has_visible_frame() == true
+    player
+        .play_url(
+            "stage:qa_bright_scene",
+            "av://lavfi:color=c=0xFF8040:s=640x360:r=30:d=3",
+        )
+        .expect("load bright scene lavfi stream");
+    let visible_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < visible_deadline && !player.has_visible_frame() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        player.has_visible_frame(),
+        "Bright non-black scene must publish immediately and set has_visible_frame() == true"
+    );
+    assert!(player.latest_frame().is_some());
+    assert!(!win32_window_probe::has_external_mpv_window());
+    assert_eq!(win32_window_probe::count_visible_windows_for_current_process(), 0);
+
+    player.stop();
+    assert!(!player.has_visible_frame());
+    player.shutdown();
+}
+
+#[test]
+fn live_progressive_first_stream_latency_benchmark_dune() {
+    let _cb_guard = QA_CIRCUIT_BREAKER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use api::stremio::{StremioClient, StremioSession};
+    use std::sync::atomic::AtomicUsize;
+
+    let session = StremioSession::load();
+    let addons = session.stream_addons();
+    let addon_count = addons.len();
+    assert!(
+        addon_count >= 1,
+        "Expected at least 1 stream-capable addon in Stremio session"
+    );
+
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        let client = StremioClient::new();
+        let started = Instant::now();
+        let first_arrival = Arc::new(Mutex::new(None::<(u128, usize, usize)>));
+        let first_cb = Arc::clone(&first_arrival);
+        let update_calls = Arc::new(AtomicUsize::new(0));
+        let update_cb = Arc::clone(&update_calls);
+
+        let report = client
+            .fetch_streams_progressive(&addons, "movie", "tt15239678", move |partial| {
+                update_cb.fetch_add(1, Ordering::SeqCst);
+                if !partial.streams.is_empty() {
+                    let mut guard = first_cb.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some((
+                            started.elapsed().as_millis(),
+                            partial.streams.len(),
+                            partial.responded_count(),
+                        ));
+                    }
+                }
+            })
+            .await;
+
+        let total_ms = started.elapsed().as_millis();
+        let (first_ms, first_count, first_responded) = first_arrival
+            .lock()
+            .unwrap()
+            .expect("Expected live progressive streams for tt15239678 (Dune: Part Two)");
+
+        eprintln!(
+            "[QA_BENCH_STREAMS] tt15239678 (Dune: Part Two): total_stream_addons={addon_count}, first_stream={first_ms}ms ({first_count} streams after {first_responded} addons), total_complete={total_ms}ms ({} streams, ok={}, updates={})",
+            report.streams.len(),
+            report.ok_addon_count(),
+            update_calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            !report.streams.is_empty(),
+            "Expected live streams for tt15239678"
+        );
+        assert!(
+            first_ms < 2500,
+            "Progressive first-stream arrival should be fast (<2500ms, target <1500ms), got {first_ms}ms"
+        );
+    });
+}
+
+#[test]
+fn no_debrid_mode_config_detection_ranking_and_addon_skip_integration() {
+    use api::stremio::{InstalledAddon, RawAddonStream, StremioClient};
+    use core::config::{AppConfig, PreferredLang, StreamProfile};
+    use core::stream_ranker::{is_debrid_stream, rank_streams_with_options};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. AppConfig::default().has_debrid == false & backwards-compatible JSON deserialization
+    let def_cfg = AppConfig::default();
+    assert!(
+        !def_cfg.has_debrid,
+        "AppConfig::default().has_debrid MUST default to false"
+    );
+
+    let legacy_json = r#"{
+        "theme": "fusion",
+        "scale": "standard",
+        "stream_profile": "balanced",
+        "preferred_lang": "tr",
+        "ui_lang": "tr",
+        "auto_translate_tr": true
+    }"#;
+    let parsed_legacy: AppConfig =
+        serde_json::from_str(legacy_json).expect("legacy config.json without has_debrid must parse");
+    assert!(
+        !parsed_legacy.has_debrid,
+        "Legacy config.json omitting has_debrid must deserialize to has_debrid == false"
+    );
+
+    let enabled_json = r#"{"has_debrid": true}"#;
+    let parsed_enabled: AppConfig =
+        serde_json::from_str(enabled_json).expect("config with has_debrid=true must parse");
+    assert!(
+        parsed_enabled.has_debrid,
+        "Explicit has_debrid: true must deserialize as true"
+    );
+
+    // 2. InstalledAddon::is_debrid_addon() accuracy (true positives & zero false positives)
+    let mk_addon = |id: &str, name: &str, url: &str, resources: &[&str]| InstalledAddon {
+        id: id.to_string(),
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        transport_url: url.to_string(),
+        resources: resources.iter().map(|s| (*s).to_string()).collect(),
+        types: vec!["movie".to_string(), "series".to_string()],
+        catalogs: vec![],
+        official: false,
+        enabled: true,
+    };
+
+    for debrid_addon in [
+        mk_addon(
+            "com.stremio.torrentio.addon",
+            "Torrentio RD",
+            "https://torrentio.strem.fun/realdebrid=SECRETKEY/manifest.json",
+            &["stream"],
+        ),
+        mk_addon(
+            "com.stremio.torrentio.addon",
+            "Torrentio",
+            "https://torrentio.strem.fun/providers=yts|realdebrid=EXPIRED123/manifest.json",
+            &["stream"],
+        ),
+        mk_addon(
+            "org.comet.ad",
+            "Comet | AD",
+            "https://comet.elfhosted.com/alldebrid=TOKEN/manifest.json",
+            &["stream"],
+        ),
+        mk_addon(
+            "org.mediafusion.tb",
+            "MediaFusion TorBox",
+            "https://mediafusion.elfhosted.com/manifest.json",
+            &["stream"],
+        ),
+    ] {
+        assert!(
+            debrid_addon.is_debrid_addon(),
+            "Expected Debrid addon to be flagged: name='{}' url='{}'",
+            debrid_addon.name,
+            debrid_addon.transport_url
+        );
+    }
+
+    for free_addon in [
+        mk_addon(
+            "com.stremio.torrentio.addon",
+            "Torrentio",
+            "https://torrentio.strem.fun/manifest.json",
+            &["stream"],
+        ),
+        mk_addon(
+            "com.stremio.torrentio.lite",
+            "Torrentio Lite",
+            "https://torrentio.strem.fun/lite/manifest.json",
+            &["stream"],
+        ),
+        mk_addon(
+            "com.linvo.cinemeta",
+            "Cinemeta",
+            "https://v3-cinemeta.strem.io/manifest.json",
+            &["catalog", "meta"],
+        ),
+        mk_addon(
+            "org.stremio.opensubtitlesv3",
+            "OpenSubtitles v3",
+            "https://opensubtitles-v3.strem.io/manifest.json",
+            &["subtitles"],
+        ),
+        mk_addon(
+            "org.tpb.plus",
+            "ThePirateBay+",
+            "https://thepiratebay-plus.strem.fun/manifest.json",
+            &["stream"],
+        ),
+    ] {
+        assert!(
+            !free_addon.is_debrid_addon(),
+            "Free/non-debrid addon must NOT be flagged: name='{}' url='{}'",
+            free_addon.name,
+            free_addon.transport_url
+        );
+    }
+
+    // 3. Mixed Debrid + Free P2P ranking with include_debrid = false vs true
+    let mk_stream = |addon_name: &str, name: &str, title: &str, url: Option<&str>, info_hash: Option<&str>| {
+        RawAddonStream {
+            addon_id: addon_name.to_ascii_lowercase().replace(' ', "."),
+            addon_name: addon_name.to_string(),
+            name: name.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            url: url.map(|s| s.to_string()),
+            external_url: None,
+            info_hash: info_hash.map(|s| s.to_string()),
+            file_idx: Some(0),
+            binge_group: None,
+            filename: None,
+            video_size: None,
+            sources: vec![],
+            request_headers: std::collections::BTreeMap::new(),
+            is_external_hint: false,
+        }
+    };
+
+    let mixed_streams = vec![
+        // Paid Debrid 4K REMUX (scores 100 when include_debrid == true, matching real RD+ top pick)
+        mk_stream(
+            "Torrentio RD",
+            "Torrentio\n[RD+] 4K",
+            "Dune.Part.Two.2024.2160p.DV.HDR.REMUX.Atmos.HEVC.Multi-FraMeSToR.mkv\n👤 90 💾 46.4 GB ⚙️ RARBG",
+            Some("https://torrentio.strem.fun/resolve/realdebrid/SECRET/hash1/0/dune.mkv"),
+            None,
+        ),
+        // Paid Debrid 4K fast cached
+        mk_stream(
+            "Torrentio RD",
+            "Torrentio\n[RD+] 4K",
+            "Dune.Part.Two.2024.2160p.HDR.5.1.HEVC.Multi.mkv\n👤 40 💾 8.27 GB ⚙️ YTS",
+            Some("https://torrentio.strem.fun/resolve/realdebrid/SECRET/hash2/0/dune-fast.mkv"),
+            None,
+        ),
+        // Paid Debrid AllDebrid stream
+        mk_stream(
+            "Comet AD",
+            "[AD+] 4K",
+            "Dune.Part.Two.2024.2160p.WEB-DL.DV.Atmos.mkv\n💾 22.1 GB",
+            Some("https://comet.example.invalid/resolve/alldebrid/tok/dune.mkv"),
+            None,
+        ),
+        // Free P2P 4K DV high seeders (1226 seeders)
+        mk_stream(
+            "Torrentio Lite",
+            "Torrentio\n4K DV",
+            "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-FLUX.mkv\n👤 1226 💾 24.8 GB ⚙️ 1337x",
+            None,
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ),
+        // Free P2P 1080p ultra-high seeders (2500 seeders)
+        mk_stream(
+            "Torrentio Lite",
+            "Torrentio\n1080p",
+            "Dune.Part.Two.2024.1080p.BluRay.x264.DD5.1-SPARKS.mkv\n👤 2500 💾 3.1 GB ⚙️ YTS",
+            None,
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ),
+    ];
+
+    let no_debrid_res = rank_streams_with_options(
+        &mixed_streams,
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        false,
+    );
+    assert_eq!(
+        no_debrid_res.hidden_debrid_count, 3,
+        "Expected all 3 Debrid streams to be counted in hidden_debrid_count"
+    );
+    assert_eq!(
+        no_debrid_res.ranked.len(),
+        2,
+        "Only the 2 free P2P streams should remain in ranked"
+    );
+
+    let assert_not_debrid = |label: &str, item: &core::stream_ranker::RankedStream| {
+        assert!(
+            !is_debrid_stream(&item.stream, &item.meta),
+            "{label} leaked a Debrid stream: addon='{}' name='{}' title='{}'",
+            item.stream.addon_name,
+            item.stream.name,
+            item.stream.title
+        );
+        assert!(
+            item.meta.debrid_provider.is_none(),
+            "{label} has debrid_provider={:?}",
+            item.meta.debrid_provider
+        );
+        let lower_addon = item.stream.addon_name.to_ascii_lowercase();
+        assert!(
+            !lower_addon.contains("torrentio rd") && !lower_addon.contains("comet ad"),
+            "{label} leaked Debrid addon '{}'",
+            item.stream.addon_name
+        );
+    };
+
+    let best = no_debrid_res
+        .best
+        .as_ref()
+        .expect("Önerilen (best) must select free P2P stream");
+    assert_not_debrid("best (Önerilen)", best);
+    assert_eq!(best.stream.addon_name, "Torrentio Lite");
+    assert_eq!(best.meta.seeders, Some(1226));
+
+    let fastest = no_debrid_res
+        .fastest
+        .as_ref()
+        .expect("En Hızlı (fastest) must select fast free P2P stream");
+    assert_not_debrid("fastest (En Hızlı)", fastest);
+    assert_eq!(fastest.stream.addon_name, "Torrentio Lite");
+    assert_eq!(fastest.meta.seeders, Some(2500));
+
+    if let Some(ref mq) = no_debrid_res.max_quality {
+        assert_not_debrid("max_quality", mq);
+    }
+    assert!(
+        !no_debrid_res.spotlight.is_empty(),
+        "Spotlight picks must remain populated with free streams"
+    );
+    for pick in &no_debrid_res.spotlight {
+        assert_not_debrid("spotlight", &pick.stream);
+    }
+    for item in &no_debrid_res.ranked {
+        assert_not_debrid("ranked", item);
+    }
+    assert_eq!(no_debrid_res.failover_queue.len(), 2);
+    for item in &no_debrid_res.failover_queue {
+        assert_not_debrid("failover_queue", item);
+    }
+
+    // With include_debrid = true, Debrid streams MUST reappear cleanly!
+    let with_debrid_res = rank_streams_with_options(
+        &mixed_streams,
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        true,
+    );
+    assert_eq!(
+        with_debrid_res.hidden_debrid_count, 0,
+        "hidden_debrid_count must be 0 when include_debrid == true"
+    );
+    assert_eq!(
+        with_debrid_res.ranked.len(),
+        5,
+        "All 5 streams (3 Debrid + 2 Free) must reappear when include_debrid == true"
+    );
+    assert!(
+        with_debrid_res
+            .ranked
+            .iter()
+            .any(|s| is_debrid_stream(&s.stream, &s.meta)),
+        "Debrid streams must reappear when include_debrid == true"
+    );
+    let best_with_debrid = with_debrid_res.best.as_ref().unwrap();
+    assert!(
+        is_debrid_stream(&best_with_debrid.stream, &best_with_debrid.meta),
+        "With include_debrid == true, top cached RD+ 4K REMUX should rank as best"
+    );
+
+    // 4. Verify fetch_streams_progressive_filtered(..., false) skips Debrid addons with 0 HTTP hits
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        let debrid_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let debrid_port = debrid_listener.local_addr().unwrap().port();
+        let free_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free_port = free_listener.local_addr().unwrap().port();
+
+        let debrid_hits = Arc::new(AtomicUsize::new(0));
+        let debrid_hits_srv = Arc::clone(&debrid_hits);
+
+        let debrid_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = debrid_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                debrid_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"streams":[{"name":"Torrentio\n[RD+] 4K","title":"Dune.4K.mkv","url":"https://rd.invalid/a.mkv"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let free_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = free_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"streams":[{"name":"Torrentio\n4K DV","title":"Dune.Part.Two.2024.2160p.DV.mkv\n👤 1226 💾 24.8 GB","infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let debrid_addon = mk_addon(
+            "org.qa.torrentio.rd",
+            "Torrentio RD",
+            &format!("http://127.0.0.1:{debrid_port}/realdebrid=EXPIRED/manifest.json"),
+            &["stream"],
+        );
+        let free_addon = mk_addon(
+            "org.qa.torrentio.lite",
+            "Torrentio Lite",
+            &format!("http://127.0.0.1:{free_port}/lite/manifest.json"),
+            &["stream"],
+        );
+
+        let client = StremioClient::new();
+        let report = client
+            .fetch_streams_progressive_filtered(
+                &[debrid_addon, free_addon],
+                "movie",
+                "tt15239678",
+                false,
+                |_| {},
+            )
+            .await;
+
+        assert_eq!(
+            report.skipped_debrid_addons, 1,
+            "Debrid addon must be recorded in skipped_debrid_addons"
+        );
+        assert_eq!(
+            debrid_hits.load(Ordering::SeqCst),
+            0,
+            "Debrid addon must receive ZERO network requests when include_debrid == false"
+        );
+        assert_eq!(report.streams.len(), 1);
+        assert_eq!(report.streams[0].addon_name, "Torrentio Lite");
+
+        debrid_task.abort();
+        free_task.abort();
+    });
+}
+
+#[test]
+fn live_real_account_no_debrid_zero_leaks_movie_and_series() {
+    let _cb_guard = QA_CIRCUIT_BREAKER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use api::stremio::{StremioClient, StremioSession};
+    use core::config::{PreferredLang, StreamProfile};
+    use core::stream_ranker::{is_debrid_stream, rank_streams_with_options};
+
+    let session = StremioSession::load();
+    let addons = session.stream_addons();
+    assert!(
+        !addons.is_empty(),
+        "Expected stream-capable addons in Stremio session"
+    );
+
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        let client = StremioClient::new();
+        for (media_type, video_id, label) in [
+            ("movie", "tt15239678", "Dune: Part Two"),
+            ("series", "tt16358384:4:10", "Tulsa King S4E10"),
+        ] {
+            let report = client
+                .fetch_streams_progressive_filtered(&addons, media_type, video_id, false, |_| {})
+                .await;
+            let ranked = rank_streams_with_options(
+                &report.streams,
+                StreamProfile::Balanced,
+                PreferredLang::Tr,
+                false,
+            );
+
+            assert!(
+                !ranked.ranked.is_empty(),
+                "Expected free P2P/HTTP streams for {label} ({video_id})"
+            );
+            assert!(
+                ranked.best.is_some(),
+                "Expected Önerilen (best) free stream for {label}"
+            );
+            assert!(
+                ranked.fastest.is_some(),
+                "Expected En Hızlı (fastest) free stream for {label}"
+            );
+
+            for item in ranked
+                .ranked
+                .iter()
+                .chain(ranked.best.iter())
+                .chain(ranked.fastest.iter())
+                .chain(ranked.spotlight.iter().map(|p| &p.stream))
+                .chain(ranked.failover_queue.iter())
+            {
+                assert!(
+                    !is_debrid_stream(&item.stream, &item.meta),
+                    "{label}: Debrid stream leaked: addon='{}' name='{}' title='{}'",
+                    item.stream.addon_name,
+                    item.stream.name,
+                    item.stream.title
+                );
+                assert!(
+                    item.meta.debrid_provider.is_none(),
+                    "{label}: debrid_provider leaked: {:?}",
+                    item.meta.debrid_provider
+                );
+                let combined_lower = format!(
+                    "{} {} {} {}",
+                    item.stream.addon_name,
+                    item.stream.name,
+                    item.stream.title,
+                    item.stream.url.as_deref().unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                for forbidden in [
+                    "torrentio rd",
+                    "[rd+]",
+                    "[ad+]",
+                    "[tb+]",
+                    "[pm+]",
+                    "realdebrid",
+                    "real-debrid",
+                    "alldebrid",
+                    "torbox",
+                ] {
+                    assert!(
+                        !combined_lower.contains(forbidden),
+                        "{label}: forbidden Debrid marker '{forbidden}' leaked into stream: addon='{}' name='{}'",
+                        item.stream.addon_name,
+                        item.stream.name
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn username_privacy_display_username_and_static_ui_email_audit() {
+    use api::stremio::StremioSession;
+
+    // 1. StremioSession::display_username() privacy invariants
+    let mut s_email_only = StremioSession::guest();
+    s_email_only.auth_key = "tok_test".to_string();
+    s_email_only.email = "cinema_fan@example.com".to_string();
+    s_email_only.username = None;
+    let d1 = s_email_only.display_username();
+    assert_eq!(d1, "cinema_fan");
+    assert!(
+        !d1.contains('@') && !d1.to_ascii_lowercase().contains("example.com"),
+        "display_username() must NEVER leak '@' or domain, got '{d1}'"
+    );
+
+    // 2. Clean non-email fullname / username is preferred over email local part
+    let mut s_fullname = s_email_only.clone();
+    s_fullname.username = Some("Cinema Fan".to_string());
+    let d2 = s_fullname.display_username();
+    assert_eq!(d2, "Cinema Fan");
+    assert!(!d2.contains('@'));
+
+    // 3. Username containing '@' (some Stremio profiles copy email into fullname) MUST be rejected
+    let mut s_email_in_username = s_email_only.clone();
+    s_email_in_username.username = Some("cinema_fan@example.com".to_string());
+    let d3 = s_email_in_username.display_username();
+    assert_eq!(d3, "cinema_fan");
+    assert!(!d3.contains('@'));
+
+    // 4. Whitespace-only username falls back cleanly to email local part
+    let mut s_blank_username = StremioSession::guest();
+    s_blank_username.email = "  cinema.fan@proton.me  ".to_string();
+    s_blank_username.username = Some("   ".to_string());
+    assert_eq!(s_blank_username.display_username(), "cinema.fan");
+
+    // 5. Empty or malformed '@' email falls back to "Kullanıcı"
+    let s_empty = StremioSession::guest();
+    assert_eq!(s_empty.display_username(), "Kullanıcı");
+
+    let mut s_malformed = StremioSession::guest();
+    s_malformed.email = "@domain-only.com".to_string();
+    assert_eq!(s_malformed.display_username(), "Kullanıcı");
+
+    // 6. Legacy session.json omitting `username` deserializes cleanly without exposing email
+    let legacy_json = r#"{
+        "auth_key": "legacy_token",
+        "email": "cinema_fan@example.com",
+        "user_id": "uid_123"
+    }"#;
+    let parsed_legacy: StremioSession =
+        serde_json::from_str(legacy_json).expect("legacy session.json without username must parse");
+    assert!(parsed_legacy.username.is_none());
+    assert_eq!(parsed_legacy.display_username(), "cinema_fan");
+    assert!(!parsed_legacy.display_username().contains('@'));
+
+    // 7. logout_to_guest() clears username & email cleanly
+    let mut s_logout = s_fullname.clone();
+    s_logout.logout_to_guest();
+    assert!(s_logout.username.is_none());
+    assert!(s_logout.email.is_empty());
+    assert_eq!(s_logout.display_username(), "Kullanıcı");
+
+    // 8. Real loaded local session (if authenticated) NEVER contains '@'
+    let real_session = StremioSession::load();
+    let real_display = real_session.display_username();
+    assert!(!real_display.trim().is_empty());
+    assert!(
+        !real_display.contains('@'),
+        "Real local session display_username() leaked '@': '{real_display}'"
+    );
+
+    // 9. Static UI source audit: ZERO src/ui/** files may reference `session.email` directly!
+    let root = manifest_dir();
+    let ui_dir = root.join("src").join("ui");
+    let mut ui_files = Vec::new();
+    collect_rs_files(&ui_dir, &mut ui_files);
+    assert!(
+        ui_files.len() >= 14,
+        "Expected at least 14 UI source files under src/ui/**, found {}",
+        ui_files.len()
+    );
+
+    let mut violations = Vec::new();
+    for file in &ui_files {
+        let content = fs::read_to_string(file)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {}", file.display(), e));
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains("session.email") {
+                violations.push(format!(
+                    "{}:{} references session.email directly (must use session.display_username()): {}",
+                    file.display(),
+                    idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Username privacy static UI audit failed — found direct session.email references:\n{}",
+        violations.join("\n")
+    );
+
+    // Confirm all 3 account-displaying UI surfaces explicitly call display_username()
+    for rel in [
+        "src/ui/shell.rs",
+        "src/ui/library.rs",
+        "src/ui/addons_settings.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("Failed to read {rel}: {e}"));
+        assert!(
+            src.contains("display_username()"),
+            "{rel} must render account identity via session.display_username()"
+        );
+        if rel == "src/ui/shell.rs" {
+            assert!(
+                src.contains("Sunucu 11470"),
+                "src/ui/shell.rs must clearly label online local streaming server as 'Sunucu 11470'"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_streaming_server_auto_start_silent_and_torrent_stream_registration() {
+    use api::stremio::{default_guest_addons, StremioClient};
+    use player::server::{
+        discover_local_streaming_server, managed_streaming_server_pid,
+        shutdown_managed_streaming_server, streaming_server_test_lock, StreamInput, StreamKind,
+        StreamingBridge, DEFAULT_STREAMING_SERVER_URL,
+    };
+
+    struct ManagedServerCleanupGuard {
+        should_cleanup: bool,
+    }
+    impl Drop for ManagedServerCleanupGuard {
+        fn drop(&mut self) {
+            if self.should_cleanup {
+                shutdown_managed_streaming_server();
+            }
+        }
+    }
+
+    // 1. Verify local Stremio runtime discovery on this Windows machine
+    let spec = discover_local_streaming_server()
+        .expect("Expected local Stremio streaming server runtime (stremio-runtime.exe + server.js) on disk");
+    assert!(
+        spec.program.is_file(),
+        "Discovered streaming server program does not exist: {}",
+        spec.program.display()
+    );
+
+    let rt = tokio_runtime();
+
+    // 2. Fetch a real P2P torrent stream (prefer live Torrentio Lite for Tulsa King) first
+    let (info_hash, file_idx, sources) = rt.block_on(async {
+        let client = StremioClient::new();
+        let guest_stream_addons: Vec<_> = default_guest_addons()
+            .into_iter()
+            .filter(|a| a.supports_resource("stream"))
+            .collect();
+        let live_report = client
+            .fetch_streams_progressive_filtered(
+                &guest_stream_addons,
+                "series",
+                "tt16358384:4:10",
+                false,
+                |_| {},
+            )
+            .await;
+
+        live_report
+            .streams
+            .into_iter()
+            .find_map(|s| {
+                s.info_hash
+                    .map(|h| (h, s.file_idx.map(|i| i as i32), s.sources))
+            })
+            .unwrap_or_else(|| {
+                // Public Big Buck Bunny torrent hash fallback if upstream addon is unreachable
+                (
+                    "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c".to_string(),
+                    Some(0),
+                    vec![
+                        "tracker:udp://tracker.opentrackr.org:1337/announce".to_string(),
+                        "tracker:udp://open.stealth.si:80/announce".to_string(),
+                    ],
+                )
+            })
+    });
+
+    // Serialize cleanly with unit tests in src/player/server.rs that also manage 127.0.0.1:11470.
+    let _server_test_guard = streaming_server_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let bridge = StreamingBridge::with_base_url(DEFAULT_STREAMING_SERVER_URL);
+    let was_already_online = bridge.check_health().online;
+    let _cleanup = ManagedServerCleanupGuard {
+        should_cleanup: !was_already_online,
+    };
+
+    // 3. Concurrent single-flight ensure_server_running_async() must auto-start silently
+    //    (or fast-path if already online) and return online == true with HTTP 200 on /settings
+    rt.block_on(async {
+        let (res_a, res_b) = tokio::join!(
+            bridge.ensure_server_running_async(),
+            bridge.ensure_server_running_async()
+        );
+        let health_a = res_a.expect("ensure_server_running_async (call 1) must succeed");
+        let health_b = res_b.expect("ensure_server_running_async (call 2) must succeed");
+
+        assert!(health_a.online, "Streaming server must report online == true");
+        assert!(health_b.online, "Concurrent call must also report online == true");
+        assert!(
+            health_a
+                .server_version
+                .as_deref()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
+            "Expected non-empty server_version from /settings, got {:?}",
+            health_a.server_version
+        );
+
+        // Verify direct HTTP GET http://127.0.0.1:11470/settings returns HTTP 200
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap();
+        let settings_resp = http
+            .get(format!("{DEFAULT_STREAMING_SERVER_URL}/settings"))
+            .send()
+            .await
+            .expect("GET http://127.0.0.1:11470/settings must succeed");
+        assert_eq!(
+            settings_resp.status().as_u16(),
+            200,
+            "GET /settings must return HTTP 200 OK"
+        );
+
+        // Verify CREATE_NO_WINDOW: any AetherPlayer-spawned stremio-runtime.exe has ZERO visible OS windows!
+        #[cfg(target_os = "windows")]
+        if let Some(pid) = managed_streaming_server_pid() {
+            assert_eq!(
+                win32_window_probe::count_visible_windows_for_pid(pid),
+                0,
+                "Spawned stremio-runtime.exe (PID {pid}) MUST have ZERO visible console/app windows!"
+            );
+        }
+    });
+
+    // 4. Synchronously resolve & verify the real torrent stream OUTSIDE Tokio runtime
+    let stream_input =
+        StreamInput::torrent(info_hash.clone(), file_idx).with_sources(sources.clone());
+    let resolved = bridge.resolve_and_verify(&stream_input).unwrap_or_else(|e| {
+        panic!(
+            "resolve_and_verify failed unexpectedly (must NEVER say 127.0.0.1:11470 kapalı): {e}"
+        )
+    });
+    assert!(resolved.requires_server);
+    assert_eq!(resolved.kind, StreamKind::TorrentServer);
+    assert!(
+        resolved.url.starts_with("http://127.0.0.1:11470/"),
+        "Expected local 11470 stream URL, got {}",
+        resolved.url
+    );
+
+    // 5. Register torrent trackers via warm_register_torrent_async() AND confirm server accepts
+    //    POST /{infoHash}/create (HTTP 200) cleanly even on cold DHT bootstrap.
+    let normalized_hash = resolved.info_hash.clone().unwrap();
+    rt.block_on(async {
+        let warm_ok = bridge
+            .warm_register_torrent_async(&normalized_hash, &sources)
+            .await;
+        if !warm_ok {
+            // Re-ensure server is online (guards against sibling unit test calling shutdown in parallel)
+            let ensured = bridge
+                .ensure_server_running_async()
+                .await
+                .expect("ensure_server_running_async must auto-heal if server restarted");
+            assert!(ensured.online);
+
+            // Cold DHT metadata fetch can exceed the 1.8s warm-up cap while engine stays registered;
+            // verify directly with a generous timeout that POST /{hash}/create returns HTTP 200.
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .build()
+                .unwrap();
+            let payload = serde_json::json!({
+                "torrent": {
+                    "infoHash": normalized_hash,
+                    "announce": [],
+                },
+                "peerSearch": {
+                    "min": 40,
+                    "max": 150,
+                    "sources": [format!("dht:{normalized_hash}")],
+                }
+            });
+            let resp = http
+                .post(format!(
+                    "{DEFAULT_STREAMING_SERVER_URL}/{normalized_hash}/create"
+                ))
+                .json(&payload)
+                .send()
+                .await
+                .expect("POST /{hash}/create must succeed on auto-started local server");
+            assert!(
+                resp.status().is_success(),
+                "POST /{normalized_hash}/create returned unexpected status {}",
+                resp.status()
+            );
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .expect("POST /{hash}/create must return JSON torrent metadata");
+            assert_eq!(
+                body.get("infoHash").and_then(|v| v.as_str()),
+                Some(normalized_hash.as_str()),
+                "Server /create response must echo registered infoHash"
+            );
+        }
+    });
+
+    if !was_already_online {
+        shutdown_managed_streaming_server();
+        assert!(
+            managed_streaming_server_pid().is_none(),
+            "Managed streaming server child must clean up completely on shutdown"
+        );
+    }
+}
+
+#[test]
+fn live_imdb_advanced_discover_post_apocalyptic_and_turkish_concept_search() {
+    use api::discover::{
+        clear_discover_cache, fetch_imdb_advanced_discover, resolve_concept_keywords,
+        search_smart_with_concepts, AdvancedDiscoverQuery, DiscoverTheme,
+    };
+    use api::stremio::{default_guest_addons, DiscoverSort, DiscoverYearRange, StremioClient};
+
+    // 1. All 16 curated DiscoverTheme variants have clean metadata, verified IMDb keywords & loose parsing
+    assert_eq!(
+        DiscoverTheme::ALL.len(),
+        16,
+        "Expected all 16 curated DiscoverTheme variants"
+    );
+    for &theme in DiscoverTheme::ALL {
+        assert!(!theme.id_str().is_empty());
+        assert!(!theme.label_tr().is_empty());
+        assert!(!theme.short_desc_tr().is_empty());
+        assert!(
+            !theme.imdb_keywords().is_empty() || !theme.imdb_any_genres().is_empty(),
+            "Theme {:?} must define IMDb keywords or genres",
+            theme
+        );
+        assert_eq!(
+            DiscoverTheme::from_str_loose(theme.id_str()),
+            Some(theme),
+            "id_str round-trip failed for {:?}",
+            theme
+        );
+        assert_eq!(
+            DiscoverTheme::from_str_loose(theme.label_tr()),
+            Some(theme),
+            "label_tr round-trip failed for {:?}",
+            theme
+        );
+    }
+    assert_eq!(
+        DiscoverTheme::from_str_loose("kıyamet sonrası"),
+        Some(DiscoverTheme::PostApocalyptic)
+    );
+
+    // 2. Turkish concept resolver recognizes Post-Apocalyptic + media-type hints cleanly
+    let c1 = resolve_concept_keywords("post-apokaliptik")
+        .expect("resolve_concept_keywords must match 'post-apokaliptik'");
+    assert_eq!(c1.theme, Some(DiscoverTheme::PostApocalyptic));
+    assert_eq!(c1.label_tr, "Post-Apokaliptik");
+    assert!(c1.imdb_keywords.iter().any(|k| k == "post-apocalypse"));
+
+    let c2 = resolve_concept_keywords("post apokaliptik diziler")
+        .expect("resolve_concept_keywords must match 'post apokaliptik diziler'");
+    assert_eq!(c2.theme, Some(DiscoverTheme::PostApocalyptic));
+    assert_eq!(c2.suggested_media_type.as_deref(), Some("series"));
+
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        clear_discover_cache();
+
+        // 3. Live IMDb advancedTitleSearch: Post-Apocalyptic Series (2020s, IMDb >= 7.0)
+        let series_q = AdvancedDiscoverQuery {
+            media_type: "series".to_string(),
+            genre: None,
+            theme: Some(DiscoverTheme::PostApocalyptic),
+            custom_keyword: None,
+            year_range: DiscoverYearRange::Decade2020s,
+            min_imdb: Some(7.0),
+            sort: DiscoverSort::Recommended,
+            after_cursor: None,
+            limit: 24,
+        };
+        let t_series = Instant::now();
+        let series_page = fetch_imdb_advanced_discover(&series_q)
+            .await
+            .expect("Live IMDb Post-Apocalyptic series discover must succeed");
+        let series_ms = t_series.elapsed().as_millis();
+        assert!(
+            series_page.items.len() >= 10,
+            "Expected >= 10 Post-Apocalyptic series, got {} ({}ms)",
+            series_page.items.len(),
+            series_ms
+        );
+        let series_names: Vec<String> = series_page
+            .items
+            .iter()
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect();
+        let recognized_series = [
+            "fallout",
+            "the last of us",
+            "silo",
+            "paradise",
+            "station eleven",
+            "sweet tooth",
+            "twisted metal",
+            "the walking dead",
+        ];
+        assert!(
+            recognized_series
+                .iter()
+                .any(|known| series_names.iter().any(|n| n.contains(known))),
+            "Expected recognizable current Post-Apocalyptic series (Fallout / The Last of Us / Silo / etc.), got {:?}",
+            &series_names[..series_names.len().min(10)]
+        );
+        for item in series_page.items.iter().take(10) {
+            assert!(
+                item.id.starts_with("tt"),
+                "Expected IMDb tt-id, got {}",
+                item.id
+            );
+            assert!(
+                item.poster
+                    .as_deref()
+                    .map(|p| p.starts_with("http"))
+                    .unwrap_or(false),
+                "Expected valid poster URL for {}",
+                item.name
+            );
+            assert!(
+                item.release_info
+                    .as_deref()
+                    .map(|y| !y.trim().is_empty())
+                    .unwrap_or(false),
+                "Expected release year for {}",
+                item.name
+            );
+            assert!(
+                item.imdb_rating
+                    .as_deref()
+                    .and_then(|r| r.parse::<f32>().ok())
+                    .map(|v| v >= 6.9)
+                    .unwrap_or(false),
+                "Expected IMDb rating >= 7.0 for {}, got {:?}",
+                item.name,
+                item.imdb_rating
+            );
+            assert!(
+                item.description
+                    .as_deref()
+                    .map(|d| d.trim().len() >= 15)
+                    .unwrap_or(false),
+                "Expected non-empty plot description for {}",
+                item.name
+            );
+        }
+
+        // 4. Live IMDb advancedTitleSearch: Post-Apocalyptic Movies (IMDb >= 7.0)
+        let movie_q = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            genre: None,
+            theme: Some(DiscoverTheme::PostApocalyptic),
+            custom_keyword: None,
+            year_range: DiscoverYearRange::All,
+            min_imdb: Some(7.0),
+            sort: DiscoverSort::Recommended,
+            after_cursor: None,
+            limit: 24,
+        };
+        let movie_page = fetch_imdb_advanced_discover(&movie_q)
+            .await
+            .expect("Live IMDb Post-Apocalyptic movie discover must succeed");
+        assert!(
+            movie_page.items.len() >= 10,
+            "Expected >= 10 Post-Apocalyptic movies, got {}",
+            movie_page.items.len()
+        );
+        let movie_names: Vec<String> = movie_page
+            .items
+            .iter()
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect();
+        let recognized_movies = [
+            "mad max",
+            "furiosa",
+            "28 years later",
+            "28 days later",
+            "a quiet place",
+            "children of men",
+            "the road",
+            "i am legend",
+            "wall-e",
+            "war for the planet of the apes",
+            "endgame",
+            "flow",
+        ];
+        assert!(
+            recognized_movies
+                .iter()
+                .any(|known| movie_names.iter().any(|n| n.contains(known))),
+            "Expected recognizable Post-Apocalyptic movies, got {:?}",
+            &movie_names[..movie_names.len().min(10)]
+        );
+
+        // 5. Cursor pagination (`after_cursor`) returns distinct page 2 with ZERO overlap
+        let all_q1 = AdvancedDiscoverQuery {
+            media_type: "all".to_string(),
+            theme: Some(DiscoverTheme::PostApocalyptic),
+            limit: 20,
+            ..Default::default()
+        };
+        let p1 = fetch_imdb_advanced_discover(&all_q1)
+            .await
+            .expect("Post-Apocalyptic all page 1 must succeed");
+        assert!(p1.has_next_page, "Expected has_next_page == true");
+        let cursor = p1
+            .next_cursor
+            .clone()
+            .expect("Expected non-empty next_cursor on page 1");
+        let p2 = fetch_imdb_advanced_discover(&AdvancedDiscoverQuery {
+            after_cursor: Some(cursor),
+            ..all_q1
+        })
+        .await
+        .expect("Post-Apocalyptic all page 2 must succeed");
+        assert!(
+            p2.items.len() >= 10,
+            "Expected >= 10 page 2 items, got {}",
+            p2.items.len()
+        );
+        let p1_ids: HashSet<&str> = p1.items.iter().map(|m| m.id.as_str()).collect();
+        let overlap: Vec<&str> = p2
+            .items
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|id| p1_ids.contains(id))
+            .collect();
+        assert!(
+            overlap.is_empty(),
+            "Cursor pagination page 2 overlapped page 1 IDs: {:?}",
+            overlap
+        );
+
+        // 6. Live Turkish concept search: "post-apokaliptik" & "post apokaliptik diziler"
+        let client = StremioClient::new();
+        let addons = default_guest_addons();
+
+        let search_any = search_smart_with_concepts(&client, &addons, "post-apokaliptik")
+            .await
+            .expect("Live concept search 'post-apokaliptik' must succeed");
+        assert_eq!(search_any.concept_label_tr.as_deref(), Some("Post-Apokaliptik"));
+        assert_eq!(search_any.concept_theme, Some(DiscoverTheme::PostApocalyptic));
+        assert!(
+            search_any.items.len() >= 12,
+            "Expected >= 12 results for 'post-apokaliptik', got {}",
+            search_any.items.len()
+        );
+
+        let search_series = search_smart_with_concepts(&client, &addons, "post apokaliptik diziler")
+            .await
+            .expect("Live concept search 'post apokaliptik diziler' must succeed");
+        assert_eq!(
+            search_series.concept_label_tr.as_deref(),
+            Some("Post-Apokaliptik")
+        );
+        assert_eq!(
+            search_series.concept_theme,
+            Some(DiscoverTheme::PostApocalyptic)
+        );
+        assert_eq!(
+            search_series.suggested_media_type.as_deref(),
+            Some("series")
+        );
+        assert!(
+            search_series.items.len() >= 12,
+            "Expected >= 12 results for 'post apokaliptik diziler', got {}",
+            search_series.items.len()
+        );
+        assert!(
+            search_series
+                .items
+                .iter()
+                .take(10)
+                .filter(|m| m.media_type == "series")
+                .count()
+                >= 8,
+            "Expected top results of 'post apokaliptik diziler' to prioritize series"
+        );
+    });
+}
+
+#[test]
+fn proactive_prewarm_turkish_batch_and_zero_ms_cached_lookup() {
+    use core::translate::{
+        get_cached_turkish, get_cached_turkish_map, is_likely_turkish, prewarm_turkish_batch,
+    };
+
+    let sample_synopses = vec![
+        "In a future, post-apocalyptic Los Angeles brought about by nuclear decimation, citizens must live in underground bunkers to protect themselves from radiation, mutants and bandits.".to_string(),
+        "After a global pandemic destroys civilization, a hardened survivor takes charge of a fourteen-year-old girl who may be humanity's last hope.".to_string(),
+        "Men and women live in a giant silo underground with several regulations which they believe are in place to protect them from the toxic and ruined world on the surface.".to_string(),
+    ];
+
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        let _newly = prewarm_turkish_batch(sample_synopses.clone()).await;
+
+        // 1. Single-key get_cached_turkish & bulk get_cached_turkish_map must hit in 0ms (< 1ms) with ZERO network!
+        let t_single = Instant::now();
+        for s in &sample_synopses {
+            let tr = get_cached_turkish(s).unwrap_or_else(|| {
+                panic!("Expected prewarmed synopsis to be cached in RAM/disk: {s}")
+            });
+            assert!(
+                !tr.trim().is_empty() && !tr.eq_ignore_ascii_case(s),
+                "Cached Turkish translation must differ from English source: '{tr}'"
+            );
+            assert!(
+                is_likely_turkish(&tr),
+                "Expected genuine Turkish translation from prewarm_turkish_batch, got: '{tr}'"
+            );
+        }
+        let single_elapsed = t_single.elapsed();
+        assert!(
+            single_elapsed < Duration::from_millis(2),
+            "get_cached_turkish for 3 prewarmed synopses took {:?} (must be < 1ms / 0ms cache hit)",
+            single_elapsed
+        );
+
+        let t_bulk = Instant::now();
+        let bulk_map = get_cached_turkish_map(&sample_synopses);
+        let bulk_elapsed = t_bulk.elapsed();
+        assert_eq!(
+            bulk_map.len(),
+            sample_synopses.len(),
+            "get_cached_turkish_map must return all 3 cached translations"
+        );
+        assert!(
+            bulk_elapsed < Duration::from_millis(2),
+            "get_cached_turkish_map took {:?} (must be 0ms single-lock lookup)",
+            bulk_elapsed
+        );
+
+        // 2. Second prewarm_turkish_batch call on already-cached synopses MUST skip network (0ms, empty delta)
+        let t_repeat = Instant::now();
+        let repeat_delta = prewarm_turkish_batch(sample_synopses.clone()).await;
+        let repeat_elapsed = t_repeat.elapsed();
+        assert!(
+            repeat_delta.is_empty(),
+            "Repeat prewarm_turkish_batch on already-cached texts must perform 0 translations"
+        );
+        assert!(
+            repeat_elapsed < Duration::from_millis(5),
+            "Repeat prewarm_turkish_batch on cached texts took {:?} (expected instant cache skip)",
+            repeat_elapsed
+        );
+    });
+}
+
+#[test]
+fn balanced_hover_maximized_config_and_ai_sub_backup_redaction() {
+    use core::config::{AiSubtitleProvider, AiSubtitleTone, AppConfig, HoverDelayMode};
+    use core::library::{export_backup_json, import_backup_json, LibraryStore};
+
+    // 1. HoverDelayMode exact timings & AppConfig defaults
+    assert_eq!(HoverDelayMode::Fast800ms.delay_ms(), Some(800));
+    assert_eq!(HoverDelayMode::Balanced1200ms.delay_ms(), Some(1150));
+    assert_eq!(HoverDelayMode::Slow1800ms.delay_ms(), Some(1750));
+    assert_eq!(HoverDelayMode::ManualOnly.delay_ms(), None);
+
+    let default_cfg = AppConfig::default();
+    assert_eq!(default_cfg.hover_delay_mode, HoverDelayMode::Balanced1200ms);
+    assert!(
+        default_cfg.start_maximized,
+        "AppConfig::default().start_maximized must be true"
+    );
+    assert_eq!(default_cfg.ai_sub.provider, AiSubtitleProvider::Auto);
+    assert_eq!(default_cfg.ai_sub.tone, AiSubtitleTone::NaturalCinema);
+    assert_eq!(default_cfg.ai_sub.batch_size, 35);
+    assert_eq!(default_cfg.ai_sub.context_window, 3);
+
+    // 2. Legacy config.json (missing hover_delay_mode, start_maximized, ai_sub) deserializes cleanly
+    let legacy_json = r#"{
+        "theme": "fusion",
+        "ui_scale": "standard",
+        "preferred_lang": "tr"
+    }"#;
+    let parsed_legacy: AppConfig =
+        serde_json::from_str(legacy_json).expect("legacy config.json must parse cleanly");
+    assert_eq!(parsed_legacy.hover_delay_mode, HoverDelayMode::Balanced1200ms);
+    assert!(parsed_legacy.start_maximized);
+    assert!(!parsed_legacy.has_debrid);
+    assert_eq!(parsed_legacy.ai_sub.provider, AiSubtitleProvider::Auto);
+    assert_eq!(parsed_legacy.ai_sub.tone, AiSubtitleTone::NaturalCinema);
+
+    // 3. export_backup_json MUST redact ai_sub.api_key so secrets never leak to disk
+    let mut cfg_with_secret = AppConfig::default();
+    cfg_with_secret.ai_sub.provider = AiSubtitleProvider::Gemini;
+    cfg_with_secret.ai_sub.api_key = "AIzaSyQA_SUPER_SECRET_KEY_99999".to_string();
+    cfg_with_secret.ai_sub.model = "gemini-2.5-flash".to_string();
+    let backup_json = export_backup_json(&cfg_with_secret, &LibraryStore::default())
+        .expect("export_backup_json must succeed");
+    assert!(
+        !backup_json.contains("AIzaSyQA_SUPER_SECRET_KEY_99999"),
+        "export_backup_json MUST NEVER serialize ai_sub.api_key!"
+    );
+    let restored = import_backup_json(&backup_json).expect("import_backup_json must succeed");
+    assert!(
+        restored.config.ai_sub.api_key.is_empty(),
+        "Restored backup config must have empty api_key"
+    );
+    assert_eq!(restored.config.ai_sub.provider, AiSubtitleProvider::Gemini);
+    assert_eq!(restored.config.ai_sub.model, "gemini-2.5-flash");
+
+    // 4. Static verification of stillness-dwell (10px), post-scroll cooldown (450ms) & maximized launch in src/app.rs
+    let root = manifest_dir();
+    let app_src = fs::read_to_string(root.join("src/app.rs")).unwrap();
+    for token in [
+        "HOVER_POST_SCROLL_COOLDOWN_MS: u64 = 450",
+        "HOVER_STILLNESS_MOVE_THRESHOLD_PX: f32 = 10.0",
+        "HOVER_SILENT_PREWARM_DELAY_MS: u64 = 120",
+        "HOVER_TRAILER_DECODE_DELAY_MS: u64 = 150",
+        "pub fn exceeds_hover_stillness_threshold",
+        "pub fn should_suppress_auto_hover",
+        "is_window_active()",
+        "WindowBounds::Maximized",
+    ] {
+        assert!(
+            app_src.contains(token),
+            "src/app.rs missing required balanced-hover / maximized token: {token}"
+        );
+    }
+}
+
+#[test]
+fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
+    use core::ai_subtitles::{
+        discover_ffmpeg_path, is_text_subtitle_codec, resolve_active_backend,
+        translate_cues_with_ai_progressive, AiSubtitleConfig, AiSubtitleError, AiSubtitleProvider,
+        AiSubtitleTone, MediaSubtitleContext,
+    };
+    use core::subtitles::SubtitleCue;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Strict ZERO Google Translate static audit across subtitle backend & player subtitle UI
+    let root = manifest_dir();
+    for rel in [
+        "src/core/subtitles.rs",
+        "src/core/ai_subtitles.rs",
+        "src/ui/cinema_player.rs",
+        "src/ui/player_panel.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("Failed to read {rel}: {e}"));
+        let code_only = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let lower = code_only.to_ascii_lowercase();
+        assert!(
+            !lower.contains("translate.googleapis.com")
+                && !lower.contains("google translate")
+                && !lower.contains("translate_api_base"),
+            "{rel} MUST contain ZERO Google Translate URLs or references!"
+        );
+    }
+
+    // 2. Verify Stremio FFmpeg discovery & text vs bitmap subtitle codec filtering
+    assert!(is_text_subtitle_codec(Some("subrip")));
+    assert!(is_text_subtitle_codec(Some("ass")));
+    assert!(is_text_subtitle_codec(Some("webvtt")));
+    assert!(!is_text_subtitle_codec(Some("hdmv_pgs_subtitle")));
+    assert!(!is_text_subtitle_codec(Some("dvd_subtitle")));
+    assert!(
+        discover_ffmpeg_path().is_some(),
+        "Expected local Stremio ffmpeg.exe to be discovered for embedded subtitle extraction"
+    );
+
+    // 3. Verify explicit unconfigured provider returns NotConfigured (NEVER falls back to Google Translate)
+    let rt = tokio_runtime();
+    rt.block_on(async {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let bad_ollama = AiSubtitleConfig {
+            provider: AiSubtitleProvider::Ollama,
+            api_key: String::new(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: String::new(),
+            batch_size: 35,
+            context_window: 3,
+            tone: AiSubtitleTone::NaturalCinema,
+        };
+        let err = resolve_active_backend(&bad_ollama, &http)
+            .await
+            .expect_err("Unreachable Ollama must fail cleanly with typed error");
+        assert!(
+            matches!(
+                err,
+                AiSubtitleError::NotConfigured(_) | AiSubtitleError::Network(_)
+            ),
+            "Unexpected error variant: {:?}",
+            err
+        );
+
+        // 4. End-to-end progressive multi-batch AI translation against local mock OpenAI-compatible LLM
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let req_count_inner = Arc::clone(&req_count_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut content_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+
+                    while let Ok(n) = sock.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(he), Some(cl)) = (header_end, content_len) {
+                            if raw.len() >= he + cl {
+                                break;
+                            }
+                        }
+                    }
+
+                    req_count_inner.fetch_add(1, Ordering::SeqCst);
+                    let body_str = header_end
+                        .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                        .unwrap_or_default();
+
+                    let mut translated_items = Vec::new();
+                    if let Ok(req_json) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                        if let Some(user_msg) = req_json["messages"][1]["content"].as_str() {
+                            if let Some(json_start) = user_msg.find("{\"items\":") {
+                                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(
+                                    &user_msg[json_start..],
+                                ) {
+                                    if let Some(arr) = inner["items"].as_array() {
+                                        for item in arr {
+                                            if let (Some(id), Some(en)) =
+                                                (item["id"].as_u64(), item["en"].as_str())
+                                            {
+                                                translated_items.push(serde_json::json!({
+                                                    "id": id,
+                                                    "tr": format!("Türkçe satır {id}: {en}")
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let assistant_content =
+                        serde_json::json!({ "items": translated_items }).to_string();
+                    let resp_body = serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": assistant_content }
+                        }]
+                    })
+                    .to_string();
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http_resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 22 cues -> Batch 0 = 15 cues (fast-start partial VTT), Batch 1 = 7 cues (final VTT)
+        let cues: Vec<SubtitleCue> = (1..=22)
+            .map(|i| SubtitleCue {
+                start_sec: (i as f64) * 2.0,
+                end_sec: (i as f64) * 2.0 + 1.8,
+                text: format!("<i>Survivor line {i} in the wasteland.</i>"),
+            })
+            .collect();
+
+        let cfg = AiSubtitleConfig {
+            provider: AiSubtitleProvider::OpenAiCompatible,
+            api_key: "sk-qa-local-test".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "qa-mock-cinema-tr".to_string(),
+            batch_size: 20,
+            context_window: 3,
+            tone: AiSubtitleTone::NaturalCinema,
+        };
+        let media_ctx = MediaSubtitleContext {
+            title: "Fallout".to_string(),
+            media_type: "series".to_string(),
+            season: Some(1),
+            episode: Some(1),
+            extra_note: None,
+        };
+        let unique_source = format!(
+            "qa-integration-ai-sub-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
+        let mut progress_events = Vec::new();
+        let final_prog = translate_cues_with_ai_progressive(
+            &http,
+            &cfg,
+            77,
+            &cues,
+            &media_ctx,
+            &unique_source,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            |p| progress_events.push(p),
+        )
+        .await
+        .expect("Progressive AI subtitle translation must succeed against mock LLM");
+
+        assert!(
+            progress_events.len() >= 2,
+            "Expected >= 2 progressive emissions (partial fast-start + final), got {}",
+            progress_events.len()
+        );
+        assert!(
+            progress_events[0].is_partial && progress_events[0].translated_cues == 15,
+            "Expected fast-start Batch 0 to emit 15 translated cues, got {:?}",
+            progress_events[0]
+        );
+        assert!(!final_prog.is_partial && final_prog.percent == 100 && !final_prog.from_cache);
+        assert!(final_prog.vtt_path.is_file(), "Final TR VTT must exist on disk");
+        assert!(
+            final_prog
+                .dual_vtt_path
+                .as_ref()
+                .map(|p| p.is_file())
+                .unwrap_or(false),
+            "Final Dual TR+EN VTT must exist on disk"
+        );
+        let vtt_body = fs::read_to_string(&final_prog.vtt_path).unwrap();
+        assert!(vtt_body.contains("WEBVTT"));
+        assert!(vtt_body.contains("Türkçe satır 1:"));
+        assert!(vtt_body.contains("Türkçe satır 22:"));
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            2,
+            "Expected exactly 2 LLM batch requests for 22 cues (15 + 7)"
+        );
+
+        // 5. Second run on same source_key MUST hit disk cache in 0ms with 0 extra LLM requests
+        let t_cache = Instant::now();
+        let cached_prog = translate_cues_with_ai_progressive(
+            &http,
+            &cfg,
+            78,
+            &cues,
+            &media_ctx,
+            &unique_source,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("Cached AI subtitle run must succeed");
+        let cache_ms = t_cache.elapsed().as_millis();
+        assert!(cached_prog.from_cache, "Second run must report from_cache == true");
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            2,
+            "Cached AI subtitle run must make ZERO network requests"
+        );
+        assert!(
+            cache_ms < 50,
+            "Cached AI subtitle run took {}ms (expected fast local disk hit)",
+            cache_ms
+        );
+
+        // Clean up temporary QA VTT artifacts from %APPDATA%\aether-gpui\ai-subs
+        let _ = fs::remove_file(&final_prog.vtt_path);
+        if let Some(ref dp) = final_prog.dual_vtt_path {
+            let _ = fs::remove_file(dp);
+        }
+
+        // 6. Cooperative cancellation returns AiSubtitleError::Cancelled cleanly
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancel_res = translate_cues_with_ai_progressive(
+            &http,
+            &cfg,
+            79,
+            &cues,
+            &media_ctx,
+            &format!("{unique_source}-cancel"),
+            false,
+            cancel_flag,
+            |_| {},
+        )
+        .await;
+        assert_eq!(cancel_res, Err(AiSubtitleError::Cancelled));
+
+        server_task.abort();
+    });
+}
+
+#[test]
+fn brand_assets_valid_png_ico_seven_frames_and_transparent_corners() {
+    let root = manifest_dir();
+    let brand_dir = root.join("assets").join("brand");
+    let logo_512_path = brand_dir.join("aether_logo.png");
+    let logo_128_path = brand_dir.join("aether_logo_128.png");
+    let ico_path = brand_dir.join("aether_icon.ico");
+
+    for p in [&logo_512_path, &logo_128_path, &ico_path] {
+        assert!(p.is_file(), "Missing required brand asset: {}", p.display());
+    }
+
+    // 1. Validate PNG headers, exact dimensions, transparent corners, and opaque non-empty center
+    for (path, expected_dim) in [(&logo_512_path, 512u32), (&logo_128_path, 128u32)] {
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("Read {}: {e}", path.display()));
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "{} must start with valid PNG magic header",
+            path.display()
+        );
+        let rgba = image::load_from_memory(&bytes)
+            .unwrap_or_else(|e| panic!("Decode PNG {}: {e}", path.display()))
+            .to_rgba8();
+        assert_eq!(
+            (rgba.width(), rgba.height()),
+            (expected_dim, expected_dim),
+            "{} must be {}x{}, got {}x{}",
+            path.display(),
+            expected_dim,
+            expected_dim,
+            rgba.width(),
+            rgba.height()
+        );
+        for (cx, cy) in [
+            (0, 0),
+            (expected_dim - 1, 0),
+            (0, expected_dim - 1),
+            (expected_dim - 1, expected_dim - 1),
+        ] {
+            let alpha = rgba.get_pixel(cx, cy).0[3];
+            assert_eq!(
+                alpha, 0,
+                "{} corner ({cx},{cy}) must be fully transparent (alpha=0), got alpha={alpha}",
+                path.display()
+            );
+        }
+        let center = rgba.get_pixel(expected_dim / 2, expected_dim / 2).0;
+        assert!(
+            center[3] >= 200,
+            "{} center pixel must be opaque, got RGBA={center:?}",
+            path.display()
+        );
+    }
+
+    // 2. Validate 7-frame multi-resolution ICO header, dimensions, 32-bit BGRA/PNG payloads & transparent corners
+    let ico = fs::read(&ico_path).expect("read aether_icon.ico");
+    assert!(ico.len() >= 6 + 7 * 16, "aether_icon.ico truncated");
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let frame_count = u16::from_le_bytes([ico[4], ico[5]]);
+    assert_eq!(reserved, 0, "ICO reserved word must be 0");
+    assert_eq!(ico_type, 1, "ICO type must be 1 (icon)");
+    assert_eq!(frame_count, 7, "aether_icon.ico must contain exactly 7 frames");
+
+    let mut dims = Vec::new();
+    for i in 0..usize::from(frame_count) {
+        let base = 6 + i * 16;
+        let w = if ico[base] == 0 { 256u32 } else { u32::from(ico[base]) };
+        let h = if ico[base + 1] == 0 { 256u32 } else { u32::from(ico[base + 1]) };
+        let planes = u16::from_le_bytes([ico[base + 4], ico[base + 5]]);
+        let bit_count = u16::from_le_bytes([ico[base + 6], ico[base + 7]]);
+        let bytes_in_res = u32::from_le_bytes([
+            ico[base + 8],
+            ico[base + 9],
+            ico[base + 10],
+            ico[base + 11],
+        ]) as usize;
+        let image_offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
+
+        assert_eq!(w, h, "ICO frame {i} must be square ({w}x{h})");
+        assert_eq!(planes, 1, "ICO frame {i} wPlanes must be 1");
+        assert_eq!(bit_count, 32, "ICO frame {i} wBitCount must be 32");
+        assert!(
+            image_offset + bytes_in_res <= ico.len() && bytes_in_res >= 40,
+            "ICO frame {i} ({w}x{h}) payload bounds out of range"
+        );
+        let payload = &ico[image_offset..image_offset + bytes_in_res];
+
+        if w == 256 {
+            assert!(
+                payload.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "256x256 ICO frame must be PNG-encoded"
+            );
+            let png = image::load_from_memory(payload)
+                .expect("decode 256x256 ICO PNG frame")
+                .to_rgba8();
+            assert_eq!((png.width(), png.height()), (256, 256));
+            assert_eq!(png.get_pixel(0, 0).0[3], 0, "256x256 ICO top-left corner must be transparent");
+            assert_eq!(png.get_pixel(255, 255).0[3], 0, "256x256 ICO bottom-right corner must be transparent");
+        } else {
+            let bi_size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let bi_w = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let bi_h = i32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+            let bi_bpp = u16::from_le_bytes([payload[14], payload[15]]);
+            assert_eq!(bi_size, 40, "ICO DIB frame {w}x{h} must have 40-byte BITMAPINFOHEADER");
+            assert_eq!(bi_w, w as i32);
+            assert_eq!(bi_h, (h * 2) as i32, "ICO DIB biHeight must be 2*h (XOR + AND masks)");
+            assert_eq!(bi_bpp, 32);
+            // Bottom-up 32-bit BGRA XOR mask begins at offset 40; verify bottom-left and bottom-right alpha == 0
+            let bl_alpha = payload[40 + 3];
+            let br_alpha = payload[40 + ((w as usize - 1) * 4) + 3];
+            assert_eq!(bl_alpha, 0, "ICO DIB {w}x{h} bottom-left corner must be transparent");
+            assert_eq!(br_alpha, 0, "ICO DIB {w}x{h} bottom-right corner must be transparent");
+        }
+        dims.push(w);
+    }
+    dims.sort_unstable();
+    assert_eq!(
+        dims,
+        vec![16, 24, 32, 48, 64, 128, 256],
+        "aether_icon.ico must include standard Windows icon sizes 16..=256"
+    );
+
+    // 3. Verify pure-Rust PE resource embedding in build.rs & Win32 icon wiring
+    let build_rs = fs::read_to_string(root.join("build.rs")).expect("read build.rs");
+    for token in [
+        "cargo:rerun-if-changed=assets/brand/aether_icon.ico",
+        "RT_ICON",
+        "RT_GROUP_ICON",
+        "RT_MANIFEST",
+        "aether_resources.res",
+    ] {
+        assert!(build_rs.contains(token), "build.rs missing '{token}'");
+    }
+
+    let video_host_rs =
+        fs::read_to_string(root.join("src/player/video_host.rs")).expect("read video_host.rs");
+    assert!(
+        video_host_rs.contains("pub fn apply_window_icon_to_gpui_hwnd")
+            && video_host_rs.contains("pub fn set_window_always_on_top"),
+        "src/player/video_host.rs must expose apply_window_icon_to_gpui_hwnd & set_window_always_on_top"
+    );
+
+    let app_rs = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_rs.split("#[cfg(test)]").next().unwrap_or(&app_rs);
+    for token in [
+        "assets/brand/aether_logo_128.png",
+        "apply_window_icon_to_gpui_hwnd",
+        "set_window_always_on_top",
+        "decode_brand_logo_bgra",
+    ] {
+        assert!(app_prod.contains(token), "src/app.rs missing brand/window wiring '{token}'");
+    }
+}
+
+#[test]
+fn performance_invariants_lru_cache_pooled_http_zero_wakeup_mpv_tuning_and_disk_prune() {
+    let root = manifest_dir();
+
+    // 1. BoundedLruImageCache (260 cap) wired in app.rs & ui/mod.rs; ZERO RetainAllImageCache
+    let ui_mod_src = fs::read_to_string(root.join("src/ui/mod.rs")).expect("read src/ui/mod.rs");
+    assert!(
+        ui_mod_src.contains("pub mod image_cache;"),
+        "src/ui/mod.rs must export pub mod image_cache;"
+    );
+
+    let img_cache_src =
+        fs::read_to_string(root.join("src/ui/image_cache.rs")).expect("read src/ui/image_cache.rs");
+    for token in [
+        "pub const DEFAULT_MAX_IMAGES: usize = 260;",
+        "pub struct BoundedLruImageCache",
+        "pub fn clear_all",
+        "drop_image",
+    ] {
+        assert!(
+            img_cache_src.contains(token),
+            "src/ui/image_cache.rs missing '{token}'"
+        );
+    }
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    assert!(
+        app_prod.contains("BoundedLruImageCache"),
+        "src/app.rs must use BoundedLruImageCache"
+    );
+    assert!(
+        !app_prod.contains("RetainAllImageCache"),
+        "src/app.rs MUST NOT use unbounded RetainAllImageCache!"
+    );
+
+    // 2. Pooled AI subtitle HTTP client in app.rs; ZERO reqwest::Client::new() in app.rs production code
+    assert!(
+        app_prod.contains("ai_subtitle_pooled_client()"),
+        "src/app.rs must use ai_subtitle_pooled_client()"
+    );
+    assert!(
+        !app_prod.contains("reqwest::Client::new()"),
+        "src/app.rs MUST NOT construct unpooled reqwest::Client::new()!"
+    );
+    let c1 = core::ai_subtitles::ai_subtitle_pooled_client() as *const reqwest::Client;
+    let c2 = core::ai_subtitles::ai_subtitle_pooled_client() as *const reqwest::Client;
+    assert_eq!(c1, c2, "ai_subtitle_pooled_client() must return a single shared static Client");
+
+    // 3. Zero-wakeup idle fullscreen cinema helper in app.rs
+    assert!(
+        app_prod.contains("fn should_notify_mpv_update(")
+            && app_prod.contains("let should_notify = should_notify_mpv_update("),
+        "src/app.rs must gate on_mpv_state_update notifications via should_notify_mpv_update"
+    );
+
+    // 4. Runtime MPV stream tuning options in player/mpv_ffi.rs
+    let opts = player::mpv_ffi::MPV_STREAM_TUNING_OPTIONS;
+    assert_eq!(opts.len(), 6, "Expected 6 MPV_STREAM_TUNING_OPTIONS entries");
+    for expected_key in [
+        "demuxer-readahead-secs",
+        "hr-seek",
+        "hr-seek-framedrop",
+        "cache-pause-initial",
+        "cache-pause-wait",
+        "stream-lavf-o",
+    ] {
+        assert!(
+            opts.iter().any(|&(k, _)| k == expected_key),
+            "MPV_STREAM_TUNING_OPTIONS missing '{expected_key}'"
+        );
+    }
+
+    // 5. Disk poster cache bounds & pruning helpers in src/main.rs
+    let main_src = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
+    let main_prod = main_src.split("#[cfg(test)]").next().unwrap_or(&main_src);
+    for token in [
+        "pub const DISK_IMAGE_CACHE_MAX_FILES: usize = 500;",
+        "pub const DISK_IMAGE_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;",
+        "pub struct DiskImageCacheStats",
+        "pub fn disk_cache_dir()",
+        "pub fn prune_disk_image_cache_if_needed(",
+        "pub fn disk_image_cache_stats()",
+        "pub fn clear_disk_image_cache()",
+        "aether-img-prune",
+    ] {
+        assert!(
+            main_prod.contains(token),
+            "src/main.rs missing disk cache pruning token '{token}'"
+        );
+    }
+}
+
+#[test]
+fn flagship_settings_tabs_palette_binge_player_and_static_hygiene_audit() {
+    let root = manifest_dir();
+
+    // 1. Settings 4-tab architecture & System/Brand/Cache cards
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let settings_src = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read src/ui/addons_settings.rs");
+    for token in [
+        "pub enum SettingsTab",
+        "SettingsTab::Appearance",
+        "SettingsTab::PlaybackGpu",
+        "SettingsTab::AiSubtitles",
+        "SettingsTab::BackupSystem",
+        "\"Görünüm\"",
+        "\"Oynatma & GPU\"",
+        "\"AI Altyazı\"",
+        "\"Yedek & Sistem\"",
+        "pub fn from_cli(",
+        "--settings-tab=",
+        "--demo-player-popover=",
+    ] {
+        assert!(app_src.contains(token), "src/app.rs missing settings/QA token '{token}'");
+    }
+    for token in [
+        "SettingsTab::ALL",
+        "addons_scroll",
+        "settings_scroll",
+        "brand_logo",
+        "Önbelleği Temizle",
+        "clear_all_image_caches",
+        "AI Altyazı Çevirisi",
+    ] {
+        assert!(
+            settings_src.contains(token),
+            "src/ui/addons_settings.rs missing '{token}'"
+        );
+    }
+
+    // 2. Expanded Ctrl+K Command Palette commands
+    let palette_src = fs::read_to_string(root.join("src/ui/command_palette.rs"))
+        .expect("read src/ui/command_palette.rs");
+    for token in [
+        "OpenSettingsTab(SettingsTab)",
+        "ToggleAlwaysOnTop",
+        "OpenDiscoverTheme(DiscoverTheme)",
+        "AI Altyazı Ayarları",
+        "Görünüm & Tema Ayarları",
+        "Oynatma & GPU Ayarları",
+        "Yedek & Önbellek Ayarları",
+        "Her Zaman Üstte Aç / Kapat",
+        "Post-Apokaliptik Keşfet",
+        "Siberpunk & YZ Keşfet",
+        "Zaman Yolculuğu Keşfet",
+        "Psikolojik Gerilim Keşfet",
+    ] {
+        assert!(
+            palette_src.contains(token),
+            "src/ui/command_palette.rs missing '{token}'"
+        );
+    }
+
+    // 3. In-Player Binge Controls (Bölümler, Kaynaklar, ? Shortcuts, Üstte, Sonraki Kaynağı Dene)
+    let player_src = fs::read_to_string(root.join("src/ui/cinema_player.rs"))
+        .expect("read src/ui/cinema_player.rs");
+    for token in [
+        "\"Bölümler\"",
+        "\"Kaynaklar\"",
+        "\"Üstte\"",
+        "\"Klavye Kısayolları\"",
+        "\"Sonraki Kaynağı Dene\"",
+        "\"Oynatılıyor\"",
+        "\"Aktif\"",
+        "toggle_player_episodes_popover",
+        "toggle_player_sources_popover",
+        "toggle_player_shortcuts_overlay",
+        "toggle_always_on_top",
+        "try_next_fallback_stream",
+        "adjust_volume_by_wheel",
+    ] {
+        assert!(
+            player_src.contains(token),
+            "src/ui/cinema_player.rs missing in-player control token '{token}'"
+        );
+    }
+
+    // 4. Shell Brand Lockup + Back/Forward + Mini Now-Playing, Home remaining time, Detail Benzer Yapımlar
+    let shell_src = fs::read_to_string(root.join("src/ui/shell.rs")).expect("read shell.rs");
+    for token in [
+        "brand_logo",
+        "can_go_back",
+        "can_go_forward",
+        "go_forward",
+        "topbar-forward-btn",
+    ] {
+        assert!(shell_src.contains(token), "src/ui/shell.rs missing '{token}'");
+    }
+
+    let home_src = fs::read_to_string(root.join("src/ui/home.rs")).expect("read home.rs");
+    assert!(
+        home_src.contains("dk kaldı"),
+        "src/ui/home.rs must format Continue Watching remaining time ('dk kaldı')"
+    );
+
+    let detail_src = fs::read_to_string(root.join("src/ui/detail.rs")).expect("read detail.rs");
+    for token in ["Benzer Yapımlar", "detail_similar_scroll", "Kaldığın Yer", "İzlendi"] {
+        assert!(detail_src.contains(token), "src/ui/detail.rs missing '{token}'");
+    }
+
+    // 5. Holistic static hygiene audit across ALL src/ui/** + src/app.rs:
+    //    ZERO Unicode emojis, ZERO session.email UI leaks, ZERO Google Translate subtitle refs
+    let mut ui_files = Vec::new();
+    collect_rs_files(&root.join("src").join("ui"), &mut ui_files);
+    assert!(
+        ui_files.iter().any(|p| p.ends_with("image_cache.rs")),
+        "src/ui/image_cache.rs must be present in src/ui/** scan"
+    );
+
+    for file in &ui_files {
+        let raw = fs::read_to_string(file).unwrap();
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        assert!(
+            !prod.contains("session.email"),
+            "{} MUST NOT leak session.email directly in UI (use display_username())",
+            file.display()
+        );
+        for (idx, line) in raw.lines().enumerate() {
+            for ch in line.chars() {
+                assert!(
+                    !is_disallowed_emoji_char(ch),
+                    "{}:{} contains disallowed emoji U+{:04X}",
+                    file.display(),
+                    idx + 1,
+                    ch as u32
+                );
+            }
+        }
+    }
+
+    for rel in [
+        "src/core/subtitles.rs",
+        "src/core/ai_subtitles.rs",
+        "src/ui/cinema_player.rs",
+        "src/ui/player_panel.rs",
+        "src/ui/addons_settings.rs",
+    ] {
+        let raw = fs::read_to_string(root.join(rel)).unwrap();
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw).to_ascii_lowercase();
+        assert!(
+            !prod.contains("translate.googleapis.com") && !prod.contains("google translate"),
+            "{rel} MUST contain ZERO Google Translate references!"
+        );
+    }
+}
+
+#[test]
+fn html_entity_decoder_and_metahub_logo_url_preserve_urls() {
+    use api::stremio::metahub_logo_url;
+    use core::translate::decode_html_entities;
+
+    // Exact regression from Fool Night credits
+    assert_eq!(decode_html_entities("Jun&apos;ya Enoki"), "Jun'ya Enoki");
+
+    // Numeric decimal, hex (lower/upper), typographic named entities, and double-encoded entities
+    assert_eq!(
+        decode_html_entities("It&#39;s &#x27;Fool Night&#X27; &mdash; &ldquo;Act&nbsp;1&rdquo; &ndash; &lsquo;ok&rsquo;&hellip;"),
+        "It's 'Fool Night' \u{2014} \"Act 1\" \u{2013} 'ok'\u{2026}"
+    );
+    assert_eq!(
+        decode_html_entities("&lt;b&gt;Rock &amp; Roll&lt;/b&gt; &quot;Live&quot;"),
+        "<b>Rock & Roll</b> \"Live\""
+    );
+    assert_eq!(
+        decode_html_entities("Jun&amp;apos;ya Enoki"),
+        "Jun'ya Enoki"
+    );
+
+    // Raw ampersands and URL query parameters MUST stay intact
+    let query_url = "https://images.metahub.space/background/medium/tt43613803/img?w=1920&h=1080&quality=90&fmt=jpg";
+    assert_eq!(decode_html_entities(query_url), query_url);
+    assert_eq!(decode_html_entities("Law & Order: SVU"), "Law & Order: SVU");
+
+    // Metahub transparent ClearLogo URL helper
+    assert_eq!(
+        metahub_logo_url("tt43613803").as_deref(),
+        Some("https://images.metahub.space/logo/medium/tt43613803/img")
+    );
+    assert_eq!(
+        metahub_logo_url("tt12637874").as_deref(),
+        Some("https://images.metahub.space/logo/medium/tt12637874/img")
+    );
+    assert_eq!(metahub_logo_url("kitsu:45678"), None);
+    assert_eq!(metahub_logo_url("tt123"), None);
+}
+
+#[test]
+fn detail_redesign_apple_tv_infuse_invariants() {
+    let root = manifest_dir();
+    let detail_raw = fs::read_to_string(root.join("src/ui/detail.rs"))
+        .expect("read src/ui/detail.rs");
+    let detail_prod = detail_raw.split("#[cfg(test)]").next().unwrap_or(&detail_raw);
+    let detail_code_only: String = detail_prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for required in [
+        "metahub_logo_url",
+        "OpenDropdown::DetailWatchMenu",
+        "detail_sources_open",
+        "detail_sources_scroll",
+        "play_episode_smart",
+        "open_sources_for_episode",
+        "render_reviews_editorial_section",
+        "decode_html_entities",
+        "\"ÖNERİLEN\"",
+        "detail-hero-stage",
+        "detail-sources-sheet",
+    ] {
+        assert!(
+            detail_code_only.contains(required),
+            "src/ui/detail.rs missing Detail redesign invariant '{required}'"
+        );
+    }
+
+    assert!(
+        !detail_code_only.contains("Skor "),
+        "src/ui/detail.rs must contain ZERO legacy 'Skor ' spotlight cards"
+    );
+    assert!(
+        !detail_code_only.contains("border_l_1"),
+        "src/ui/detail.rs must contain ZERO legacy split-column border_l_1 admin dump"
+    );
+
+    let reviews_raw = fs::read_to_string(root.join("src/ui/reviews.rs"))
+        .expect("read src/ui/reviews.rs");
+    let reviews_prod = reviews_raw.split("#[cfg(test)]").next().unwrap_or(&reviews_raw);
+    for required in ["pub fn render_reviews_editorial_section", "decode_html_entities"] {
+        assert!(
+            reviews_prod.contains(required),
+            "src/ui/reviews.rs missing '{required}'"
+        );
+    }
+
+    let app_raw = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_raw.split("#[cfg(test)]").next().unwrap_or(&app_raw);
+    for required in [
+        "--open-detail-sources",
+        "OpenDropdown::DetailWatchMenu",
+        "detail_sources_open",
+        "play_episode_smart",
+        "open_sources_for_episode",
+    ] {
+        assert!(
+            app_prod.contains(required),
+            "src/app.rs missing Detail redesign hook '{required}'"
+        );
+    }
+}
+
+#[test]
+fn cinema_player_anti_ai_slop_redesign_invariants() {
+    let root = manifest_dir();
+    let player_raw = fs::read_to_string(root.join("src/ui/cinema_player.rs"))
+        .expect("read src/ui/cinema_player.rs");
+    let player_prod = player_raw.split("#[cfg(test)]").next().unwrap_or(&player_raw);
+    let player_code_only: String = player_prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        !player_raw.contains("cinema-floating-dock"),
+        "src/ui/cinema_player.rs must contain ZERO legacy 'cinema-floating-dock' slabs"
+    );
+
+    for required in [
+        "player_settings_open",
+        "PlayerSettingsPage",
+        "icon_settings_gear",
+        "icon_episodes_list",
+        "icon_skip_back_10",
+        "icon_skip_fwd_10",
+        "cinema-top-scrim",
+        "cinema-bottom-scrim",
+        "\"Shift + G\"",
+        "(\"S\",",
+        "\"G / H\"",
+        "İngilizce Altyazıyı AI ile Türkçeye Çevir",
+    ] {
+        assert!(
+            player_code_only.contains(required),
+            "src/ui/cinema_player.rs missing Cinema Player redesign invariant '{required}'"
+        );
+    }
+
+    for rel in [
+        "src/ui/cinema_player.rs",
+        "src/ui/player_panel.rs",
+        "src/ui/detail.rs",
+        "src/ui/reviews.rs",
+    ] {
+        let raw = fs::read_to_string(root.join(rel)).unwrap();
+        let prod_lower = raw
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&raw)
+            .to_ascii_lowercase();
+        assert!(
+            !prod_lower.contains("translate.googleapis.com")
+                && !prod_lower.contains("google translate"),
+            "{rel} must contain ZERO Google Translate references"
+        );
+        for (idx, line) in raw.lines().enumerate() {
+            for ch in line.chars() {
+                assert!(
+                    !is_disallowed_emoji_char(ch),
+                    "{rel}:{} contains disallowed emoji U+{:04X}",
+                    idx + 1,
+                    ch as u32
+                );
+            }
+        }
+    }
+}

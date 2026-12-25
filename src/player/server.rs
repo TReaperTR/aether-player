@@ -1,0 +1,1625 @@
+//! Stremio Streaming Server (`stremio-service`) HTTP bridge & stream URL resolver.
+//!
+//! Connects to `http://127.0.0.1:11470` (configurable) for health checks (`GET /settings`),
+//! resolves torrent `infoHash` + `fileIdx` into playable `http://127.0.0.1:11470/{infoHash}/{fileIdx}`
+//! URLs, extracts `infoHash` from `magnet:` URIs, fetches live torrent swarm stats, and
+//! passes direct HTTP/HTTPS debrid URLs straight through to `libmpv`.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use url::Url;
+
+pub const DEFAULT_STREAMING_SERVER_URL: &str = "http://127.0.0.1:11470";
+pub const DEFAULT_STREAMING_SERVER_PORT: u16 = 11470;
+const AUTO_START_POLL_INTERVAL_MS: u64 = 150;
+const AUTO_START_TIMEOUT_SECS: u64 = 10;
+const WARM_CREATE_TIMEOUT_MS: u64 = 1800;
+
+/// Discovered local Stremio Streaming Server executable & launch configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalServerLaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub working_dir: PathBuf,
+    pub ffmpeg_bin: Option<PathBuf>,
+    pub ffprobe_bin: Option<PathBuf>,
+    pub app_path: Option<PathBuf>,
+    pub label: String,
+}
+
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    pub(super) struct KillOnCloseJob(Handle);
+
+    // SAFETY: Win32 Job Object HANDLEs are process-wide kernel handles safe to transfer across threads.
+    unsafe impl Send for KillOnCloseJob {}
+
+    impl Drop for KillOnCloseJob {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Binds `child` to a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so even
+    /// an abrupt termination (`TerminateProcess` / crash) leaves zero orphan `stremio-runtime.exe`.
+    pub(super) fn attach_kill_on_close(child: &Child) -> Option<KillOnCloseJob> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if set_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let assign_ok = AssignProcessToJobObject(job, child.as_raw_handle().cast::<c_void>());
+            if assign_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(KillOnCloseJob(job))
+        }
+    }
+}
+
+struct ManagedServerChild {
+    child: Child,
+    pid: u32,
+    #[allow(dead_code)]
+    label: String,
+    #[cfg(target_os = "windows")]
+    _job: Option<win_job::KillOnCloseJob>,
+}
+
+fn server_start_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Process-global mutex for serializing tests that start/stop the real `127.0.0.1:11470`
+/// local streaming server so concurrent test cases never shut down each other's live runtime.
+#[cfg(test)]
+pub fn streaming_server_test_lock() -> &'static Mutex<()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn managed_server_child() -> &'static Mutex<Option<ManagedServerChild>> {
+    static CHILD: OnceLock<Mutex<Option<ManagedServerChild>>> = OnceLock::new();
+    CHILD.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns `true` when `base_url` points to a loopback address (`127.0.0.1`, `localhost`, `::1`).
+pub fn is_localhost_url(base_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
+    )
+}
+
+/// Returns `true` when `base_url` points to localhost on the standard Stremio streaming port (`11470`).
+pub fn is_local_default_streaming_server_url(base_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !is_localhost_url(base_url) {
+        return false;
+    }
+    parsed.port_or_known_default() == Some(DEFAULT_STREAMING_SERVER_PORT)
+}
+
+/// Discovers a locally installed Stremio Streaming Server runtime (`stremio-runtime.exe` + `server.js`,
+/// `stremio-service.exe`, or `node.exe` + `server.js`) in strict priority order.
+pub fn discover_local_streaming_server() -> Option<LocalServerLaunchSpec> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir);
+    let roaming_app_data = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir);
+    let path_env = std::env::var_os("PATH");
+    discover_local_streaming_server_in(
+        local_app_data.as_deref(),
+        roaming_app_data.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+fn discover_local_streaming_server_in(
+    local_app_data: Option<&Path>,
+    roaming_app_data: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<LocalServerLaunchSpec> {
+    let default_app_path = roaming_app_data.map(|p| p.join("stremio").join("stremio-server"));
+
+    #[cfg(target_os = "windows")]
+    let runtime_name = "stremio-runtime.exe";
+    #[cfg(not(target_os = "windows"))]
+    let runtime_name = "stremio-runtime";
+
+    #[cfg(target_os = "windows")]
+    let service_name = "stremio-service.exe";
+    #[cfg(not(target_os = "windows"))]
+    let service_name = "stremio-service";
+
+    #[cfg(target_os = "windows")]
+    let ffmpeg_name = "ffmpeg.exe";
+    #[cfg(not(target_os = "windows"))]
+    let ffmpeg_name = "ffmpeg";
+
+    #[cfg(target_os = "windows")]
+    let ffprobe_name = "ffprobe.exe";
+    #[cfg(not(target_os = "windows"))]
+    let ffprobe_name = "ffprobe";
+
+    #[cfg(target_os = "windows")]
+    let node_name = "node.exe";
+    #[cfg(not(target_os = "windows"))]
+    let node_name = "node";
+
+    let build_runtime_spec = |dir: &Path, label: &str| -> Option<LocalServerLaunchSpec> {
+        let runtime = dir.join(runtime_name);
+        let server_js = dir.join("server.js");
+        if runtime.is_file() && server_js.is_file() {
+            let ffmpeg = dir.join(ffmpeg_name);
+            let ffprobe = dir.join(ffprobe_name);
+            return Some(LocalServerLaunchSpec {
+                program: runtime,
+                args: vec![server_js.to_string_lossy().into_owned()],
+                working_dir: dir.to_path_buf(),
+                ffmpeg_bin: ffmpeg.is_file().then_some(ffmpeg),
+                ffprobe_bin: ffprobe.is_file().then_some(ffprobe),
+                app_path: default_app_path.clone(),
+                label: label.to_string(),
+            });
+        }
+        None
+    };
+
+    let build_service_spec = |dir: &Path, label: &str| -> Option<LocalServerLaunchSpec> {
+        let service = dir.join(service_name);
+        if service.is_file() {
+            let ffmpeg = dir.join(ffmpeg_name);
+            let ffprobe = dir.join(ffprobe_name);
+            return Some(LocalServerLaunchSpec {
+                program: service,
+                args: Vec::new(),
+                working_dir: dir.to_path_buf(),
+                ffmpeg_bin: ffmpeg.is_file().then_some(ffmpeg),
+                ffprobe_bin: ffprobe.is_file().then_some(ffprobe),
+                app_path: default_app_path.clone(),
+                label: label.to_string(),
+            });
+        }
+        None
+    };
+
+    let mut server_js_search_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Some(local) = local_app_data {
+        let programs = local.join("Programs");
+
+        // 1. %LOCALAPPDATA%\Programs\Stremio
+        let stremio_dir = programs.join("Stremio");
+        if let Some(spec) = build_runtime_spec(&stremio_dir, "Stremio Runtime") {
+            return Some(spec);
+        }
+        server_js_search_dirs.push(stremio_dir);
+
+        // 2. %LOCALAPPDATA%\Programs\LNV\Stremio-4
+        let stremio4_dir = programs.join("LNV").join("Stremio-4");
+        if let Some(spec) = build_runtime_spec(&stremio4_dir, "Stremio 4 Runtime") {
+            return Some(spec);
+        }
+        server_js_search_dirs.push(stremio4_dir);
+
+        // 3. %LOCALAPPDATA%\Programs\Stremio Service & %LOCALAPPDATA%\Programs\StremioService
+        for service_dir_name in ["Stremio Service", "StremioService"] {
+            let svc_dir = programs.join(service_dir_name);
+            // Prefer headless stremio-runtime.exe + server.js over tray stremio-service.exe
+            if let Some(spec) = build_runtime_spec(&svc_dir, "Stremio Service Runtime") {
+                return Some(spec);
+            }
+            if let Some(spec) = build_service_spec(&svc_dir, "Stremio Service") {
+                return Some(spec);
+            }
+            server_js_search_dirs.push(svc_dir);
+        }
+
+        // 4. %LOCALAPPDATA%\Programs\stremio-enhanced (root, resources, resources/app)
+        let enhanced_root = programs.join("stremio-enhanced");
+        for sub in [
+            enhanced_root.clone(),
+            enhanced_root.join("resources"),
+            enhanced_root.join("resources").join("app"),
+        ] {
+            if let Some(spec) = build_runtime_spec(&sub, "Stremio Enhanced Runtime") {
+                return Some(spec);
+            }
+            if let Some(spec) = build_service_spec(&sub, "Stremio Enhanced Service") {
+                return Some(spec);
+            }
+            server_js_search_dirs.push(sub);
+        }
+    }
+
+    if let Some(roaming) = roaming_app_data {
+        server_js_search_dirs.push(roaming.join("stremio"));
+        server_js_search_dirs.push(roaming.join("stremio").join("stremio-server"));
+    }
+
+    // 5. Fallback: `node.exe` on PATH + any discovered `server.js`
+    if let Some(node_bin) = find_executable_in_path(node_name, path_env) {
+        for dir in &server_js_search_dirs {
+            let server_js = dir.join("server.js");
+            if server_js.is_file() {
+                let ffmpeg = dir.join(ffmpeg_name);
+                let ffprobe = dir.join(ffprobe_name);
+                return Some(LocalServerLaunchSpec {
+                    program: node_bin,
+                    args: vec![server_js.to_string_lossy().into_owned()],
+                    working_dir: dir.clone(),
+                    ffmpeg_bin: ffmpeg.is_file().then_some(ffmpeg),
+                    ffprobe_bin: ffprobe.is_file().then_some(ffprobe),
+                    app_path: default_app_path,
+                    label: "Node.js + Stremio server.js".to_string(),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn find_executable_in_path(binary_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_env?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn spawn_local_streaming_server(spec: &LocalServerLaunchSpec) -> Result<u32> {
+    let mut slot = managed_server_child()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Reuse an already-booting managed process instead of spawning a duplicate.
+    if let Some(existing) = slot.as_mut() {
+        match existing.child.try_wait() {
+            Ok(None) => return Ok(existing.pid),
+            _ => {
+                *slot = None;
+            }
+        }
+    }
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(&spec.working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("NO_CORS", "1");
+
+    if let Some(ref ffmpeg) = spec.ffmpeg_bin {
+        cmd.env("FFMPEG_BIN", ffmpeg);
+    }
+    if let Some(ref ffprobe) = spec.ffprobe_bin {
+        cmd.env("FFPROBE_BIN", ffprobe);
+    }
+    if let Some(ref app_path) = spec.app_path {
+        let _ = std::fs::create_dir_all(app_path);
+        cmd.env("APP_PATH", app_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to launch {} ({})", spec.label, spec.program.display()))?;
+    let pid = child.id();
+    #[cfg(target_os = "windows")]
+    let job = win_job::attach_kill_on_close(&child);
+    *slot = Some(ManagedServerChild {
+        child,
+        pid,
+        label: spec.label.clone(),
+        #[cfg(target_os = "windows")]
+        _job: job,
+    });
+    Ok(pid)
+}
+
+/// Returns the PID of the AetherPlayer-managed local streaming server process if still alive.
+pub fn managed_streaming_server_pid() -> Option<u32> {
+    let mut slot = managed_server_child()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let exited = match slot.as_mut() {
+        Some(managed) => !matches!(managed.child.try_wait(), Ok(None)),
+        None => return None,
+    };
+    if exited {
+        *slot = None;
+        None
+    } else {
+        slot.as_ref().map(|m| m.pid)
+    }
+}
+
+/// Cleanly shuts down ONLY the local streaming server child process spawned by AetherPlayer.
+/// Externally started Stremio / Stremio Service instances are never touched.
+pub fn shutdown_managed_streaming_server() {
+    let managed_opt = {
+        let mut slot = managed_server_child()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some(mut managed) = managed_opt {
+        if matches!(managed.child.try_wait(), Ok(None)) {
+            let _ = managed.child.kill();
+            let _ = managed.child.wait();
+        }
+    }
+}
+
+/// Classification of a resolved playback stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamKind {
+    /// Direct HTTP/HTTPS media stream (Debrid `[RD+]`, CDN, HLS, direct MP4/MKV).
+    DirectHttp,
+    /// Torrent stream routed via local Stremio Streaming Server (`127.0.0.1:11470`).
+    TorrentServer,
+    /// Local media file path or `file://` URI.
+    LocalFile,
+    /// External browser helper URL (e.g., Peario / YouTube web link — not directly playable in mpv).
+    ExternalUrl,
+}
+
+/// Optional Stremio `behaviorHints` carried alongside a stream entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamBehaviorHints {
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub video_size: Option<u64>,
+    #[serde(default)]
+    pub binge_group: Option<String>,
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
+}
+
+/// Raw Stremio stream descriptor to resolve into a playable `libmpv` URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamInput {
+    pub url: Option<String>,
+    pub info_hash: Option<String>,
+    pub file_idx: Option<i32>,
+    pub external_url: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub behavior_hints: StreamBehaviorHints,
+}
+
+impl StreamInput {
+    pub fn direct_url(url: impl Into<String>) -> Self {
+        Self {
+            url: Some(url.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn torrent(info_hash: impl Into<String>, file_idx: Option<i32>) -> Self {
+        Self {
+            info_hash: Some(info_hash.into()),
+            file_idx,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_sources(mut self, sources: Vec<String>) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.behavior_hints.request_headers = headers;
+        self
+    }
+}
+
+#[cfg(has_api)]
+impl From<&crate::api::stremio::RawAddonStream> for StreamInput {
+    fn from(raw: &crate::api::stremio::RawAddonStream) -> Self {
+        Self {
+            url: raw.url.clone(),
+            info_hash: raw.info_hash.clone(),
+            file_idx: raw.file_idx.map(|i| i as i32),
+            external_url: raw.external_url.clone(),
+            sources: raw.sources.clone(),
+            behavior_hints: StreamBehaviorHints {
+                filename: raw.filename.clone(),
+                video_size: raw.video_size,
+                binge_group: raw.binge_group.clone(),
+                request_headers: raw.request_headers.clone(),
+            },
+        }
+    }
+}
+
+/// Playable output returned by [`StreamingBridge::resolve_stream`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub kind: StreamKind,
+    pub requires_server: bool,
+    pub info_hash: Option<String>,
+    pub file_idx: Option<i32>,
+    pub filename: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Health and configuration snapshot returned by `GET /settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHealth {
+    pub online: bool,
+    pub base_url: String,
+    pub server_version: Option<String>,
+    pub advertised_base_url: Option<String>,
+    pub cache_size_bytes: Option<u64>,
+    pub transcode_profiles: Vec<String>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Live BitTorrent swarm stats returned by `GET /{infoHash}/{fileIdx}/stats.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TorrentStats {
+    pub info_hash: String,
+    pub file_idx: i32,
+    pub stream_name: Option<String>,
+    pub download_speed_bps: u64,
+    pub upload_speed_bps: u64,
+    pub peers_active: u32,
+    pub peers_total: u32,
+    pub downloaded_bytes: u64,
+    pub stream_len_bytes: u64,
+    pub progress: f64,
+}
+
+/// Bridge to the local Stremio Streaming Server (`http://127.0.0.1:11470`).
+#[derive(Clone)]
+pub struct StreamingBridge {
+    base_url: String,
+    blocking_client: reqwest::blocking::Client,
+    async_client: reqwest::Client,
+}
+
+impl StreamingBridge {
+    /// Creates a bridge targeting `STREMIO_STREAMING_SERVER` env var or `http://127.0.0.1:11470`.
+    pub fn new() -> Self {
+        let base = std::env::var("STREMIO_STREAMING_SERVER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_STREAMING_SERVER_URL.to_string());
+        Self::with_base_url(base)
+    }
+
+    /// Creates a bridge targeting an explicit streaming server base URL.
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        let normalized = base_url.into().trim().trim_end_matches('/').to_string();
+        let base_url = if normalized.is_empty() {
+            DEFAULT_STREAMING_SERVER_URL.to_string()
+        } else {
+            normalized
+        };
+
+        let blocking_client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_millis(4000))
+            .user_agent("AetherPlayer-GPUI/0.1")
+            .build()
+            .expect("failed to construct blocking reqwest client");
+
+        let async_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_millis(4000))
+            .user_agent("AetherPlayer-GPUI/0.1")
+            .build()
+            .expect("failed to construct async reqwest client");
+
+        Self {
+            base_url,
+            blocking_client,
+            async_client,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Synchronous health check against `GET {base_url}/settings` (ideal on GPUI background executor).
+    pub fn check_health(&self) -> ServerHealth {
+        let url = format!("{}/settings", self.base_url);
+        let started = Instant::now();
+        match self.blocking_client.get(&url).send() {
+            Ok(resp) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let status = resp.status();
+                if !status.is_success() {
+                    return ServerHealth {
+                        online: false,
+                        base_url: self.base_url.clone(),
+                        server_version: None,
+                        advertised_base_url: None,
+                        cache_size_bytes: None,
+                        transcode_profiles: Vec::new(),
+                        latency_ms,
+                        error: Some(format!("HTTP {status}")),
+                    };
+                }
+                match resp.json::<Value>() {
+                    Ok(json) => parse_settings_health(&self.base_url, latency_ms, &json),
+                    Err(err) => ServerHealth {
+                        online: false,
+                        base_url: self.base_url.clone(),
+                        server_version: None,
+                        advertised_base_url: None,
+                        cache_size_bytes: None,
+                        transcode_profiles: Vec::new(),
+                        latency_ms,
+                        error: Some(format!("invalid /settings JSON: {err}")),
+                    },
+                }
+            }
+            Err(err) => ServerHealth {
+                online: false,
+                base_url: self.base_url.clone(),
+                server_version: None,
+                advertised_base_url: None,
+                cache_size_bytes: None,
+                transcode_profiles: Vec::new(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// Async health check against `GET {base_url}/settings` (for Tokio tasks).
+    pub async fn check_health_async(&self) -> ServerHealth {
+        let url = format!("{}/settings", self.base_url);
+        let started = Instant::now();
+        match self.async_client.get(&url).send().await {
+            Ok(resp) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let status = resp.status();
+                if !status.is_success() {
+                    return ServerHealth {
+                        online: false,
+                        base_url: self.base_url.clone(),
+                        server_version: None,
+                        advertised_base_url: None,
+                        cache_size_bytes: None,
+                        transcode_profiles: Vec::new(),
+                        latency_ms,
+                        error: Some(format!("HTTP {status}")),
+                    };
+                }
+                match resp.json::<Value>().await {
+                    Ok(json) => parse_settings_health(&self.base_url, latency_ms, &json),
+                    Err(err) => ServerHealth {
+                        online: false,
+                        base_url: self.base_url.clone(),
+                        server_version: None,
+                        advertised_base_url: None,
+                        cache_size_bytes: None,
+                        transcode_profiles: Vec::new(),
+                        latency_ms,
+                        error: Some(format!("invalid /settings JSON: {err}")),
+                    },
+                }
+            }
+            Err(err) => ServerHealth {
+                online: false,
+                base_url: self.base_url.clone(),
+                server_version: None,
+                advertised_base_url: None,
+                cache_size_bytes: None,
+                transcode_profiles: Vec::new(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// Ensures the Stremio Streaming Server is reachable, silently auto-starting a local
+    /// `stremio-runtime.exe server.js` instance (with `CREATE_NO_WINDOW`, single-flight locked)
+    /// when targeting `127.0.0.1:11470` / `localhost:11470` and polling until `/settings` returns HTTP 200.
+    pub async fn ensure_server_running_async(&self) -> Result<ServerHealth> {
+        // Fast path: already online (~1-5ms)
+        let initial = self.check_health_async().await;
+        if initial.online {
+            return Ok(initial);
+        }
+
+        // Single-flight lock so concurrent startup + Play clicks never spawn duplicate runtimes.
+        let _guard = server_start_lock().lock().await;
+
+        let recheck = self.check_health_async().await;
+        if recheck.online {
+            return Ok(recheck);
+        }
+
+        if !is_local_default_streaming_server_url(&self.base_url) {
+            bail!(
+                "Akış sunucusu ({}) erişilemiyor ({}).",
+                self.base_url,
+                recheck
+                    .error
+                    .unwrap_or_else(|| "bağlantı reddedildi".to_string())
+            );
+        }
+
+        let Some(spec) = discover_local_streaming_server() else {
+            bail!(
+                "Yerel Stremio akış sunucusu (stremio-runtime.exe / server.js) bulunamadı. Torrent oynatmak için Stremio veya Stremio Service kurulu olmalıdır."
+            );
+        };
+
+        let is_service_wrapper = spec
+            .program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().contains("stremio-service"))
+            .unwrap_or(false);
+
+        spawn_local_streaming_server(&spec)?;
+
+        let deadline = Instant::now() + Duration::from_secs(AUTO_START_TIMEOUT_SECS);
+        let started = Instant::now();
+        loop {
+            let health = self.check_health_async().await;
+            if health.online {
+                return Ok(health);
+            }
+
+            // Fail fast if a direct runtime child died early (skip for tray wrapper executables).
+            if !is_service_wrapper
+                && started.elapsed() > Duration::from_millis(800)
+                && managed_streaming_server_pid().is_none()
+            {
+                let final_probe = self.check_health_async().await;
+                if final_probe.online {
+                    return Ok(final_probe);
+                }
+                bail!(
+                    "Yerel Stremio akış sunucusu ({}) beklenmedik şekilde sonlandı.",
+                    spec.label
+                );
+            }
+
+            if Instant::now() >= deadline {
+                bail!(
+                    "Yerel Stremio akış sunucusu ({}) {} saniye içinde başlatılamadı.",
+                    self.base_url,
+                    AUTO_START_TIMEOUT_SECS
+                );
+            }
+
+            tokio::time::sleep(Duration::from_millis(AUTO_START_POLL_INTERVAL_MS)).await;
+        }
+    }
+
+    /// Best-effort pre-registration of a torrent's trackers & DHT via
+    /// `POST {base_url}/{infoHash}/create` before `libmpv` opens `GET /{infoHash}/{fileIdx}`.
+    ///
+    /// Returns `true` if the streaming server confirmed metadata readiness within the short
+    /// warm-up window, or `false` if the request timed out (the engine and its trackers remain
+    /// registered on `server.js` either way so playback proceeds without extra delay).
+    pub async fn warm_register_torrent_async(&self, info_hash: &str, sources: &[String]) -> bool {
+        let Ok(normalized) = normalize_info_hash(info_hash) else {
+            return false;
+        };
+        let trackers = extract_tracker_urls(sources);
+        let mut peer_sources: Vec<String> = trackers
+            .iter()
+            .map(|t| format!("tracker:{t}"))
+            .collect();
+        for src in sources {
+            let trimmed = src.trim();
+            if trimmed.starts_with("dht:") && !peer_sources.iter().any(|s| s == trimmed) {
+                peer_sources.push(trimmed.to_string());
+            }
+        }
+        let default_dht = format!("dht:{normalized}");
+        if !peer_sources.iter().any(|s| s == &default_dht) {
+            peer_sources.push(default_dht);
+        }
+
+        let payload = json!({
+            "torrent": {
+                "infoHash": normalized,
+                "announce": trackers,
+            },
+            "peerSearch": {
+                "min": 40,
+                "max": 150,
+                "sources": peer_sources,
+            }
+        });
+
+        let url = format!("{}/{}/create", self.base_url, normalized);
+        match self
+            .async_client
+            .post(&url)
+            .timeout(Duration::from_millis(WARM_CREATE_TIMEOUT_MS))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Resolves a torrent `infoHash` + optional `fileIdx` into a playable
+    /// `http://127.0.0.1:11470/{infoHash}/{fileIdx}` URL (with optional tracker query params).
+    pub fn resolve_torrent_url(
+        &self,
+        info_hash: &str,
+        file_idx: Option<i32>,
+        sources: &[String],
+    ) -> Result<String> {
+        let normalized_hash = normalize_info_hash(info_hash)?;
+        let idx = file_idx.unwrap_or(-1);
+        let mut url = format!("{}/{}/{}", self.base_url, normalized_hash, idx);
+
+        let trackers = extract_tracker_urls(sources);
+
+        if !trackers.is_empty() {
+            let query = trackers
+                .iter()
+                .map(|tr| format!("tr={}", urlencoding::encode(tr)))
+                .collect::<Vec<_>>()
+                .join("&");
+            url.push('?');
+            url.push_str(&query);
+        }
+
+        Ok(url)
+    }
+
+    /// Resolves ANY Stremio stream descriptor (direct HTTP/HTTPS Debrid URL, `magnet:` URI,
+    /// torrent `infoHash` + `fileIdx`, local file path, or external helper link) into a
+    /// [`ResolvedStream`] ready for `MpvController`.
+    pub fn resolve_stream(&self, input: &StreamInput) -> Result<ResolvedStream> {
+        // 1. Direct URL (HTTP/HTTPS, magnet, or local file)
+        if let Some(raw_url) = input.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = raw_url.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                Url::parse(raw_url).map_err(|e| anyhow!("invalid HTTP stream URL: {e}"))?;
+                return Ok(ResolvedStream {
+                    url: raw_url.to_string(),
+                    kind: StreamKind::DirectHttp,
+                    requires_server: false,
+                    info_hash: input.info_hash.clone(),
+                    file_idx: input.file_idx,
+                    filename: input.behavior_hints.filename.clone(),
+                    headers: input.behavior_hints.request_headers.clone(),
+                });
+            }
+
+            if lower.starts_with("magnet:?") {
+                let (hash, magnet_trackers) = resolve_magnet_info_hash(raw_url)?;
+                let mut all_sources = input.sources.clone();
+                all_sources.extend(magnet_trackers);
+                let playable = self.resolve_torrent_url(&hash, input.file_idx, &all_sources)?;
+                return Ok(ResolvedStream {
+                    url: playable,
+                    kind: StreamKind::TorrentServer,
+                    requires_server: true,
+                    info_hash: Some(hash),
+                    file_idx: Some(input.file_idx.unwrap_or(-1)),
+                    filename: input.behavior_hints.filename.clone(),
+                    headers: BTreeMap::new(),
+                });
+            }
+
+            if lower.starts_with("file://") || looks_like_local_path(raw_url) {
+                return Ok(ResolvedStream {
+                    url: raw_url.to_string(),
+                    kind: StreamKind::LocalFile,
+                    requires_server: false,
+                    info_hash: None,
+                    file_idx: None,
+                    filename: input.behavior_hints.filename.clone(),
+                    headers: BTreeMap::new(),
+                });
+            }
+        }
+
+        // 2. Torrent infoHash + fileIdx -> Stremio Streaming Server
+        if let Some(hash) = input
+            .info_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let normalized = normalize_info_hash(hash)?;
+            let playable =
+                self.resolve_torrent_url(&normalized, input.file_idx, &input.sources)?;
+            return Ok(ResolvedStream {
+                url: playable,
+                kind: StreamKind::TorrentServer,
+                requires_server: true,
+                info_hash: Some(normalized),
+                file_idx: Some(input.file_idx.unwrap_or(-1)),
+                filename: input.behavior_hints.filename.clone(),
+                headers: BTreeMap::new(),
+            });
+        }
+
+        // 3. External helper link (Peario / browser page)
+        if let Some(ext) = input
+            .external_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(ResolvedStream {
+                url: ext.to_string(),
+                kind: StreamKind::ExternalUrl,
+                requires_server: false,
+                info_hash: None,
+                file_idx: None,
+                filename: input.behavior_hints.filename.clone(),
+                headers: BTreeMap::new(),
+            });
+        }
+
+        bail!("stream entry has neither a playable url, infoHash, nor externalUrl")
+    }
+
+    /// Resolves a stream AND verifies that `stremio-service` is reachable when torrent playback
+    /// is required. Direct HTTP/HTTPS Debrid streams bypass the server check completely.
+    pub fn resolve_and_verify(&self, input: &StreamInput) -> Result<ResolvedStream> {
+        let resolved = self.resolve_stream(input)?;
+        if resolved.kind == StreamKind::ExternalUrl {
+            bail!(
+                "harici web bağlantısı doğrudan oynatılamaz: {}",
+                resolved.url
+            );
+        }
+        if resolved.requires_server {
+            let health = self.check_health();
+            if !health.online {
+                bail!(
+                    "Stremio Streaming Server ({}) erişilemiyor ({}). Torrent oynatmak için yerel akış sunucusunun çalışması gerekir.",
+                    self.base_url,
+                    health.error.unwrap_or_else(|| "bağlantı reddedildi".to_string())
+                );
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Convenience wrapper resolving a [`crate::api::stremio::RawAddonStream`] directly.
+    #[cfg(has_api)]
+    pub fn resolve_addon_stream(
+        &self,
+        stream: &crate::api::stremio::RawAddonStream,
+    ) -> Result<ResolvedStream> {
+        self.resolve_stream(&StreamInput::from(stream))
+    }
+
+    /// Convenience wrapper resolving + checking streaming server availability for a
+    /// [`crate::api::stremio::RawAddonStream`].
+    #[cfg(has_api)]
+    pub fn resolve_and_verify_addon_stream(
+        &self,
+        stream: &crate::api::stremio::RawAddonStream,
+    ) -> Result<ResolvedStream> {
+        self.resolve_and_verify(&StreamInput::from(stream))
+    }
+
+    /// Fetches live BitTorrent swarm stats (`GET /{infoHash}/{fileIdx}/stats.json`).
+    pub fn fetch_torrent_stats(&self, info_hash: &str, file_idx: i32) -> Result<TorrentStats> {
+        let normalized = normalize_info_hash(info_hash)?;
+        let url = format!("{}/{}/{}/stats.json", self.base_url, normalized, file_idx);
+        let resp = self.blocking_client.get(&url).send()?;
+        if !resp.status().is_success() {
+            bail!("stats.json returned HTTP {}", resp.status());
+        }
+        let json: Value = resp.json()?;
+        Ok(parse_torrent_stats(&normalized, file_idx, &json))
+    }
+
+    /// Async variant of [`Self::fetch_torrent_stats`].
+    pub async fn fetch_torrent_stats_async(
+        &self,
+        info_hash: &str,
+        file_idx: i32,
+    ) -> Result<TorrentStats> {
+        let normalized = normalize_info_hash(info_hash)?;
+        let url = format!("{}/{}/{}/stats.json", self.base_url, normalized, file_idx);
+        let resp = self.async_client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            bail!("stats.json returned HTTP {}", resp.status());
+        }
+        let json: Value = resp.json().await?;
+        Ok(parse_torrent_stats(&normalized, file_idx, &json))
+    }
+}
+
+impl Default for StreamingBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// Parsing & Normalization Helpers
+// ============================================================================
+
+fn extract_tracker_urls(sources: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for src in sources {
+        let trimmed = src.trim();
+        let candidate = if let Some(rest) = trimmed.strip_prefix("tracker:") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                Some(t)
+            } else {
+                None
+            }
+        } else if trimmed.starts_with("udp://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("wss://")
+        {
+            Some(trimmed)
+        } else {
+            None
+        };
+        if let Some(tr) = candidate {
+            if !out.iter().any(|existing| existing == tr) {
+                out.push(tr.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn normalize_info_hash(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let is_sha1_hex = trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_base32 = trimmed.len() == 32
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+
+    if !is_sha1_hex && !is_base32 {
+        bail!("invalid torrent infoHash '{raw}' (expected 40-char hex or 32-char base32)");
+    }
+    Ok(trimmed)
+}
+
+/// Extracts `(info_hash, trackers)` from a `magnet:?xt=urn:btih:...` URI.
+pub fn resolve_magnet_info_hash(magnet: &str) -> Result<(String, Vec<String>)> {
+    let parsed = Url::parse(magnet).map_err(|e| anyhow!("invalid magnet URI: {e}"))?;
+    let mut hash: Option<String> = None;
+    let mut trackers = Vec::new();
+
+    for (key, value) in parsed.query_pairs() {
+        if key.eq_ignore_ascii_case("xt") {
+            let lower = value.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("urn:btih:") {
+                hash = Some(normalize_info_hash(rest)?);
+            }
+        } else if key.eq_ignore_ascii_case("tr") && !value.trim().is_empty() {
+            trackers.push(value.trim().to_string());
+        }
+    }
+
+    let hash = hash.ok_or_else(|| anyhow!("magnet URI missing xt=urn:btih:<hash>"))?;
+    Ok((hash, trackers))
+}
+
+fn looks_like_local_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    // Windows drive letter path (e.g. C:\... or C:/...) or UNC path \\server\...
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || s.starts_with(r"\\")
+        || s.starts_with('/')
+}
+
+fn parse_settings_health(base_url: &str, latency_ms: u64, json: &Value) -> ServerHealth {
+    let values = json.get("values");
+    let server_version = values
+        .and_then(|v| v.get("serverVersion"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let cache_size_bytes = values
+        .and_then(|v| v.get("cacheSize"))
+        .and_then(Value::as_u64);
+    let transcode_profiles = values
+        .and_then(|v| v.get("allTranscodeProfiles"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let advertised_base_url = json
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    ServerHealth {
+        online: true,
+        base_url: base_url.to_string(),
+        server_version,
+        advertised_base_url,
+        cache_size_bytes,
+        transcode_profiles,
+        latency_ms,
+        error: None,
+    }
+}
+
+fn parse_torrent_stats(info_hash: &str, file_idx: i32, json: &Value) -> TorrentStats {
+    let stream_name = json
+        .get("streamName")
+        .or_else(|| json.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let download_speed_bps = json
+        .get("downloadSpeed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let upload_speed_bps = json.get("uploadSpeed").and_then(Value::as_u64).unwrap_or(0);
+    let peers_active = json.get("unchoked").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let peers_total = json.get("peers").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let downloaded_bytes = json.get("downloaded").and_then(Value::as_u64).unwrap_or(0);
+    let stream_len_bytes = json.get("streamLen").and_then(Value::as_u64).unwrap_or(0);
+    let progress = json
+        .get("streamProgress")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| {
+            if stream_len_bytes > 0 {
+                (downloaded_bytes as f64 / stream_len_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+
+    TorrentStats {
+        info_hash: info_hash.to_string(),
+        file_idx,
+        stream_name,
+        download_speed_bps,
+        upload_speed_bps,
+        peers_active,
+        peers_total,
+        downloaded_bytes,
+        stream_len_bytes,
+        progress,
+    }
+}
+
+// ============================================================================
+// Unit & Integration Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn resolves_torrent_infohash_and_file_idx() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470/");
+        let resolved = bridge
+            .resolve_stream(&StreamInput::torrent(SAMPLE_HASH.to_uppercase(), Some(3)))
+            .expect("should resolve torrent stream");
+
+        assert_eq!(resolved.kind, StreamKind::TorrentServer);
+        assert!(resolved.requires_server);
+        assert_eq!(
+            resolved.url,
+            format!("http://127.0.0.1:11470/{SAMPLE_HASH}/3")
+        );
+        assert_eq!(resolved.info_hash.as_deref(), Some(SAMPLE_HASH));
+        assert_eq!(resolved.file_idx, Some(3));
+    }
+
+    #[test]
+    fn resolves_torrent_without_file_idx_to_auto_minus_one() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let resolved = bridge
+            .resolve_stream(&StreamInput::torrent(SAMPLE_HASH, None))
+            .expect("should resolve torrent stream with auto idx");
+
+        assert_eq!(
+            resolved.url,
+            format!("http://127.0.0.1:11470/{SAMPLE_HASH}/-1")
+        );
+    }
+
+    #[test]
+    fn resolves_torrent_with_tracker_sources() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let input = StreamInput::torrent(SAMPLE_HASH, Some(0)).with_sources(vec![
+            "tracker:udp://tracker.opentrackr.org:1337/announce".to_string(),
+            "dht:ignored_entry".to_string(),
+        ]);
+        let resolved = bridge.resolve_stream(&input).expect("resolve with trackers");
+        assert!(resolved
+            .url
+            .starts_with(&format!("http://127.0.0.1:11470/{SAMPLE_HASH}/0?tr=")));
+        assert!(resolved.url.contains("tracker.opentrackr.org"));
+        assert!(!resolved.url.contains("ignored_entry"));
+    }
+
+    #[test]
+    fn resolves_direct_https_debrid_stream_without_server_requirement() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), "AetherTest/1.0".to_string());
+
+        let input = StreamInput::direct_url(
+            "https://torrentio.strem.fun/resolve/realdebrid/TOKEN/Tulsa.King.S04E08.2160p.mkv",
+        )
+        .with_headers(headers.clone());
+
+        let resolved = bridge
+            .resolve_stream(&input)
+            .expect("direct HTTPS debrid URL must resolve");
+        assert_eq!(resolved.kind, StreamKind::DirectHttp);
+        assert!(!resolved.requires_server);
+        assert_eq!(resolved.headers, headers);
+    }
+
+    #[test]
+    fn resolves_magnet_uri_to_streaming_server() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{SAMPLE_HASH}&dn=Tulsa.King&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337"
+        );
+        let resolved = bridge
+            .resolve_stream(&StreamInput::direct_url(magnet))
+            .expect("magnet URI should resolve");
+        assert_eq!(resolved.kind, StreamKind::TorrentServer);
+        assert!(resolved.requires_server);
+        assert!(resolved
+            .url
+            .starts_with(&format!("http://127.0.0.1:11470/{SAMPLE_HASH}/-1?tr=")));
+    }
+
+    #[test]
+    fn isolates_external_helper_urls() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let input = StreamInput {
+            external_url: Some("https://peario.xyz/watch/tt16358384".to_string()),
+            ..Default::default()
+        };
+        let resolved = bridge.resolve_stream(&input).expect("external url");
+        assert_eq!(resolved.kind, StreamKind::ExternalUrl);
+        assert!(bridge.resolve_and_verify(&input).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_info_hash() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let res = bridge.resolve_stream(&StreamInput::torrent("not-a-valid-hash", Some(0)));
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn parses_stremio_settings_health_payload() {
+        let sample = serde_json::json!({
+            "values": {
+                "serverVersion": "4.21.0",
+                "cacheSize": 10737418240u64,
+                "allTranscodeProfiles": ["amf", "nvenc"]
+            },
+            "baseUrl": "http://192.168.1.21:11470"
+        });
+        let health = parse_settings_health("http://127.0.0.1:11470", 12, &sample);
+        assert!(health.online);
+        assert_eq!(health.server_version.as_deref(), Some("4.21.0"));
+        assert_eq!(health.cache_size_bytes, Some(10_737_418_240));
+        assert_eq!(health.transcode_profiles, vec!["amf", "nvenc"]);
+        assert_eq!(health.latency_ms, 12);
+    }
+
+    #[test]
+    fn health_check_reports_clean_struct_even_if_unreachable() {
+        // Guaranteed closed high port -> must return online=false without panicking
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:1");
+        let health = bridge.check_health();
+        assert!(!health.online);
+        assert!(health.error.is_some());
+    }
+
+    #[test]
+    fn resolves_local_windows_path_and_base32_infohash() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+
+        let local = bridge
+            .resolve_stream(&StreamInput::direct_url(r"C:\Media\Movie.mkv"))
+            .expect("local Windows path");
+        assert_eq!(local.kind, StreamKind::LocalFile);
+        assert!(!local.requires_server);
+
+        let base32_hash = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let resolved = bridge
+            .resolve_stream(&StreamInput::torrent(base32_hash, Some(2)))
+            .expect("32-char base32 hash");
+        assert_eq!(resolved.kind, StreamKind::TorrentServer);
+        assert_eq!(
+            resolved.url,
+            format!("http://127.0.0.1:11470/{}/2", base32_hash.to_ascii_lowercase())
+        );
+    }
+
+    #[test]
+    fn probes_default_local_streaming_server_cleanly() {
+        let _test_guard = streaming_server_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bridge = StreamingBridge::new();
+        let health = bridge.check_health();
+        if health.online {
+            assert!(
+                health.server_version.is_some(),
+                "live stremio-service /settings should report serverVersion"
+            );
+            println!(
+                "Live Stremio Streaming Server detected: v{} ({} ms)",
+                health.server_version.as_deref().unwrap_or("?"),
+                health.latency_ms
+            );
+        } else {
+            assert!(health.error.is_some());
+        }
+    }
+
+    #[cfg(has_api)]
+    #[test]
+    fn converts_and_resolves_raw_addon_stream() {
+        let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
+        let raw = crate::api::stremio::RawAddonStream {
+            addon_id: "torrentio".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K".into(),
+            title: "Tulsa.King.S04E08.2160p.WEB-DL.Vyndros".into(),
+            description: String::new(),
+            url: None,
+            external_url: None,
+            info_hash: Some(SAMPLE_HASH.into()),
+            file_idx: Some(1),
+            sources: vec![],
+            filename: Some("Tulsa.King.S04E08.2160p.mkv".into()),
+            binge_group: None,
+            video_size: Some(1_780_000_000),
+            request_headers: BTreeMap::new(),
+            is_external_hint: false,
+        };
+        let resolved = bridge
+            .resolve_addon_stream(&raw)
+            .expect("RawAddonStream should resolve cleanly");
+        assert_eq!(resolved.kind, StreamKind::TorrentServer);
+        assert_eq!(
+            resolved.url,
+            format!("http://127.0.0.1:11470/{SAMPLE_HASH}/1")
+        );
+        assert_eq!(
+            resolved.filename.as_deref(),
+            Some("Tulsa.King.S04E08.2160p.mkv")
+        );
+    }
+
+    #[test]
+    fn discovers_local_streaming_server_in_priority_order() {
+        let unique = format!(
+            "aether-server-discover-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let local = root.join("local");
+        let roaming = root.join("roaming");
+        let path_bin = root.join("path_bin");
+        let _ = std::fs::create_dir_all(&path_bin);
+
+        #[cfg(target_os = "windows")]
+        let (rt_name, svc_name, node_name, ff_name, fp_name) = (
+            "stremio-runtime.exe",
+            "stremio-service.exe",
+            "node.exe",
+            "ffmpeg.exe",
+            "ffprobe.exe",
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (rt_name, svc_name, node_name, ff_name, fp_name) = (
+            "stremio-runtime",
+            "stremio-service",
+            "node",
+            "ffmpeg",
+            "ffprobe",
+        );
+
+        // Empty directories -> None
+        assert!(discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_bin.as_os_str()),
+        )
+        .is_none());
+
+        // Priority 5: node on PATH + server.js in stremio-enhanced
+        let enhanced = local.join("Programs").join("stremio-enhanced");
+        std::fs::create_dir_all(&enhanced).unwrap();
+        std::fs::write(enhanced.join("server.js"), b"// stub").unwrap();
+        std::fs::write(path_bin.join(node_name), b"stub").unwrap();
+        let p5 = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_bin.as_os_str()),
+        )
+        .expect("node fallback should discover server.js");
+        assert_eq!(p5.program, path_bin.join(node_name));
+        assert_eq!(p5.args, vec![enhanced.join("server.js").to_string_lossy().into_owned()]);
+
+        // Priority 3: StremioService with stremio-service.exe beats node fallback
+        let svc_dir = local.join("Programs").join("StremioService");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        std::fs::write(svc_dir.join(svc_name), b"stub").unwrap();
+        let p3 = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_bin.as_os_str()),
+        )
+        .expect("StremioService should take priority over node fallback");
+        assert_eq!(p3.program, svc_dir.join(svc_name));
+
+        // Priority 2: LNV\Stremio-4 runtime beats StremioService
+        let s4_dir = local.join("Programs").join("LNV").join("Stremio-4");
+        std::fs::create_dir_all(&s4_dir).unwrap();
+        std::fs::write(s4_dir.join(rt_name), b"stub").unwrap();
+        std::fs::write(s4_dir.join("server.js"), b"// stub").unwrap();
+        let p2 = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_bin.as_os_str()),
+        )
+        .expect("Stremio-4 should take priority over StremioService");
+        assert_eq!(p2.program, s4_dir.join(rt_name));
+
+        // Priority 1: Programs\Stremio runtime + ffmpeg/ffprobe wins over everything
+        let s5_dir = local.join("Programs").join("Stremio");
+        std::fs::create_dir_all(&s5_dir).unwrap();
+        std::fs::write(s5_dir.join(rt_name), b"stub").unwrap();
+        std::fs::write(s5_dir.join("server.js"), b"// stub").unwrap();
+        std::fs::write(s5_dir.join(ff_name), b"stub").unwrap();
+        std::fs::write(s5_dir.join(fp_name), b"stub").unwrap();
+        let p1 = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_bin.as_os_str()),
+        )
+        .expect("Programs\\Stremio should have top priority");
+        assert_eq!(p1.program, s5_dir.join(rt_name));
+        assert_eq!(p1.ffmpeg_bin, Some(s5_dir.join(ff_name)));
+        assert_eq!(p1.ffprobe_bin, Some(s5_dir.join(fp_name)));
+        assert_eq!(p1.app_path, Some(roaming.join("stremio").join("stremio-server")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn localhost_url_classification_handles_ports_and_remote_hosts() {
+        assert!(is_localhost_url("http://127.0.0.1:11470"));
+        assert!(is_localhost_url("http://localhost:11470"));
+        assert!(is_localhost_url("http://[::1]:11470"));
+        assert!(!is_localhost_url("http://192.168.1.21:11470"));
+
+        assert!(is_local_default_streaming_server_url("http://127.0.0.1:11470"));
+        assert!(is_local_default_streaming_server_url("http://localhost:11470"));
+        assert!(!is_local_default_streaming_server_url("http://127.0.0.1:1"));
+        assert!(!is_local_default_streaming_server_url("http://192.168.1.21:11470"));
+    }
+
+    #[test]
+    fn ensure_server_running_async_fast_path_and_unreachable_non_default_port() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Mock local HTTP server returning /settings -> fast path succeeds immediately without spawning
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"values":{"serverVersion":"4.24.0-mock","cacheSize":1024}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mock_bridge = StreamingBridge::with_base_url(format!("http://{addr}"));
+        let health = rt
+            .block_on(mock_bridge.ensure_server_running_async())
+            .expect("online mock server should succeed on fast path");
+        assert!(health.online);
+        assert_eq!(health.server_version.as_deref(), Some("4.24.0-mock"));
+        let _ = handle.join();
+
+        // 2. Unreachable non-11470 port -> fails cleanly without attempting to spawn on 11470
+        let closed_bridge = StreamingBridge::with_base_url("http://127.0.0.1:1");
+        let err = rt
+            .block_on(closed_bridge.ensure_server_running_async())
+            .expect_err("unreachable non-default port must return error");
+        assert!(err.to_string().contains("127.0.0.1:1"));
+    }
+
+    #[test]
+    fn ensure_server_running_async_auto_starts_local_runtime_when_installed() {
+        let _test_guard = streaming_server_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(spec) = discover_local_streaming_server() else {
+            return;
+        };
+        assert!(spec.program.is_file());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+
+        let bridge = StreamingBridge::with_base_url(DEFAULT_STREAMING_SERVER_URL);
+        let was_already_online = bridge.check_health().online;
+
+        // Concurrent calls exercise the single-flight lock and must both succeed cleanly.
+        let (h1, h2) = rt.block_on(async {
+            let b1 = bridge.clone();
+            let b2 = bridge.clone();
+            tokio::join!(
+                b1.ensure_server_running_async(),
+                b2.ensure_server_running_async()
+            )
+        });
+        let health1 = h1.expect("first ensure_server_running_async must succeed");
+        let health2 = h2.expect("concurrent ensure_server_running_async must succeed");
+        assert!(health1.online);
+        assert!(health2.online);
+        assert!(health1.server_version.is_some());
+
+        // Only stop the server if THIS test spawned it (never kill an external Stremio Service).
+        if !was_already_online {
+            assert!(managed_streaming_server_pid().is_some());
+            #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+            assert_eq!(
+                std::mem::size_of::<win_job::JobObjectExtendedLimitInformation>(),
+                144
+            );
+            shutdown_managed_streaming_server();
+            assert!(managed_streaming_server_pid().is_none());
+        }
+    }
+}

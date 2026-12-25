@@ -1,0 +1,2839 @@
+use std::cell::RefCell;
+
+use gpui::{
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, AnyElement, Context,
+    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollEvent,
+    SharedString,
+};
+
+use crate::api::stremio::{
+    metahub_background_url, metahub_logo_url, EpisodeInfo, MetaDetail,
+};
+use crate::app::{AetherApp, OpenDropdown};
+use crate::core::library::WatchStatus;
+use crate::core::stream_ranker::{RankedStream, Resolution, StreamFilter, StreamMetadata};
+use crate::core::translate::decode_html_entities;
+use crate::ui::home::render_skeleton_row_responsive;
+use crate::ui::reviews::{format_date_tr, render_reviews_editorial_section};
+use crate::ui::scroll::{RailDragState, RAIL_ARROW_STEP_PX};
+use crate::ui::theme::ThemeTokens;
+use crate::ui::{
+    compute_responsive_grid_columns, format_runtime_tr, icon_check, icon_chevron,
+    icon_chevron_down, icon_close, icon_film_reel, icon_play_solid, icon_plus, icon_sliders,
+    localize_genre_tr, render_cinema_poster_card, render_dropdown_trigger, render_popover_item,
+    render_popover_menu, render_text_tab, sanitize_synopsis_source, truncate_words,
+};
+
+thread_local! {
+    static DETAIL_SIMILAR_DRAG: RefCell<Option<RailDragState>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EpisodeWatchState {
+    Current { progress_ratio: f32 },
+    Watched,
+    Unwatched,
+}
+
+fn episode_watch_state(
+    ep_season: u32,
+    ep_episode: u32,
+    last_watched_ep: Option<(u32, u32)>,
+    resume_ratio: f32,
+) -> EpisodeWatchState {
+    let Some((ls, le)) = last_watched_ep else {
+        return EpisodeWatchState::Unwatched;
+    };
+    if ep_season == ls && ep_episode == le {
+        EpisodeWatchState::Current {
+            progress_ratio: resume_ratio.clamp(0.0, 1.0),
+        }
+    } else if ep_season < ls || (ep_season == ls && ep_episode < le) {
+        EpisodeWatchState::Watched
+    } else {
+        EpisodeWatchState::Unwatched
+    }
+}
+
+const SECONDARY_STREAM_FILTERS_ALL: &[StreamFilter] = &[
+    StreamFilter::HdrDv,
+    StreamFilter::TrMulti,
+    StreamFilter::Fast50Plus,
+    StreamFilter::CachedInstant,
+];
+
+const SECONDARY_STREAM_FILTERS_FREE: &[StreamFilter] = &[
+    StreamFilter::HdrDv,
+    StreamFilter::TrMulti,
+    StreamFilter::Fast50Plus,
+];
+
+/// Cleans raw Cinemeta synopses so HTML entities are decoded and mid-word API truncations
+/// (e.g. `"...terrible fu..."`) always end on a clean word boundary.
+fn clean_synopsis_display(raw: &str) -> String {
+    let cleaned = sanitize_synopsis_source(raw);
+    truncate_words(&cleaned, 420)
+}
+
+/// Computes responsive widescreen 16:9 episode grid metrics `(cols, card_w, still_h)`:
+/// - `vw < 1720px` -> 3 columns
+/// - `vw >= 1720px` -> 4 columns
+/// Exact 16:9 ratio (`still_h = card_w * 0.5625`), accounting for sidebar + 80px horizontal pad.
+fn compute_episode_grid_metrics(viewport_w: f32, t: &ThemeTokens) -> (usize, Pixels, Pixels) {
+    let effective_vw = if viewport_w.is_finite() && viewport_w >= 400.0 {
+        viewport_w
+    } else {
+        1440.0
+    };
+    let cols: usize = if effective_vw >= 1720.0 { 4 } else { 3 };
+    let sidebar_w = (204.0 * t.factor).round();
+    let horiz_pad = 2.0 * (40.0 * t.factor).round();
+    let gap = (20.0 * t.factor).round();
+    let avail = (effective_vw - sidebar_w - horiz_pad).max(360.0);
+    let card_w = ((avail - 2.0 - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max((200.0 * t.factor).round());
+    let still_h = (card_w * 0.5625).round();
+    (cols, px(card_w), px(still_h))
+}
+
+/// Builds a clean monochrome technical spec headline for stream rows and the Top-Pick banner
+/// (Resolution · DV/HDR · Service+Source · Audio · Codec — ZERO score dots or pills).
+fn format_stream_tech_headline(m: &StreamMetadata) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if m.resolution != Resolution::Unknown {
+        parts.push(m.resolution.label().to_string());
+    }
+    if m.is_dv {
+        parts.push("DV".to_string());
+    } else if m.is_hdr10_plus {
+        parts.push("HDR10+".to_string());
+    } else if m.is_hdr {
+        parts.push("HDR".to_string());
+    }
+    let src_lbl = m.source.label();
+    if !src_lbl.is_empty() {
+        if let Some(ref svc) = m.streaming_service {
+            parts.push(format!("{svc} {src_lbl}"));
+        } else {
+            parts.push(src_lbl.to_string());
+        }
+    }
+    if let Some(ref audio) = m.audio_label {
+        parts.push(audio.clone());
+    }
+    if let Some(ref codec) = m.codec {
+        parts.push(codec.clone());
+    }
+    if parts.is_empty() {
+        let fallback = if !m.release_title.trim().is_empty() {
+            &m.release_title
+        } else {
+            &m.stream_name
+        };
+        decode_html_entities(fallback.trim())
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Builds the concise availability line for the single Top-Pick banner
+/// (e.g. `1.1 GB · 793 kaynak · TR · Torrentio`).
+fn format_stream_avail_summary(m: &StreamMetadata) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ref sz) = m.size_label {
+        parts.push(sz.clone());
+    }
+    if m.is_cached {
+        if let Some(ref prov) = m.debrid_provider {
+            parts.push(format!("{prov}+"));
+        } else {
+            parts.push("Anında".to_string());
+        }
+    } else if let Some(s) = m.seeders {
+        parts.push(format!("{s} kaynak"));
+    }
+    if m.has_tr {
+        parts.push("TR".to_string());
+    } else if m.is_multi && !m.is_foreign_primary {
+        parts.push("Multi".to_string());
+    }
+    let addon = decode_html_entities(m.addon_name.trim());
+    if !addon.is_empty() {
+        parts.push(addon);
+    }
+    parts.join(" · ")
+}
+
+/// Builds the right-aligned tabular stack `(top_label, bottom_label)` for a monochrome stream row:
+/// - Top: `size_label` (or `RD+` / `Anında` when size is absent)
+/// - Bottom: `{seeders} seed` (or `RD+` / `Anında` when cached with size) + `TR` / `Multi`
+fn format_stream_right_stack(m: &StreamMetadata) -> (String, String) {
+    let cache_tag = if m.is_cached {
+        Some(
+            m.debrid_provider
+                .as_deref()
+                .map(|p| format!("{p}+"))
+                .unwrap_or_else(|| "Anında".to_string()),
+        )
+    } else {
+        None
+    };
+
+    let (top, used_cache_in_top) = match (&m.size_label, &cache_tag) {
+        (Some(sz), _) => (sz.clone(), false),
+        (None, Some(ct)) => (ct.clone(), true),
+        (None, None) => (String::new(), false),
+    };
+
+    let mut bottom_parts: Vec<String> = Vec::new();
+    if !used_cache_in_top {
+        if let Some(ct) = cache_tag {
+            bottom_parts.push(ct);
+        } else if let Some(s) = m.seeders {
+            bottom_parts.push(format!("{s} seed"));
+        }
+    }
+    if m.has_tr {
+        bottom_parts.push("TR".to_string());
+    } else if m.is_multi && !m.is_foreign_primary {
+        bottom_parts.push("Multi".to_string());
+    } else if m.is_foreign_primary {
+        if let Some(first) = m.foreign_langs.first() {
+            bottom_parts.push(first.clone());
+        }
+    }
+
+    (top, bottom_parts.join(" · "))
+}
+
+/// Full-Bleed Apple TV+ x Infuse 8 x Seanime x Fladder Cinema Detail View:
+/// 1. Full-Bleed Cinematic Hero Stage with transparent PNG ClearLogo, 3-layer vignette, single
+///    metadata strip, Turkish synopsis, single calm action row (`Oynat`/`Devam Et`, `Fragman`,
+///    `Kaynaklar`, consolidated `DetailWatchMenu` popover), quiet stream sub-caption, and decoded credits.
+/// 2. Full-Width Responsive 16:9 `Bölümler` Grid directly below Hero (for series).
+/// 3. Editorial 2-Column `İzleyici Yorumları` Section.
+/// 4. Full-Width `Benzer Yapımlar` horizontal poster rail.
+/// 5. On-Demand Right Slide-Over `Kaynaklar` Cinema Sheet (`app.detail_sources_open`).
+pub fn render_detail(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
+    let Some(meta) = app.detail_meta.as_ref() else {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .text_size(t.s(15.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(if app.detail_loading {
+                                "İçerik detayları yükleniyor..."
+                            } else {
+                                "İçerik bulunamadı"
+                            }),
+                    )
+                    .when_some(app.detail_error.as_ref(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(t.s(12.5))
+                                .text_color(t.status_err)
+                                .child(err.clone()),
+                        )
+                    }),
+            )
+            .into_any_element();
+    };
+
+    let is_series = meta.media_type == "series" && !meta.episodes.is_empty();
+
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // Main single-flow editorial smooth-scroll canvas
+        .child(
+            div()
+                .id("detail-scroll-root")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .track_scroll(app.detail_scroll.handle())
+                .on_scroll(cx.listener(|this, ev, _, cx| {
+                    if this.detail_scroll.on_vertical_wheel(ev) {
+                        this.note_scroll_activity();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pb(t.s(72.0))
+                        .flex()
+                        .flex_col()
+                        // 1. Full-Bleed Cinematic Hero Stage
+                        .child(render_detail_hero(app, meta, is_series, t, cx))
+                        // 2. Full-Width Widescreen 16:9 `Bölümler` Grid (Series)
+                        .when(is_series, |el| {
+                            el.child(render_episodes_section(app, meta, t, cx))
+                        })
+                        // 3. Editorial 2-Column `İzleyici Yorumları` Section
+                        .child(render_detail_reviews_section(app, meta, t, cx))
+                        // 4. Full-Width `Benzer Yapımlar` Poster Rail
+                        .when(
+                            !app.detail_similar_items.is_empty() || app.detail_similar_loading,
+                            |el| el.child(render_detail_similar_section(app, t, cx)),
+                        ),
+                ),
+        )
+        // 5. On-Demand Right Slide-Over `Kaynaklar` Cinema Sheet
+        .when(app.detail_sources_open, |el| {
+            el.child(render_detail_sources_sheet(app, meta, t, cx))
+        })
+        .into_any_element()
+}
+
+/// 1. Full-Bleed Apple TV+ x Infuse 8 Cinematic Hero Stage (`530px` on `vw >= 1700`, `490px` else).
+fn render_detail_hero(
+    app: &AetherApp,
+    meta: &MetaDetail,
+    is_series: bool,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hero_h = if app.viewport_width_px >= 1700.0 {
+        t.s(530.0)
+    } else {
+        t.s(490.0)
+    };
+
+    let bg_url = meta
+        .background
+        .clone()
+        .or_else(|| metahub_background_url(&meta.id))
+        .or_else(|| meta.poster.clone());
+    let logo_url = meta
+        .logo
+        .clone()
+        .or_else(|| metahub_logo_url(&meta.id));
+
+    let decoded_title = decode_html_entities(&meta.name);
+    let fallback_bg = t.bg_elevated;
+    let bg_base = t.bg_base;
+    let cta_hover = t.cta_bg_hover;
+    let control_hover = t.bg_control_hover;
+    let text_primary = t.text_primary;
+
+    // Library state (single O(1) lookup)
+    let lib_entry = app.library.get(&meta.id);
+    let current_status = lib_entry.and_then(|e| e.status);
+    let is_favorite = lib_entry.map(|e| e.favorite).unwrap_or(false);
+    let user_rating = lib_entry.and_then(|e| e.rating);
+    let user_cols: Vec<String> = lib_entry
+        .map(|e| e.collections.clone())
+        .unwrap_or_default();
+    let last_watched_ep = lib_entry.and_then(|e| e.last_season.zip(e.last_episode_num));
+    let resume_ratio = lib_entry.map(|e| e.progress_ratio()).unwrap_or(0.0);
+    let has_active_resume = resume_ratio > 0.02 && resume_ratio < 0.96;
+
+    // Resolve target episode for primary CTA on series
+    let target_ep: Option<(u32, u32, String)> = if is_series {
+        let wanted = app.selected_episode.or(last_watched_ep);
+        wanted
+            .and_then(|(s, e)| {
+                meta.episodes
+                    .iter()
+                    .find(|ep| ep.season == s && ep.episode == e)
+                    .map(|ep| (ep.season, ep.episode, ep.id.clone()))
+            })
+            .or_else(|| {
+                meta.episodes_for_season(app.selected_season)
+                    .first()
+                    .map(|ep| (ep.season, ep.episode, ep.id.clone()))
+            })
+            .or_else(|| {
+                meta.episodes
+                    .first()
+                    .map(|ep| (ep.season, ep.episode, ep.id.clone()))
+            })
+    } else {
+        None
+    };
+
+    let primary_cta_label = if let Some((s, e, _)) = target_ep.as_ref() {
+        let ep_resumable = has_active_resume
+            && match last_watched_ep {
+                Some((ls, le)) => ls == *s && le == *e,
+                None => true,
+            };
+        if ep_resumable {
+            format!("Devam Et · S{s} E{e}")
+        } else {
+            format!("Oynat · S{s} E{e}")
+        }
+    } else if has_active_resume {
+        "Devam Et".to_string()
+    } else {
+        "Oynat".to_string()
+    };
+
+    // Single Clean Metadata Line (ZERO pill badges, plain `·` separators)
+    let mut facts: Vec<String> = Vec::new();
+    facts.push(if meta.media_type == "series" {
+        "DİZİ".to_string()
+    } else {
+        "FİLM".to_string()
+    });
+    if let Some(y) = meta.release_info.as_ref().or(meta.year.as_ref()) {
+        let trimmed = y.trim();
+        if !trimmed.is_empty() {
+            facts.push(trimmed.to_string());
+        }
+    }
+    if let Some(ref rt) = meta.runtime {
+        let formatted_rt = format_runtime_tr(rt);
+        if !formatted_rt.is_empty() {
+            facts.push(formatted_rt);
+        }
+    }
+    if meta.media_type == "series" && !meta.seasons.is_empty() {
+        let real_seasons = meta.seasons.iter().filter(|&&s| s > 0).count();
+        let season_count = if real_seasons > 0 {
+            real_seasons
+        } else {
+            meta.seasons.len()
+        };
+        facts.push(format!("{season_count} Sezon"));
+    }
+    if let Some(ref imdb) = meta.imdb_rating {
+        let trimmed = imdb.trim();
+        if !trimmed.is_empty() {
+            facts.push(format!("IMDb {trimmed}"));
+        }
+    }
+    if !meta.genres.is_empty() {
+        let genre_str = meta
+            .genres
+            .iter()
+            .take(3)
+            .map(|g| localize_genre_tr(g))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !genre_str.is_empty() {
+            facts.push(genre_str);
+        }
+    }
+    let facts_line = facts.join(" · ");
+
+    // Pre-translated 2-3 line Turkish synopsis
+    let sanitized_desc = meta
+        .description
+        .as_deref()
+        .map(sanitize_synopsis_source)
+        .filter(|s| !s.is_empty());
+    let has_tr_desc = sanitized_desc
+        .as_deref()
+        .map(|s| app.has_turkish_translation(s))
+        .unwrap_or(false);
+    let display_desc = sanitized_desc
+        .as_deref()
+        .map(|s| clean_synopsis_display(&app.display_text_tr(s)));
+
+    // Sources trigger count + subtle quality hint + quiet sub-caption
+    let playable_count = app.stream_rank.ranked.len();
+    let best_quality_hint: Option<&'static str> = app
+        .stream_rank
+        .best
+        .as_ref()
+        .map(|b| b.meta.resolution)
+        .filter(|&r| r != Resolution::Unknown)
+        .map(Resolution::label);
+    let sources_label = if playable_count > 0 {
+        format!("Kaynaklar · {playable_count}")
+    } else if app.streams_loading {
+        "Kaynaklar...".to_string()
+    } else {
+        "Kaynaklar".to_string()
+    };
+
+    let best_caption = app
+        .stream_rank
+        .best
+        .as_ref()
+        .map(|b| format!("Akıllı Seçim · {}", b.meta.spec_summary(false)))
+        .or_else(|| {
+            app.streams_loading
+                .then(|| "En iyi kaynaklar taranıyor...".to_string())
+        });
+
+    // Clean decoded credits lines
+    let cast_line = {
+        let names: Vec<String> = meta
+            .cast
+            .iter()
+            .take(6)
+            .map(|m| decode_html_entities(m.name.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    let director_line = {
+        let names: Vec<String> = meta
+            .director
+            .iter()
+            .take(3)
+            .map(|d| decode_html_entities(d.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    let writer_line = {
+        let names: Vec<String> = meta
+            .writer
+            .iter()
+            .take(3)
+            .map(|w| decode_html_entities(w.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+
+    let watch_menu_open = app.open_dropdown == OpenDropdown::DetailWatchMenu;
+    let meta_for_trailer = meta.clone();
+    let target_ep_for_cta = target_ep.clone();
+
+    let title_sz = t.s(42.0);
+    let title_lh = t.s(46.0);
+    let logo_element: AnyElement = if let Some(url) = logo_url {
+        let loading_title = decoded_title.clone();
+        let fallback_title = decoded_title.clone();
+        img(url)
+            .h(t.s(86.0))
+            .max_w(t.s(440.0))
+            .object_fit(ObjectFit::Contain)
+            .with_loading(move || {
+                div()
+                    .text_size(title_sz)
+                    .line_height(title_lh)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .child(loading_title.clone())
+                    .into_any_element()
+            })
+            .with_fallback(move || {
+                div()
+                    .text_size(title_sz)
+                    .line_height(title_lh)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .child(fallback_title.clone())
+                    .into_any_element()
+            })
+            .into_any_element()
+    } else {
+        div()
+            .text_size(title_sz)
+            .line_height(title_lh)
+            .font_weight(FontWeight::BOLD)
+            .text_color(text_primary)
+            .child(decoded_title)
+            .into_any_element()
+    };
+
+    div()
+        .id("detail-hero-stage")
+        .relative()
+        .w_full()
+        .min_h(hero_h)
+        .bg(t.bg_elevated)
+        .overflow_hidden()
+        // Edge-to-edge full-bleed widescreen artwork (ZERO side padding, ZERO floating poster!)
+        .when_some(bg_url, |el, url| {
+            el.child(
+                div().absolute().inset_0().child(
+                    img(url)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_loading(move || div().size_full().bg(fallback_bg).into_any_element())
+                        .with_fallback(move || {
+                            div().size_full().bg(fallback_bg).into_any_element()
+                        }),
+                ),
+            )
+        })
+        // 3-Layer Cinema Vignette (leaving top-right ~42% artwork bright and luminous)
+        // Layer 1a + 1b: Smooth multi-stop bottom dissolve (180 deg) into `t.bg_base`
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(gpui::relative(0.68))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_base.alpha(0.0), 0.0),
+                    linear_color_stop(bg_base.alpha(0.84), 0.74),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(gpui::relative(0.32))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_base.alpha(0.0), 0.0),
+                    linear_color_stop(bg_base, 0.99),
+                )),
+        )
+        // Layer 2: Left readability scrim (90 deg: 0.86 -> 0.0 at 58%)
+        .child(
+            div().absolute().inset_0().bg(linear_gradient(
+                90.0,
+                linear_color_stop(bg_base.alpha(0.86), 0.0),
+                linear_color_stop(bg_base.alpha(0.0), 0.58),
+            )),
+        )
+        // Layer 3: Subtle top feather (60px: 0.48 -> 0.0)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(t.s(60.0))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_base.alpha(0.48), 0.0),
+                    linear_color_stop(bg_base.alpha(0.0), 1.0),
+                )),
+        )
+        // Bottom-left Editorial Foreground Lockup
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .min_h(hero_h)
+                .flex()
+                .flex_col()
+                .justify_end()
+                .px(t.s(40.0))
+                .pt(t.s(44.0))
+                .pb(t.s(34.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(t.s(720.0))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(t.s(12.0))
+                        // 1. Standalone Transparent PNG Title Logo (or 42px crisp fallback)
+                        .child(logo_element)
+                        // 2. Single Clean Metadata Line
+                        .when(!facts_line.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(t.s(13.5))
+                                    .line_height(t.s(19.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child(facts_line),
+                            )
+                        })
+                        // 3. Pre-Translated 2-3 Line Turkish Synopsis + Flush-Left Quiet Orijinal / TR Link
+                        .when_some(display_desc, |el, desc| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .max_w(t.s(620.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(t.s(13.5))
+                                            .line_height(t.s(21.0))
+                                            .text_color(rgba(0xf5f5f7dc))
+                                            .text_ellipsis()
+                                            .line_clamp(3)
+                                            .child(desc),
+                                    )
+                                    .when(has_tr_desc, |col| {
+                                        col.child(
+                                            div()
+                                                .id("detail-synopsis-lang-toggle")
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .ml(px(-5.0))
+                                                .rounded(px(5.0))
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(control_hover).text_color(text_primary)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_show_original_text(cx);
+                                                }))
+                                                .child(if app.show_original_text {
+                                                    "Türkçeyi Göster"
+                                                } else {
+                                                    "Orijinal"
+                                                }),
+                                        )
+                                    }),
+                            )
+                        })
+                        // 4. Single Calm Action Row (`h(44px)`, `gap(10px)`)
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(t.s(10.0))
+                                // Pure-White Primary CTA: Devam Et / Oynat
+                                .child(
+                                    div()
+                                        .id("detail-smart-play-cta")
+                                        .h(t.s(44.0))
+                                        .px(t.s(26.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(t.cta_bg)
+                                        .text_color(t.cta_text)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(t.s(8.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(t.s(13.5))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(cta_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some((s, e, ep_id)) = target_ep_for_cta.as_ref()
+                                            {
+                                                this.play_episode_smart(*s, *e, ep_id.clone(), cx);
+                                            } else {
+                                                this.play_best_stream(cx);
+                                            }
+                                        }))
+                                        .child(icon_play_solid(t.s(12.5), t.cta_text))
+                                        .child(primary_cta_label),
+                                )
+                                // Frosted Secondary CTA: Fragman
+                                .child(
+                                    div()
+                                        .id("detail-trailer-cta")
+                                        .h(t.s(44.0))
+                                        .px(t.s(18.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(rgba(0xffffff14))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff22))
+                                        .text_color(t.text_primary)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(t.s(8.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(t.s(13.0))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xffffff22))
+                                                .border_color(rgba(0xffffff38))
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.play_trailer_for_meta(
+                                                meta_for_trailer.clone(),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon_film_reel(t.s(14.5), t.text_primary))
+                                        .child(if app.trailer_loading {
+                                            "Yükleniyor..."
+                                        } else {
+                                            "Fragman"
+                                        }),
+                                )
+                                // Frosted `Kaynaklar` Sheet Trigger
+                                .child(
+                                    div()
+                                        .id("detail-sources-trigger")
+                                        .h(t.s(44.0))
+                                        .px(t.s(18.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(if app.detail_sources_open {
+                                            rgba(0xffffff24)
+                                        } else {
+                                            rgba(0xffffff14)
+                                        })
+                                        .border_1()
+                                        .border_color(if app.detail_sources_open {
+                                            rgba(0xffffff42)
+                                        } else {
+                                            rgba(0xffffff22)
+                                        })
+                                        .text_color(t.text_primary)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(t.s(7.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(t.s(13.0))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xffffff22))
+                                                .border_color(rgba(0xffffff38))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_detail_sources(cx);
+                                        }))
+                                        .child(icon_sliders(t.s(13.5), t.text_primary))
+                                        .child(sources_label)
+                                        .when_some(best_quality_hint, |el, q| {
+                                            el.child(
+                                                div()
+                                                    .text_size(t.s(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_secondary)
+                                                    .child(q),
+                                            )
+                                        }),
+                                )
+                                // Compact Frosted Watch-Status Menu Trigger (`OpenDropdown::DetailWatchMenu`)
+                                .child(render_watch_status_menu(
+                                    app,
+                                    current_status,
+                                    is_favorite,
+                                    user_rating,
+                                    &user_cols,
+                                    watch_menu_open,
+                                    t,
+                                    cx,
+                                )),
+                        )
+                        // 5. Quiet Stream Sub-Caption below CTA (ZERO box)
+                        .when_some(best_caption, |el, caption| {
+                            el.child(
+                                div()
+                                    .text_size(t.s(12.0))
+                                    .text_color(t.text_muted)
+                                    .child(caption),
+                            )
+                        })
+                        // 6. Clean Decoded Credits Line(s)
+                        .when(
+                            cast_line.is_some()
+                                || director_line.is_some()
+                                || writer_line.is_some(),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .w_full()
+                                        .max_w(t.s(680.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .when_some(cast_line, |cred, names| {
+                                            cred.child(render_credit_inline(
+                                                "Oyuncular:",
+                                                names,
+                                                t,
+                                            ))
+                                        })
+                                        .when_some(director_line, |cred, names| {
+                                            cred.child(render_credit_inline(
+                                                "Yönetmen:",
+                                                names,
+                                                t,
+                                            ))
+                                        })
+                                        .when_some(writer_line, |cred, names| {
+                                            cred.child(render_credit_inline("Yazar:", names, t))
+                                        }),
+                                )
+                            },
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_credit_inline(label: &'static str, names: String, t: &ThemeTokens) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_baseline()
+        .gap(t.s(6.0))
+        .text_size(t.s(12.0))
+        .line_height(t.s(18.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_muted)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(t.text_secondary)
+                .truncate()
+                .child(names),
+        )
+        .into_any_element()
+}
+
+/// Compact Frosted Watch-Status Menu Trigger + Consolidated `284px` Popover (`DetailWatchMenu`):
+/// Houses Watch Status, Favorite, Collections, and 1..=10 Rating cleanly inside one popover.
+#[allow(clippy::too_many_arguments)]
+fn render_watch_status_menu(
+    app: &AetherApp,
+    current_status: Option<WatchStatus>,
+    is_favorite: bool,
+    user_rating: Option<u8>,
+    user_cols: &[String],
+    is_open: bool,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_bg = t.bg_surface_hover;
+    let control_hover = t.bg_control_hover;
+    let cta_hover = t.cta_bg_hover;
+    let text_primary = t.text_primary;
+
+    div()
+        .relative()
+        .child(
+            div()
+                .id("detail-watch-menu-trigger")
+                .h(t.s(44.0))
+                .px(t.s(16.0))
+                .rounded(t.pill_radius())
+                .bg(if is_open {
+                    rgba(0xffffff24)
+                } else {
+                    rgba(0xffffff14)
+                })
+                .border_1()
+                .border_color(if is_open || current_status.is_some() || is_favorite {
+                    rgba(0xffffff36)
+                } else {
+                    rgba(0xffffff22)
+                })
+                .text_color(t.text_primary)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(7.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(t.s(13.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff22)).border_color(rgba(0xffffff38)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_dropdown(OpenDropdown::DetailWatchMenu, cx);
+                }))
+                .child(if let Some(st) = current_status {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(t.watch_status_color(st)),
+                        )
+                        .child(st.label_tr())
+                        .into_any_element()
+                } else if is_favorite {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon_check(t.s(12.5), t.status_warn))
+                        .child("Favoride")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon_plus(t.s(12.5), t.text_primary))
+                        .child("Listeye Ekle")
+                        .into_any_element()
+                })
+                .when_some(user_rating, |el, r| {
+                    el.child(
+                        div()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child(format!("· {r}/10")),
+                    )
+                })
+                .child(icon_chevron_down(
+                    t.s(11.0),
+                    if is_open {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    },
+                )),
+        )
+        .when(is_open, |el| {
+            let pop_content = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                // 1. Watch Statuses
+                .child(
+                    div()
+                        .px(t.s(10.0))
+                        .pt(px(4.0))
+                        .pb(px(3.0))
+                        .text_size(t.s(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child("İZLEME DURUMU"),
+                )
+                .children(WatchStatus::ALL.iter().map(|&st| {
+                    let active = current_status == Some(st);
+                    let dot = t.watch_status_color(st);
+                    div()
+                        .id(SharedString::from(format!("detail-st-{}", st.label_en())))
+                        .w_full()
+                        .h(t.s(32.0))
+                        .px(t.s(10.0))
+                        .rounded(px(7.0))
+                        .bg(if active {
+                            rgba(0xffffff16)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = if current_status == Some(st) {
+                                None
+                            } else {
+                                Some(st)
+                            };
+                            this.set_detail_watch_status(next, cx);
+                            this.close_dropdown(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            t.text_primary
+                                        } else {
+                                            rgba(0xe8edf5d8)
+                                        })
+                                        .child(st.label_tr()),
+                                ),
+                        )
+                        .when(active, |row| row.child(icon_check(t.s(12.0), t.cta_bg)))
+                }))
+                .when(current_status.is_some(), |pop| {
+                    pop.child(
+                        div()
+                            .id("detail-status-clear")
+                            .w_full()
+                            .h(t.s(30.0))
+                            .px(t.s(10.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_detail_watch_status(None, cx);
+                                this.close_dropdown(cx);
+                            }))
+                            .child("Durumu Temizle"),
+                    )
+                })
+                // 2. Hairline + Favorite toggle
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .pt(px(5.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .child(render_popover_item(
+                            "detail-favorite-toggle",
+                            if is_favorite { "Favoride" } else { "Favori" },
+                            is_favorite,
+                            t,
+                            |this, _, _, cx| {
+                                this.toggle_detail_favorite(cx);
+                            },
+                            cx,
+                        )),
+                )
+                // 3. Hairline + Collections toggles
+                .when(!app.library.collections.is_empty(), |pop| {
+                    pop.child(
+                        div()
+                            .mt(px(4.0))
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(t.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px(t.s(10.0))
+                                    .pb(px(2.0))
+                                    .text_size(t.s(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("LİSTELER"),
+                            )
+                            .children(app.library.collections.iter().map(|col| {
+                                let in_col = user_cols.iter().any(|c| c == &col.id);
+                                let col_id = col.id.clone();
+                                render_popover_item(
+                                    format!("detail-col-{}", col.id),
+                                    col.name.clone(),
+                                    in_col,
+                                    t,
+                                    move |this, _, _, cx| {
+                                        this.toggle_detail_collection(col_id.clone(), cx);
+                                    },
+                                    cx,
+                                )
+                            })),
+                    )
+                })
+                // 4. Hairline + Compact `Puanım` 1..=10 single clean row
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .pt(px(7.0))
+                        .px(t.s(8.0))
+                        .pb(px(5.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(t.s(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child(match user_rating {
+                                            Some(r) => format!("PUANIM · {r}/10"),
+                                            None => "PUANIM".to_string(),
+                                        }),
+                                )
+                                .when(user_rating.is_some(), |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .id("detail-rate-clear")
+                                            .text_size(t.s(10.5))
+                                            .text_color(t.text_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.text_color(text_primary))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_detail_rating(None, cx);
+                                            }))
+                                            .child("Sıfırla"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(3.0))
+                                .children((1u8..=10u8).map(|n| {
+                                    let active = user_rating == Some(n);
+                                    div()
+                                        .id(SharedString::from(format!("detail-rate-{n}")))
+                                        .w(t.s(22.0))
+                                        .h(t.s(22.0))
+                                        .rounded(px(5.0))
+                                        .bg(if active {
+                                            t.cta_bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_color(if active {
+                                            t.cta_text
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.0))
+                                        .font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            if active {
+                                                s.bg(cta_hover)
+                                            } else {
+                                                s.bg(control_hover).text_color(text_primary)
+                                            }
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = if user_rating == Some(n) {
+                                                None
+                                            } else {
+                                                Some(n)
+                                            };
+                                            this.set_detail_rating(next, cx);
+                                        }))
+                                        .child(n.to_string())
+                                })),
+                        ),
+                )
+                .into_any_element();
+
+            // Anchor 6px below the 44px CTA button (`top(10) + popover top(40) = 50px`)
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(t.s(10.0))
+                    .w_full()
+                    .h(px(0.0))
+                    .child(render_popover_menu(
+                        "detail-watch-menu-popover",
+                        t.s(284.0),
+                        false,
+                        t,
+                        pop_content,
+                        cx,
+                    )),
+            )
+        })
+        .into_any_element()
+}
+
+/// 2. Full-Width Widescreen 16:9 `Bölümler` Grid (Apple TV+ x Fladder x Seanime).
+fn render_episodes_section(
+    app: &AetherApp,
+    meta: &MetaDetail,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let season_eps = meta.episodes_for_season(app.selected_season);
+    let lib_entry = app.library.get(&meta.id);
+    let last_watched_ep = lib_entry.and_then(|e| e.last_season.zip(e.last_episode_num));
+    let resume_ratio = lib_entry.map(|e| e.progress_ratio()).unwrap_or(0.0);
+
+    let fallback_art_url = meta
+        .background
+        .clone()
+        .or_else(|| metahub_background_url(&meta.id));
+
+    let (cols, _card_w, still_h) = compute_episode_grid_metrics(app.viewport_width_px, t);
+    let row_gap = t.s(20.0);
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for chunk in season_eps.chunks(cols) {
+        let missing_slots = cols.saturating_sub(chunk.len());
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(row_gap);
+
+        for ep in chunk {
+            row = row.child(render_episode_card(
+                app,
+                ep,
+                fallback_art_url.as_deref(),
+                last_watched_ep,
+                resume_ratio,
+                still_h,
+                t,
+                cx,
+            ));
+        }
+        for _ in 0..missing_slots {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        rows.push(row.into_any_element());
+    }
+
+    div()
+        .w_full()
+        .px(t.s(40.0))
+        .pt(t.s(20.0))
+        .flex()
+        .flex_col()
+        .gap(t.s(18.0))
+        // Header: "Bölümler" + inline borderless Season Strip left, "{n} bölüm" right
+        .child(
+            div()
+                .w_full()
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(24.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .pb(px(4.0))
+                                .text_size(t.s(19.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child("Bölümler"),
+                        )
+                        .child(
+                            div()
+                                .id("detail-season-strip")
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(16.0))
+                                        .children(meta.seasons.iter().map(|&s_num| {
+                                            let active = app.selected_season == s_num;
+                                            let label = if s_num == 0 {
+                                                "Özel".to_string()
+                                            } else {
+                                                format!("Sezon {s_num}")
+                                            };
+                                            render_text_tab(
+                                                format!("season-btn-{s_num}"),
+                                                label,
+                                                None,
+                                                active,
+                                                t,
+                                                move |this, _, _, cx| {
+                                                    this.select_season(s_num, cx);
+                                                },
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pb(px(4.0))
+                        .text_size(t.s(12.0))
+                        .text_color(t.text_muted)
+                        .child(format!("{} bölüm", season_eps.len())),
+                ),
+        )
+        // Responsive 3-col / 4-col borderless 16:9 widescreen grid (zero cramped nested scrollbox!)
+        .child(
+            div()
+                .id("detail-episode-grid")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(t.s(24.0))
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+/// Borderless 16:9 widescreen episode card with real still, bottom scrim, `Kaynaklar` micro-button,
+/// flush 3px progress rail on current episode, and editorial decoded title + date + Turkish overview.
+#[allow(clippy::too_many_arguments)]
+fn render_episode_card(
+    app: &AetherApp,
+    ep: &EpisodeInfo,
+    fallback_art_url: Option<&str>,
+    last_watched_ep: Option<(u32, u32)>,
+    resume_ratio: f32,
+    still_h: Pixels,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let ep_s = ep.season;
+    let ep_e = ep.episode;
+    let selected = app.selected_episode == Some((ep_s, ep_e));
+    let watch_state = episode_watch_state(ep_s, ep_e, last_watched_ep, resume_ratio);
+    let current_progress = match watch_state {
+        EpisodeWatchState::Current { progress_ratio } => Some(progress_ratio.max(0.05)),
+        _ => None,
+    };
+
+    let decoded_ep_title = decode_html_entities(ep.title.trim());
+    let ep_heading = if decoded_ep_title.is_empty() {
+        format!("Bölüm {ep_e}")
+    } else {
+        format!("{ep_e}. {decoded_ep_title}")
+    };
+
+    let released_label = ep
+        .released
+        .as_deref()
+        .map(format_date_tr)
+        .filter(|s| !s.is_empty());
+
+    let ep_overview = ep
+        .overview
+        .as_deref()
+        .map(sanitize_synopsis_source)
+        .filter(|o| !o.is_empty())
+        .map(|o| truncate_words(&decode_html_entities(&app.display_text_tr(&o)), 140));
+
+    let ep_id_play = ep.id.clone();
+    let ep_id_src = ep.id.clone();
+    let fallback_bg = t.bg_elevated;
+    let atmospheric_url = fallback_art_url.map(ToOwned::to_owned);
+
+    let still_artwork: AnyElement = if let Some(thumb_url) = ep
+        .thumbnail
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned)
+    {
+        let fb_art = atmospheric_url.clone();
+        img(thumb_url)
+            .size_full()
+            .object_fit(ObjectFit::Cover)
+            .with_loading(move || div().size_full().bg(fallback_bg).into_any_element())
+            .with_fallback(move || {
+                render_atmospheric_episode_fallback(fb_art.clone(), fallback_bg)
+            })
+            .into_any_element()
+    } else {
+        render_atmospheric_episode_fallback(atmospheric_url, fallback_bg)
+    };
+
+    let rest_border = if selected {
+        rgba(0xffffff3d)
+    } else {
+        rgba(0xffffff0e)
+    };
+    let hover_border = rgba(0xffffff42);
+    let bottom_label_offset = if current_progress.is_some() {
+        t.s(11.0)
+    } else {
+        t.s(9.0)
+    };
+
+    div()
+        .id(SharedString::from(format!("ep-{ep_s}-{ep_e}")))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.play_episode_smart(ep_s, ep_e, ep_id_play.clone(), cx);
+        }))
+        // 16:9 Widescreen Episode Still
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(still_h)
+                .rounded(t.card_radius())
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(rest_border)
+                .overflow_hidden()
+                .hover(move |s| s.border_color(hover_border))
+                .child(div().absolute().inset_0().child(still_artwork))
+                // Bottom feather scrim for quiet episode number + watch state legibility
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(t.s(64.0))
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgba(0x00000000), 0.0),
+                            linear_color_stop(rgba(0x000000b8), 1.0),
+                        )),
+                )
+                // Top-right frosted `Kaynaklar` micro-button (1-click stream picker for this ep)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("ep-src-{ep_s}-{ep_e}")))
+                        .absolute()
+                        .top(t.s(8.0))
+                        .right(t.s(8.0))
+                        .h(t.s(26.0))
+                        .px(t.s(9.5))
+                        .rounded(t.pill_radius())
+                        .bg(rgba(0x09090cb8))
+                        .border_1()
+                        .border_color(rgba(0xffffff26))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(t.s(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xf5f5f7))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0x161822eb)).border_color(rgba(0xffffff4d)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_sources_for_episode(ep_s, ep_e, ep_id_src.clone(), cx);
+                        }))
+                        .child("Kaynaklar"),
+                )
+                // Bottom-left `BÖLÜM {n}` + Bottom-right `Kaldığın Yer` / `İzlendi`
+                .child(
+                    div()
+                        .absolute()
+                        .left(t.s(12.0))
+                        .right(t.s(12.0))
+                        .bottom(bottom_label_offset)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(8.0))
+                        .child(
+                            div()
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(0xf5f5f7e8))
+                                .child(format!("BÖLÜM {ep_e}")),
+                        )
+                        .when(
+                            matches!(watch_state, EpisodeWatchState::Current { .. }),
+                            |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(t.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xf5f5f7))
+                                                .child("Kaldığın Yer"),
+                                        ),
+                                )
+                            },
+                        )
+                        .when(watch_state == EpisodeWatchState::Watched, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(icon_check(t.s(10.5), rgba(0xf5f5f7cc)))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgba(0xf5f5f7cc))
+                                            .child("İzlendi"),
+                                    ),
+                            )
+                        }),
+                )
+                // Flush 3px bottom `t.accent` progress rail on current episode
+                .when_some(current_progress, |still, ratio| {
+                    still.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(3.0))
+                            .bg(rgba(0xffffff24))
+                            .child(div().h_full().w(gpui::relative(ratio)).bg(t.accent)),
+                    )
+                }),
+        )
+        // Editorial Text Below Still (ZERO card background/border!)
+        .child(
+            div()
+                .pt(t.s(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(t.s(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(t.s(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(match watch_state {
+                                    EpisodeWatchState::Watched if !selected => t.text_secondary,
+                                    _ => t.text_primary,
+                                })
+                                .truncate()
+                                .child(ep_heading),
+                        )
+                        .when_some(released_label, |row, rel| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(t.s(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(rel),
+                            )
+                        }),
+                )
+                .when_some(ep_overview, |col, ov| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .text_size(t.s(12.0))
+                            .line_height(t.s(17.5))
+                            .text_color(t.text_secondary)
+                            .text_ellipsis()
+                            .line_clamp(2)
+                            .child(ov),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_atmospheric_episode_fallback(
+    bg_url: Option<String>,
+    fallback_bg: gpui::Rgba,
+) -> AnyElement {
+    div()
+        .relative()
+        .size_full()
+        .bg(fallback_bg)
+        .when_some(bg_url, |el, url| {
+            el.child(
+                div().absolute().inset_0().child(
+                    img(url)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_loading(move || div().size_full().bg(fallback_bg).into_any_element())
+                        .with_fallback(move || {
+                            div().size_full().bg(fallback_bg).into_any_element()
+                        }),
+                ),
+            )
+            .child(div().absolute().inset_0().bg(rgba(0x09090c88)))
+        })
+        .into_any_element()
+}
+
+/// 3. On-Demand Right Slide-Over `Kaynaklar` Cinema Sheet (`app.detail_sources_open`).
+fn render_detail_sources_sheet(
+    app: &AetherApp,
+    meta: &MetaDetail,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let has_debrid = app.config.has_debrid;
+    let secondary_filters = if has_debrid {
+        SECONDARY_STREAM_FILTERS_ALL
+    } else {
+        SECONDARY_STREAM_FILTERS_FREE
+    };
+    let mut effective_filter = app.stream_filter.clone();
+    if !has_debrid && effective_filter.filter == StreamFilter::CachedInstant {
+        effective_filter.filter = StreamFilter::All;
+    }
+
+    let filtered_streams = app.filtered_detail_streams();
+    let filter_popover_open = app.open_dropdown == OpenDropdown::DetailStreamFilter;
+    let secondary_active = secondary_filters.contains(&effective_filter.filter);
+    let extra_filter_count =
+        usize::from(secondary_active) + usize::from(effective_filter.clean_only);
+    let filter_trigger_value = if secondary_active {
+        effective_filter.filter.label_tr()
+    } else {
+        "Filtre"
+    };
+
+    let status_subtitle = {
+        let hidden_debrid = app.stream_rank.hidden_debrid_count;
+        let skipped_debrid = app.stream_report.skipped_debrid_addons;
+        let debrid_suffix = if hidden_debrid > 0 {
+            format!(" · {hidden_debrid} Debrid gizlendi")
+        } else if !has_debrid && skipped_debrid > 0 {
+            " · Debrid kapalı".to_string()
+        } else {
+            String::new()
+        };
+
+        if app.streams_loading {
+            let found = app.stream_rank.ranked.len();
+            let ok_count = app
+                .stream_report
+                .addon_results
+                .iter()
+                .filter(|r| r.ok)
+                .count();
+            let done_count = app.stream_report.addon_results.len();
+            if found > 0 {
+                format!(
+                    "{found} kaynak · {ok_count} eklenti · devam ediyor...{debrid_suffix}"
+                )
+            } else if done_count > 0 {
+                format!("{done_count} eklenti tarandı · aranıyor...{debrid_suffix}")
+            } else {
+                format!("Eklentiler paralel sorgulanıyor...{debrid_suffix}")
+            }
+        } else {
+            let playable = app.stream_rank.ranked.len();
+            let ok_count = app
+                .stream_report
+                .addon_results
+                .iter()
+                .filter(|r| r.ok)
+                .count();
+            let err_count = app
+                .stream_report
+                .addon_results
+                .iter()
+                .filter(|r| !r.ok)
+                .count();
+            if err_count > 0 {
+                format!(
+                    "{playable} kaynak · {ok_count} eklenti · {err_count} zaman aşımı{debrid_suffix}"
+                )
+            } else {
+                format!("{playable} kaynak · {ok_count} eklenti{debrid_suffix}")
+            }
+        }
+    };
+
+    let ep_suffix = if meta.media_type == "series" {
+        app.selected_episode.map(|(s, e)| format!("· S{s} E{e}"))
+    } else {
+        None
+    };
+
+    let control_hover = t.bg_control_hover;
+    let hover_bg = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
+    let text_primary = t.text_primary;
+
+    div()
+        .id("detail-sources-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0000007a))
+        .occlude()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .items_stretch()
+        .p(t.s(12.0))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_detail_sources(cx);
+        }))
+        .child(
+            div()
+                .id("detail-sources-sheet")
+                .w(t.s(492.0))
+                .max_w(gpui::relative(0.92))
+                .h_full()
+                .rounded(px(16.0))
+                .bg(t.bg_sheet)
+                .border_1()
+                .border_color(t.border_strong)
+                .shadow(t.modal_shadow())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                // Sheet Header
+                .child(
+                    div()
+                        .px(t.s(20.0))
+                        .pt(t.s(18.0))
+                        .pb(t.s(12.0))
+                        .border_b_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(t.s(7.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(16.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child("Kaynaklar"),
+                                        )
+                                        .when_some(ep_suffix, |hdr, ep| {
+                                            hdr.child(
+                                                div()
+                                                    .text_size(t.s(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_secondary)
+                                                    .child(ep),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_muted)
+                                        .truncate()
+                                        .child(status_subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .child(
+                                    div()
+                                        .id("detail-reload-streams")
+                                        .h(t.s(30.0))
+                                        .px(t.s(10.0))
+                                        .rounded(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(control_hover).text_color(text_primary)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reload_streams_manual(cx);
+                                        }))
+                                        .child("Yenile"),
+                                )
+                                .child(
+                                    div()
+                                        .id("detail-sources-close")
+                                        .w(t.s(30.0))
+                                        .h(t.s(30.0))
+                                        .rounded_full()
+                                        .bg(t.bg_control)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(control_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_detail_sources(cx);
+                                        }))
+                                        .child(icon_close(t.s(11.5), t.text_primary)),
+                                ),
+                        ),
+                )
+                // 1 Concise `ÖNERİLEN` Top-Pick Banner (ZERO boxed `Skor 91` spotlight cards!)
+                .when_some(app.stream_rank.best.as_ref(), |sheet, best| {
+                    let best_copy = best.clone();
+                    let headline = format_stream_tech_headline(&best.meta);
+                    let avail = format_stream_avail_summary(&best.meta);
+
+                    sheet.child(
+                        div()
+                            .mx(t.s(20.0))
+                            .mt(t.s(12.0))
+                            .px(t.s(14.0))
+                            .py(t.s(11.0))
+                            .rounded(px(10.0))
+                            .bg(rgba(0xffffff0a))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(t.s(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.5))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child("ÖNERİLEN"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .truncate()
+                                            .child(headline),
+                                    )
+                                    .when(!avail.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .text_color(t.text_secondary)
+                                                .truncate()
+                                                .child(avail),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("detail-sources-best-play")
+                                    .flex_shrink_0()
+                                    .h(t.s(34.0))
+                                    .px(t.s(16.0))
+                                    .rounded(t.pill_radius())
+                                    .bg(t.cta_bg)
+                                    .text_color(t.cta_text)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(t.s(6.0))
+                                    .text_size(t.s(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(cta_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.play_ranked_stream(best_copy.clone(), true, cx);
+                                    }))
+                                    .child(icon_play_solid(t.s(10.5), t.cta_text))
+                                    .child("Oynat"),
+                            ),
+                    )
+                })
+                // 1-Line Filter Bar: Borderless `Tümü | 4K | 1080p` Tabs + `Filtre` Popover
+                .child(
+                    div()
+                        .px(t.s(20.0))
+                        .pt(t.s(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(t.s(40.0))
+                                .border_b_1()
+                                .border_color(t.border_hairline)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(16.0))
+                                        .children(
+                                            [
+                                                ("Tümü", StreamFilter::All),
+                                                ("4K", StreamFilter::Uhd4k),
+                                                ("1080p", StreamFilter::Fhd1080),
+                                            ]
+                                            .into_iter()
+                                            .map(|(lbl, flt)| {
+                                                let active = effective_filter.filter == flt;
+                                                render_text_tab(
+                                                    format!("stream-tab-{}", flt.label_en()),
+                                                    lbl,
+                                                    None,
+                                                    active,
+                                                    t,
+                                                    move |this, _, _, cx| {
+                                                        this.set_stream_filter(flt, cx);
+                                                        this.close_dropdown(cx);
+                                                    },
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .child(render_dropdown_trigger(
+                                            "detail-stream-filter-dd",
+                                            None,
+                                            filter_trigger_value,
+                                            (extra_filter_count > 0).then_some(extra_filter_count),
+                                            filter_popover_open,
+                                            extra_filter_count > 0,
+                                            t,
+                                            |this, _, _, cx| {
+                                                this.toggle_dropdown(
+                                                    OpenDropdown::DetailStreamFilter,
+                                                    cx,
+                                                );
+                                            },
+                                            cx,
+                                        ))
+                                        .when(filter_popover_open, |el| {
+                                            let clean_on = effective_filter.clean_only;
+                                            el.child(render_popover_menu(
+                                                "detail-stream-filter-popover",
+                                                t.s(246.0),
+                                                true,
+                                                t,
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .children(secondary_filters.iter().map(
+                                                        |&flt| {
+                                                            let selected =
+                                                                effective_filter.filter == flt;
+                                                            render_popover_item(
+                                                                format!(
+                                                                    "stream-flt-{}",
+                                                                    flt.label_en()
+                                                                ),
+                                                                flt.label_tr(),
+                                                                selected,
+                                                                t,
+                                                                move |this, _, _, cx| {
+                                                                    let next = if selected {
+                                                                        StreamFilter::All
+                                                                    } else {
+                                                                        flt
+                                                                    };
+                                                                    this.set_stream_filter(
+                                                                        next, cx,
+                                                                    );
+                                                                    this.close_dropdown(cx);
+                                                                },
+                                                                cx,
+                                                            )
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .mt(px(4.0))
+                                                            .pt(px(5.0))
+                                                            .border_t_1()
+                                                            .border_color(t.border_hairline)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(render_popover_item(
+                                                                "stream-flt-clean-only",
+                                                                "Temiz Dil",
+                                                                clean_on,
+                                                                t,
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_clean_streams(cx);
+                                                                },
+                                                                cx,
+                                                            ))
+                                                            .child(render_popover_item(
+                                                                "stream-flt-show-debrid",
+                                                                "Debrid Kaynaklarını Göster",
+                                                                has_debrid,
+                                                                t,
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_has_debrid(cx);
+                                                                    this.close_dropdown(cx);
+                                                                },
+                                                                cx,
+                                                            )),
+                                                    )
+                                                    .when(extra_filter_count > 0, |pop| {
+                                                        pop.child(
+                                                            div()
+                                                                .mt(px(4.0))
+                                                                .pt(px(5.0))
+                                                                .border_t_1()
+                                                                .border_color(t.border_hairline)
+                                                                .child(
+                                                                    div()
+                                                                        .id("stream-flt-reset")
+                                                                        .h(t.s(28.0))
+                                                                        .px(t.s(10.0))
+                                                                        .rounded(px(7.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .text_size(t.s(11.5))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(t.text_muted)
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| {
+                                                                            s.bg(hover_bg)
+                                                                                .text_color(
+                                                                                    text_primary,
+                                                                                )
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.stream_filter
+                                                                                    .filter =
+                                                                                    StreamFilter::All;
+                                                                                this.stream_filter
+                                                                                    .clean_only =
+                                                                                    false;
+                                                                                this.close_dropdown(
+                                                                                    cx,
+                                                                                );
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            "Filtreleri Sıfırla",
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .into_any_element(),
+                                                cx,
+                                            ))
+                                        }),
+                                ),
+                        ),
+                )
+                // Smooth-Scrolling Monochrome Hairline-Divided Stream Rows
+                .child(
+                    div()
+                        .id("detail-sources-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .track_scroll(app.detail_sources_scroll.handle())
+                        .on_scroll(cx.listener(|this, ev, _, cx| {
+                            if this.detail_sources_scroll.on_vertical_wheel(ev) {
+                                this.note_scroll_activity();
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(t.s(10.0))
+                                .pt(t.s(4.0))
+                                .pb(t.s(24.0))
+                                .flex()
+                                .flex_col()
+                                .child(if app.streams_loading && filtered_streams.is_empty() {
+                                    div()
+                                        .px(t.s(10.0))
+                                        .py(t.s(28.0))
+                                        .flex()
+                                        .justify_center()
+                                        .text_size(t.s(12.5))
+                                        .text_color(t.text_muted)
+                                        .child("Kaynaklar taranıyor...")
+                                        .into_any_element()
+                                } else if filtered_streams.is_empty() {
+                                    let empty_msg = if app.stream_rank.ranked.is_empty()
+                                        && !has_debrid
+                                        && (app.stream_rank.hidden_debrid_count > 0
+                                            || app.stream_report.skipped_debrid_addons > 0)
+                                    {
+                                        "Ücretsiz P2P/HTTP kaynağı bulunamadı (Debrid kaynakları kapalı). Torrentio / Torrentio Lite kurabilir veya Filtre menüsünden Debrid kaynaklarını açabilirsin."
+                                    } else {
+                                        "Bu filtrede oynatılabilir kaynak yok. Filtreyi 'Tümü' yapabilir veya Eklentiler sayfasından Stremio hesabını bağlayabilirsin."
+                                    };
+                                    div()
+                                        .px(t.s(10.0))
+                                        .py(t.s(24.0))
+                                        .text_size(t.s(12.5))
+                                        .line_height(t.s(19.0))
+                                        .text_color(t.text_muted)
+                                        .child(empty_msg)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .children(
+                                            filtered_streams.iter().take(60).enumerate().map(
+                                                |(idx, ranked)| {
+                                                    render_stream_row(idx, ranked, t, cx)
+                                                },
+                                            ),
+                                        )
+                                        .into_any_element()
+                                })
+                                // Isolated External Helpers calmly tucked below
+                                .when(!app.stream_rank.external.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .mx(t.s(10.0))
+                                            .mt(t.s(12.0))
+                                            .pt(t.s(12.0))
+                                            .border_t_1()
+                                            .border_color(t.border_hairline)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(t.s(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_muted)
+                                                    .child(format!(
+                                                        "HARİCİ BAĞLANTILAR ({})",
+                                                        app.stream_rank.external.len()
+                                                    )),
+                                            )
+                                            .children(app.stream_rank.external.iter().take(3).map(
+                                                |ext| {
+                                                    let addon = decode_html_entities(
+                                                        ext.meta.addon_name.trim(),
+                                                    );
+                                                    let title = decode_html_entities(
+                                                        ext.meta.release_title.trim(),
+                                                    );
+                                                    div()
+                                                        .py(px(3.0))
+                                                        .text_size(t.s(11.5))
+                                                        .text_color(t.text_muted)
+                                                        .truncate()
+                                                        .child(format!("{addon} · {title}"))
+                                                },
+                                            )),
+                                    )
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Monochrome hairline-divided stream row (ZERO card boxes, ZERO green/amber score dots!).
+fn render_stream_row(
+    idx: usize,
+    ranked: &RankedStream,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let m = &ranked.meta;
+    let headline = format_stream_tech_headline(m);
+    let raw_title = if m.release_title.trim().is_empty() {
+        &m.stream_name
+    } else {
+        &m.release_title
+    };
+    let addon = decode_html_entities(m.addon_name.trim());
+    let release_title = decode_html_entities(raw_title.trim());
+    let subline = if addon.is_empty() {
+        release_title
+    } else if release_title.is_empty() {
+        addon
+    } else {
+        format!("{addon} · {release_title}")
+    };
+
+    let (right_top, right_bottom) = format_stream_right_stack(m);
+    let stream_copy = ranked.clone();
+
+    div()
+        .id(SharedString::from(format!("stream-row-{idx}")))
+        .w_full()
+        .px(t.s(10.0))
+        .py(t.s(10.5))
+        .rounded(px(8.0))
+        .border_b_1()
+        .border_color(rgba(0xffffff0c))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(t.s(14.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0xffffff0d)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.play_ranked_stream(stream_copy.clone(), false, cx);
+        }))
+        // Left: Technical quality headline + muted addon/release subline
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(
+                    div()
+                        .text_size(t.s(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .truncate()
+                        .child(headline),
+                )
+                .when(!subline.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(t.s(11.0))
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child(subline),
+                    )
+                }),
+        )
+        // Right: Monochrome tabular size + seeders / language stack
+        .when(!right_top.is_empty() || !right_bottom.is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(2.5))
+                    .when(!right_top.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child(right_top),
+                        )
+                    })
+                    .when(!right_bottom.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .text_color(t.text_muted)
+                                .child(right_bottom),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+/// 4a. Editorial 2-Column `İzleyici Yorumları` Section aligned to the 40px Detail canvas grid.
+fn render_detail_reviews_section(
+    app: &AetherApp,
+    meta: &MetaDetail,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let two_column = app.viewport_width_px >= 1360.0;
+
+    div()
+        .w_full()
+        .px(t.s(40.0))
+        .pt(t.s(36.0))
+        .child(
+            div()
+                .w_full()
+                .pt(t.s(26.0))
+                .border_t_1()
+                .border_color(t.border_hairline)
+                .child(render_reviews_editorial_section(
+                    app,
+                    &meta.id,
+                    6,
+                    two_column,
+                    "detail-rev",
+                    t,
+                    cx,
+                )),
+        )
+        .into_any_element()
+}
+
+/// 4b. Full-Width Lazy Horizontal "Benzer Yapımlar" Poster Rail backed by `app.detail_similar_scroll`
+/// with smooth horizontal wheel gliding, click-and-drag panning, and floating `<` / `>` arrows.
+fn render_detail_similar_section(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let items = &app.detail_similar_items;
+    let visible_cols = compute_responsive_grid_columns(app.viewport_width_px, t);
+    let fallback_overflow = items.len() > visible_cols;
+    let can_left = app.detail_similar_scroll.can_scroll_left();
+    let can_right = app
+        .detail_similar_scroll
+        .can_scroll_right(fallback_overflow);
+
+    let fade_0 = t.bg_base.alpha(0.0);
+    let fade_edge = t.bg_base.alpha(0.90);
+    let btn_hover_bg = t.bg_surface_hover;
+    let btn_hover_border = rgba(0xffffff5c);
+    let arrow_top = px(((t.s(272.0).as_f32() - t.s(36.0).as_f32()) * 0.5).max(80.0));
+
+    div()
+        .relative()
+        .w_full()
+        .px(t.s(40.0))
+        .pt(t.s(32.0))
+        .child(
+            div()
+                .w_full()
+                .pt(t.s(24.0))
+                .border_t_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(t.s(16.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .text_size(t.s(19.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child("Benzer Yapımlar"),
+                        )
+                        .when(!items.is_empty(), |hdr| {
+                            hdr.child(
+                                div()
+                                    .text_size(t.s(12.0))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{} yapım", items.len())),
+                            )
+                        }),
+                )
+                .child(if items.is_empty() {
+                    render_skeleton_row_responsive(app.viewport_width_px, t)
+                } else {
+                    let cards: Vec<AnyElement> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let prog = app
+                                .library
+                                .get(&item.id)
+                                .map(|e| e.progress_ratio())
+                                .filter(|&r| r > 0.02 && r < 0.96);
+                            render_cinema_poster_card(
+                                &format!("detail-similar-{idx}-{}", item.id),
+                                item,
+                                prog,
+                                None,
+                                t,
+                                cx,
+                            )
+                        })
+                        .collect();
+
+                    let track = div()
+                        .id("detail-similar-rail")
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(t.s(16.0))
+                        .pb(t.s(4.0))
+                        .overflow_hidden()
+                        .track_scroll(app.detail_similar_scroll.handle())
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            if this.detail_similar_scroll.on_horizontal_wheel(ev) {
+                                this.note_scroll_activity();
+                                this.dismiss_hover_stage_if_unpinned(cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                                this.begin_rail_drag("detail-similar-rail", ev.position.x);
+                                DETAIL_SIMILAR_DRAG.with(|slot| {
+                                    *slot.borrow_mut() = Some(RailDragState::begin(
+                                        "detail-similar-rail",
+                                        ev.position.x,
+                                    ));
+                                });
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                            if !ev.dragging() {
+                                let vel = DETAIL_SIMILAR_DRAG
+                                    .with(|slot| slot.borrow_mut().take())
+                                    .and_then(RailDragState::finish);
+                                if let Some(v) = vel {
+                                    this.detail_similar_scroll.release_drag_inertia_x(v);
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            let step = DETAIL_SIMILAR_DRAG.with(|slot| {
+                                let mut borrow = slot.borrow_mut();
+                                borrow.as_mut().and_then(|d| d.update(ev.position.x))
+                            });
+                            if let Some(dx) = step {
+                                this.detail_similar_scroll.drag_x_by(dx);
+                                this.note_scroll_activity();
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let vel = DETAIL_SIMILAR_DRAG
+                                    .with(|slot| slot.borrow_mut().take())
+                                    .and_then(RailDragState::finish);
+                                if let Some(v) = vel {
+                                    this.detail_similar_scroll.release_drag_inertia_x(v);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let vel = DETAIL_SIMILAR_DRAG
+                                    .with(|slot| slot.borrow_mut().take())
+                                    .and_then(RailDragState::finish);
+                                if let Some(v) = vel {
+                                    this.detail_similar_scroll.release_drag_inertia_x(v);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .children(cards)
+                        .child(div().flex_shrink_0().w(t.s(36.0)).h(px(1.0)));
+
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(track)
+                        .when(can_left, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(t.s(48.0))
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(fade_edge, 0.0),
+                                        linear_color_stop(fade_0, 1.0),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("detail-similar-rail-arrow-left")
+                                    .absolute()
+                                    .left(px(4.0))
+                                    .top(arrow_top)
+                                    .w(t.s(36.0))
+                                    .h(t.s(36.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x111218e6))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff38))
+                                    .shadow(t.popover_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(btn_hover_bg).border_color(btn_hover_border)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_hover_stage_if_unpinned(cx);
+                                        this.detail_similar_scroll.scroll_x_by(RAIL_ARROW_STEP_PX);
+                                        this.note_scroll_activity();
+                                        cx.notify();
+                                    }))
+                                    .child(icon_chevron(t.s(14.0), t.text_primary, false)),
+                            )
+                        })
+                        .when(can_right, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(t.s(54.0))
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(fade_0, 0.0),
+                                        linear_color_stop(fade_edge, 1.0),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("detail-similar-rail-arrow-right")
+                                    .absolute()
+                                    .right(px(6.0))
+                                    .top(arrow_top)
+                                    .w(t.s(36.0))
+                                    .h(t.s(36.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x111218e6))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff38))
+                                    .shadow(t.popover_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(btn_hover_bg).border_color(btn_hover_border)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_hover_stage_if_unpinned(cx);
+                                        this.detail_similar_scroll
+                                            .scroll_x_by(-RAIL_ARROW_STEP_PX);
+                                        this.note_scroll_activity();
+                                        cx.notify();
+                                    }))
+                                    .child(icon_chevron(t.s(14.0), t.text_primary, true)),
+                            )
+                        })
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        clean_synopsis_display, compute_episode_grid_metrics, episode_watch_state,
+        format_stream_avail_summary, format_stream_right_stack, format_stream_tech_headline,
+        EpisodeWatchState,
+    };
+    use crate::core::config::{ThemeId, UiScale};
+    use crate::core::stream_ranker::{Resolution, SourceType, StreamMetadata};
+    use crate::core::translate::decode_html_entities;
+    use crate::ui::theme::ThemeTokens;
+
+    #[test]
+    fn clean_synopsis_removes_cinemeta_mid_word_cut() {
+        let raw = "Paul Atreides unites with the Fremen while on a warpath of revenge against the conspirators who destroyed his family. Facing a choice between the love of his life and the fate of the universe, he endeavors to prevent a terrible fu...";
+        let cleaned = clean_synopsis_display(raw);
+        assert!(cleaned.ends_with("terrible..."), "got: {cleaned}");
+        assert!(!cleaned.contains("fu..."));
+    }
+
+    #[test]
+    fn episode_watch_state_classifies_current_earlier_and_upcoming() {
+        let last = Some((2, 4));
+        assert_eq!(
+            episode_watch_state(2, 4, last, 0.42),
+            EpisodeWatchState::Current {
+                progress_ratio: 0.42
+            }
+        );
+        assert_eq!(episode_watch_state(1, 8, last, 0.42), EpisodeWatchState::Watched);
+        assert_eq!(episode_watch_state(2, 3, last, 0.42), EpisodeWatchState::Watched);
+        assert_eq!(episode_watch_state(2, 5, last, 0.42), EpisodeWatchState::Unwatched);
+        assert_eq!(episode_watch_state(3, 1, last, 0.42), EpisodeWatchState::Unwatched);
+        assert_eq!(episode_watch_state(1, 1, None, 0.0), EpisodeWatchState::Unwatched);
+    }
+
+    #[test]
+    fn episode_grid_metrics_match_responsive_16_9_columns() {
+        let t = ThemeTokens::from_config(ThemeId::Fusion, UiScale::Standard);
+        let (cols_1440, w_1440, h_1440) = compute_episode_grid_metrics(1440.0, &t);
+        assert_eq!(cols_1440, 3);
+        assert!((h_1440.as_f32() / w_1440.as_f32() - 0.5625).abs() < 0.01);
+
+        let (cols_1920, w_1920, h_1920) = compute_episode_grid_metrics(1920.0, &t);
+        assert_eq!(cols_1920, 4);
+        assert!((h_1920.as_f32() / w_1920.as_f32() - 0.5625).abs() < 0.01);
+    }
+
+    #[test]
+    fn stream_formatting_is_monochrome_human_scannable_without_scores() {
+        let meta = StreamMetadata {
+            addon_name: "Torrentio".to_string(),
+            release_title: "Show.S01E01.1080p.NF.WEB-DL.DDP5.1.H.265".to_string(),
+            resolution: Resolution::Fhd1080,
+            source: SourceType::WebDl,
+            streaming_service: Some("NF".to_string()),
+            audio_label: Some("DDP 5.1".to_string()),
+            codec: Some("HEVC".to_string()),
+            size_label: Some("1.1 GB".to_string()),
+            seeders: Some(793),
+            has_tr: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            format_stream_tech_headline(&meta),
+            "1080p · NF WEB-DL · DDP 5.1 · HEVC"
+        );
+        assert_eq!(
+            format_stream_avail_summary(&meta),
+            "1.1 GB · 793 kaynak · TR · Torrentio"
+        );
+        let (top, bottom) = format_stream_right_stack(&meta);
+        assert_eq!(top, "1.1 GB");
+        assert_eq!(bottom, "793 seed · TR");
+
+        let cached_meta = StreamMetadata {
+            is_cached: true,
+            debrid_provider: Some("RD".to_string()),
+            size_label: None,
+            is_multi: true,
+            ..Default::default()
+        };
+        let (c_top, c_bottom) = format_stream_right_stack(&cached_meta);
+        assert_eq!(c_top, "RD+");
+        assert_eq!(c_bottom, "Multi");
+    }
+
+    #[test]
+    fn cached_credits_entities_decode_cleanly() {
+        assert_eq!(decode_html_entities("Jun&apos;ya Enoki"), "Jun'ya Enoki");
+    }
+}

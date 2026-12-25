@@ -1,0 +1,63 @@
+[package]
+name = "aether-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "AetherPlayer — Native 120fps Rust + GPUI (Direct3D 11) + libmpv cinema desktop client for Stremio"
+license = "MIT"
+repository = "https://github.com/TReaperTR/aether-player"
+readme = "README.md"
+keywords = ["stremio", "mpv", "gpui", "video-player", "rust"]
+categories = ["multimedia::video", "gui"]
+
+[dependencies]
+# Native GPU-accelerated UI framework (Zed GPUI 0.3.0, zero embed-resource/windres requirement)
+gpui = { version = "0.3.0", default-features = false }
+
+# Async / HTTP (native Windows Schannel TLS — zero OpenSSL / zero C compiler)
+reqwest = { version = "0.12", default-features = false, features = [
+    "native-tls",
+    "charset",
+    "http2",
+    "json",
+    "blocking",
+    "gzip",
+    "system-proxy",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+futures = "0.3"
+
+# Serialization, parsing & utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "7"
+urlencoding = "2.1"
+url = "2"
+encoding_rs = "0.8"
+regex = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+parking_lot = "0.12"
+smallvec = "1"
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+
+# Native dynamic FFI for libmpv-2.dll (zero C compiler / zero static linking)
+libloading = "0.9"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

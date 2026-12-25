@@ -1,0 +1,3260 @@
+//! True LLM-powered AI Subtitle Translation Engine for AetherPlayer GPUI.
+//!
+//! Supports 5 real LLM backends with **zero** rule-based/legacy machine translation fallback:
+//! - `Auto` (probes local Ollama -> LM Studio -> llama-server -> API key prefix -> env vars)
+//! - `Ollama` (local free GPU/CPU models via `/api/chat` & `/api/tags`)
+//! - `Gemini` (`generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`)
+//! - `Groq` (`api.groq.com/openai/v1/chat/completions`)
+//! - `OpenRouter` (`openrouter.ai/api/v1/chat/completions`)
+//! - `OpenAiCompatible` (OpenAI, DeepSeek, LM Studio, llama-server, custom gateways)
+//!
+//! Features:
+//! - Context-aware cinema Turkish prompting with rolling `context_window` dialogue continuity
+//! - Multi-stage JSON + fallback line parser with 1-time targeted missing-ID retry
+//! - Fast-start progressive batching (Batch 0 = 15 cues -> screen in ~2-4s) with atomic disk cache
+//! - Cooperative cancellation via `Arc<AtomicBool>`
+//! - Online subtitle fetcher (gzip/zip/UTF-8/UTF-16/Windows-1254/1252)
+//! - Embedded MKV/MP4 English text subtitle extraction via FFmpeg (`CREATE_NO_WINDOW`)
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+pub use crate::core::config::{AiSubtitleConfig, AiSubtitleProvider, AiSubtitleTone};
+use crate::core::config::app_data_dir;
+use crate::core::subtitles::{
+    cues_to_dual_vtt, cues_to_vtt, decode_subtitle_bytes, hash_subtitle_key, parse_subtitle_cues,
+    SubtitleCue,
+};
+
+pub const FAST_START_BATCH_SIZE: usize = 15;
+const MAX_SUBTITLE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const FFMPEG_TIMEOUT_SECS: u64 = 30;
+const AI_SUBTITLE_USER_AGENT: &str = "AetherPlayer-GPUI/0.1";
+
+/// Process-wide pooled HTTP client for AI subtitle translation, Ollama model discovery,
+/// provider health checks, and online subtitle downloads.
+///
+/// Shares TCP keep-alive connections and TLS sessions across batches and user actions
+/// instead of constructing an unpooled `reqwest::Client::new()` per request.
+pub fn ai_subtitle_pooled_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(AI_SUBTITLE_USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+// ============================================================================
+// TYPED ERRORS
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiSubtitleError {
+    NotConfigured(String),
+    Cancelled,
+    HttpStatus { status: u16, message: String },
+    Network(String),
+    Parse(String),
+    FfmpegUnavailable(String),
+    EmptySubtitles,
+}
+
+impl AiSubtitleError {
+    pub fn is_not_configured(&self) -> bool {
+        matches!(self, Self::NotConfigured(_))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    pub fn user_message_tr(&self) -> String {
+        match self {
+            Self::NotConfigured(msg) => {
+                let clean = msg.trim();
+                if clean.is_empty() {
+                    "AI motoru yapılandırılmadı. Yerel Ollama başlatın veya Ayarlar'dan Gemini / Groq / OpenRouter API anahtarı ekleyin.".to_string()
+                } else {
+                    clean.to_string()
+                }
+            }
+            Self::Cancelled => "AI altyazı çevirisi iptal edildi.".to_string(),
+            Self::HttpStatus { status: 401 | 403, message } => {
+                if message.trim().is_empty() {
+                    "API anahtarı geçersiz veya yetkisiz. Ayarlar'dan anahtarınızı kontrol edin."
+                        .to_string()
+                } else {
+                    format!(
+                        "API anahtarı geçersiz veya yetkisiz: {}",
+                        truncate_err(message, 160)
+                    )
+                }
+            }
+            Self::HttpStatus { status: 429, message } => {
+                if message.trim().is_empty() {
+                    "AI hız limitine ulaşıldı (HTTP 429). Kısa süre bekleyin veya başka bir model seçin."
+                        .to_string()
+                } else {
+                    format!(
+                        "AI hız limitine ulaşıldı (HTTP 429): {}",
+                        truncate_err(message, 160)
+                    )
+                }
+            }
+            Self::HttpStatus { status, message } => {
+                if message.trim().is_empty() {
+                    format!("AI sunucusu HTTP {status} hatası döndürdü.")
+                } else {
+                    format!(
+                        "AI sunucusu HTTP {status} hatası döndürdü: {}",
+                        truncate_err(message, 180)
+                    )
+                }
+            }
+            Self::Network(msg) => {
+                format!("AI sunucusuna bağlanılamadı: {}", truncate_err(msg, 180))
+            }
+            Self::Parse(msg) => {
+                format!("AI yanıtı ayrıştırılamadı: {}", truncate_err(msg, 180))
+            }
+            Self::FfmpegUnavailable(msg) => {
+                format!("Gömülü altyazı çıkarılamadı: {}", truncate_err(msg, 180))
+            }
+            Self::EmptySubtitles => "Çevrilecek geçerli altyazı satırı bulunamadı.".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for AiSubtitleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.user_message_tr())
+    }
+}
+
+impl std::error::Error for AiSubtitleError {}
+
+fn truncate_err(s: &str, max_chars: usize) -> String {
+    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = compact.chars().take(max_chars).collect();
+    if compact.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+// ============================================================================
+// PUBLIC MODELS
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAiBackend {
+    pub provider: AiSubtitleProvider,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub provider_label: String,
+}
+
+impl ResolvedAiBackend {
+    pub fn cache_tag(&self) -> String {
+        format!(
+            "{:?}|{}|{}",
+            self.provider,
+            self.base_url.trim().trim_end_matches('/'),
+            self.model.trim()
+        )
+    }
+
+    pub fn display_badge(&self) -> String {
+        if self.model.trim().is_empty() {
+            self.provider_label.clone()
+        } else {
+            format!("{} · {}", self.provider_label, self.model)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MediaSubtitleContext {
+    pub title: String,
+    pub media_type: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub extra_note: Option<String>,
+}
+
+impl MediaSubtitleContext {
+    pub fn prompt_header(&self) -> String {
+        let mut parts = Vec::new();
+        let title = self.title.trim();
+        if !title.is_empty() {
+            parts.push(title.to_string());
+        }
+        if let (Some(s), Some(e)) = (self.season, self.episode) {
+            if s > 0 && e > 0 {
+                parts.push(format!("S{s:02}E{e:02}"));
+            }
+        }
+        let mt = self.media_type.trim().to_ascii_lowercase();
+        if mt == "series" {
+            parts.push("Dizi".to_string());
+        } else if mt == "movie" {
+            parts.push("Film".to_string());
+        } else if mt == "anime" {
+            parts.push("Anime".to_string());
+        }
+        let mut header = parts.join(" · ");
+        if let Some(note) = self.extra_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !header.is_empty() {
+                header.push_str(" — ");
+            }
+            header.push_str(note);
+        }
+        header
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexedCue {
+    pub id: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTranslationProgress {
+    pub job_id: u64,
+    pub translated_cues: usize,
+    pub total_cues: usize,
+    pub percent: u8,
+    pub provider_label: String,
+    pub model: String,
+    pub vtt_path: PathBuf,
+    pub dual_vtt_path: Option<PathBuf>,
+    pub is_partial: bool,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiHealthCheckResult {
+    pub provider_label: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub sample_translation: String,
+}
+
+/// Returns `%APPDATA%\aether-gpui\ai-subs\` (created automatically) for persistent AI VTT caching.
+pub fn ai_subtitle_cache_dir() -> PathBuf {
+    let dir = app_data_dir().join("ai-subs");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+// ============================================================================
+// BACKEND DISCOVERY & RESOLUTION
+// ============================================================================
+
+fn is_localhost_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("http://127.0.0.1")
+        || low.starts_with("http://localhost")
+        || low.starts_with("http://[::1]")
+        || low.starts_with("https://127.0.0.1")
+        || low.starts_with("https://localhost")
+}
+
+/// Picks the strongest installed Ollama model for cinema Turkish translation:
+/// `qwen2.5` > `gemma4`/`gemma3` > `llama3` > first non-embedding model > first installed.
+pub fn pick_best_ollama_model(models: &[String]) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+    let is_embedding = |m: &str| {
+        let l = m.to_ascii_lowercase();
+        l.contains("embed") || l.contains("minilm") || l.contains("bge-") || l.contains("rerank")
+    };
+
+    let priority_score = |m: &str| -> u32 {
+        let l = m.to_ascii_lowercase();
+        if is_embedding(&l) {
+            return 1;
+        }
+        if l.contains("qwen2.5") || l.contains("qwen25") {
+            if l.contains("14b") {
+                100
+            } else if l.contains("32b") || l.contains("72b") {
+                98
+            } else if l.contains("7b") {
+                95
+            } else {
+                92
+            }
+        } else if l.contains("qwen3") {
+            90
+        } else if l.contains("gemma4") || l.contains("gemma-4") {
+            85
+        } else if l.contains("gemma3") || l.contains("gemma-3") {
+            82
+        } else if l.contains("llama3") || l.contains("llama-3") {
+            75
+        } else if l.contains("mistral") || l.contains("deepseek") || l.contains("phi") {
+            60
+        } else {
+            40
+        }
+    };
+
+    models
+        .iter()
+        .enumerate()
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            priority_score(a)
+                .cmp(&priority_score(b))
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .map(|(_, m)| m.clone())
+}
+
+async fn detect_ollama_models_timeout(
+    http: &reqwest::Client,
+    base_url: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, AiSubtitleError> {
+    let clean = base_url.trim().trim_end_matches('/');
+    let endpoint = if clean.is_empty() {
+        "http://127.0.0.1:11434/api/tags".to_string()
+    } else {
+        format!("{clean}/api/tags")
+    };
+
+    let resp = http
+        .get(&endpoint)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| AiSubtitleError::Parse(format!("Ollama /api/tags JSON hatası: {e}")))?;
+
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("model"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if seen.insert(name.to_string()) {
+                    models.push(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(models)
+}
+
+/// Discovers installed local Ollama models via `GET {base_url}/api/tags`.
+pub async fn detect_ollama_models(
+    http: &reqwest::Client,
+    base_url: &str,
+) -> Result<Vec<String>, AiSubtitleError> {
+    detect_ollama_models_timeout(http, base_url, Duration::from_secs(3)).await
+}
+
+async fn probe_openai_local_models(
+    http: &reqwest::Client,
+    base_url: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let clean = base_url.trim().trim_end_matches('/');
+    let endpoint = if clean.ends_with("/v1") {
+        format!("{clean}/models")
+    } else {
+        format!("{clean}/v1/models")
+    };
+    let resp = http.get(&endpoint).timeout(timeout).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let arr = json.get("data").and_then(|v| v.as_array())?;
+    let mut candidates = Vec::new();
+    for item in arr {
+        if let Some(id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(id.to_string());
+        }
+    }
+    pick_best_ollama_model(&candidates)
+}
+
+fn system_env_lookup(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn first_non_empty_env<'a, F>(names: &'a [&'a str], env_lookup: &F) -> Option<(&'a str, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for &name in names {
+        if let Some(val) = env_lookup(name).filter(|v| !v.trim().is_empty()) {
+            return Some((name, val));
+        }
+    }
+    None
+}
+
+async fn resolve_active_backend_with_probes<F>(
+    cfg: &AiSubtitleConfig,
+    http: &reqwest::Client,
+    default_ollama_url: &str,
+    default_lmstudio_url: &str,
+    default_llama_url: &str,
+    env_lookup: F,
+) -> Result<ResolvedAiBackend, AiSubtitleError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let explicit_key = {
+        let k = cfg.api_key.trim();
+        if k.is_empty() {
+            None
+        } else {
+            Some(k.to_string())
+        }
+    };
+    let explicit_model = {
+        let m = cfg.model.trim();
+        if m.is_empty() {
+            None
+        } else {
+            Some(m.to_string())
+        }
+    };
+    let explicit_url = {
+        let u = cfg.base_url.trim().trim_end_matches('/');
+        if u.is_empty() {
+            None
+        } else {
+            Some(u.to_string())
+        }
+    };
+
+    match cfg.provider {
+        AiSubtitleProvider::Ollama => {
+            let base_url = explicit_url.unwrap_or_else(|| default_ollama_url.to_string());
+            let models = detect_ollama_models_timeout(http, &base_url, Duration::from_secs(2))
+                .await
+                .map_err(|_| {
+                    AiSubtitleError::NotConfigured(format!(
+                        "Ollama sunucusuna ({base_url}) ulaşılamıyor. Ollama uygulamasının çalıştığından emin olun."
+                    ))
+                })?;
+
+            let model = match explicit_model {
+                Some(m) => m,
+                None => pick_best_ollama_model(&models).ok_or_else(|| {
+                    AiSubtitleError::NotConfigured(
+                        "Ollama çalışıyor ancak yüklü model bulunamadı. Örnek: 'ollama pull qwen2.5:14b'"
+                            .to_string(),
+                    )
+                })?,
+            };
+
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::Ollama,
+                base_url,
+                api_key: None,
+                model,
+                provider_label: "Ollama (Yerel)".to_string(),
+            })
+        }
+
+        AiSubtitleProvider::Gemini => {
+            let key = explicit_key
+                .or_else(|| {
+                    first_non_empty_env(AiSubtitleProvider::Gemini.env_var_names(), &env_lookup)
+                        .map(|(_, v)| v)
+                })
+                .ok_or_else(|| {
+                    AiSubtitleError::NotConfigured(
+                        "Google Gemini için API anahtarı gerekli. Ayarlar'dan anahtarınızı girin veya GEMINI_API_KEY tanımlayın."
+                            .to_string(),
+                    )
+                })?;
+            let base_url = explicit_url
+                .unwrap_or_else(|| AiSubtitleProvider::Gemini.default_base_url().to_string());
+            let model = explicit_model
+                .unwrap_or_else(|| AiSubtitleProvider::Gemini.default_model().to_string());
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::Gemini,
+                base_url,
+                api_key: Some(key),
+                model,
+                provider_label: "Google Gemini".to_string(),
+            })
+        }
+
+        AiSubtitleProvider::Groq => {
+            let key = explicit_key
+                .or_else(|| {
+                    first_non_empty_env(AiSubtitleProvider::Groq.env_var_names(), &env_lookup)
+                        .map(|(_, v)| v)
+                })
+                .ok_or_else(|| {
+                    AiSubtitleError::NotConfigured(
+                        "Groq için API anahtarı gerekli. Ayarlar'dan anahtarınızı girin veya GROQ_API_KEY tanımlayın."
+                            .to_string(),
+                    )
+                })?;
+            let base_url = explicit_url
+                .unwrap_or_else(|| AiSubtitleProvider::Groq.default_base_url().to_string());
+            let model = explicit_model
+                .unwrap_or_else(|| AiSubtitleProvider::Groq.default_model().to_string());
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::Groq,
+                base_url,
+                api_key: Some(key),
+                model,
+                provider_label: "Groq".to_string(),
+            })
+        }
+
+        AiSubtitleProvider::OpenRouter => {
+            let key = explicit_key
+                .or_else(|| {
+                    first_non_empty_env(AiSubtitleProvider::OpenRouter.env_var_names(), &env_lookup)
+                        .map(|(_, v)| v)
+                })
+                .ok_or_else(|| {
+                    AiSubtitleError::NotConfigured(
+                        "OpenRouter için API anahtarı gerekli. Ayarlar'dan anahtarınızı girin veya OPENROUTER_API_KEY tanımlayın."
+                            .to_string(),
+                    )
+                })?;
+            let base_url = explicit_url
+                .unwrap_or_else(|| AiSubtitleProvider::OpenRouter.default_base_url().to_string());
+            let model = explicit_model
+                .unwrap_or_else(|| AiSubtitleProvider::OpenRouter.default_model().to_string());
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::OpenRouter,
+                base_url,
+                api_key: Some(key),
+                model,
+                provider_label: "OpenRouter".to_string(),
+            })
+        }
+
+        AiSubtitleProvider::OpenAiCompatible => {
+            let base_url = explicit_url.unwrap_or_else(|| {
+                AiSubtitleProvider::OpenAiCompatible
+                    .default_base_url()
+                    .to_string()
+            });
+            let is_deepseek = base_url.to_ascii_lowercase().contains("deepseek");
+            let is_local = is_localhost_url(&base_url);
+
+            let key = explicit_key.or_else(|| {
+                let order: &[&str] = if is_deepseek {
+                    &["DEEPSEEK_API_KEY", "OPENAI_API_KEY"]
+                } else {
+                    &["OPENAI_API_KEY", "DEEPSEEK_API_KEY"]
+                };
+                first_non_empty_env(order, &env_lookup).map(|(_, v)| v)
+            });
+
+            if key.is_none() && !is_local {
+                return Err(AiSubtitleError::NotConfigured(
+                    "OpenAI uyumlu sağlayıcı için API anahtarı gerekli. Yerel sunucu (LM Studio / llama-server) için http://127.0.0.1:1234/v1 adresini kullanabilirsiniz."
+                        .to_string(),
+                ));
+            }
+
+            let model = match explicit_model {
+                Some(m) => m,
+                None if is_local => {
+                    probe_openai_local_models(http, &base_url, Duration::from_millis(1200))
+                        .await
+                        .unwrap_or_else(|| "local-model".to_string())
+                }
+                None if is_deepseek => "deepseek-chat".to_string(),
+                None => AiSubtitleProvider::OpenAiCompatible
+                    .default_model()
+                    .to_string(),
+            };
+
+            let provider_label = if is_local {
+                "Yerel OpenAI Sunucusu".to_string()
+            } else if is_deepseek {
+                "DeepSeek".to_string()
+            } else {
+                "OpenAI Uyumlu".to_string()
+            };
+
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::OpenAiCompatible,
+                base_url,
+                api_key: key,
+                model,
+                provider_label,
+            })
+        }
+
+        AiSubtitleProvider::Auto => {
+            // Probe local runtimes concurrently (keeping strict priority: Ollama > LM Studio > llama-server)
+            // so closed ports on Windows never add sequential 3.5s latency.
+            let ollama_url = explicit_url.as_deref().unwrap_or(default_ollama_url);
+            let ollama_fut = async {
+                if ollama_url.is_empty() {
+                    None
+                } else {
+                    detect_ollama_models_timeout(http, ollama_url, Duration::from_millis(1500))
+                        .await
+                        .ok()
+                }
+            };
+            let lm_fut = async {
+                if default_lmstudio_url.is_empty() {
+                    None
+                } else {
+                    probe_openai_local_models(http, default_lmstudio_url, Duration::from_secs(1))
+                        .await
+                }
+            };
+            let llama_fut = async {
+                if default_llama_url.is_empty() {
+                    None
+                } else {
+                    probe_openai_local_models(http, default_llama_url, Duration::from_secs(1)).await
+                }
+            };
+
+            let (ollama_models, lm_model, llama_model) = tokio::join!(ollama_fut, lm_fut, llama_fut);
+
+            // 1. Local Ollama (highest priority)
+            if let Some(models) = ollama_models {
+                if let Some(model) = explicit_model
+                    .clone()
+                    .or_else(|| pick_best_ollama_model(&models))
+                {
+                    return Ok(ResolvedAiBackend {
+                        provider: AiSubtitleProvider::Ollama,
+                        base_url: ollama_url.trim_end_matches('/').to_string(),
+                        api_key: None,
+                        model,
+                        provider_label: "Ollama (Yerel)".to_string(),
+                    });
+                }
+            }
+
+            // 2. Local LM Studio (127.0.0.1:1234/v1/models)
+            if let Some(lm_model) = lm_model {
+                let base = format!("{}/v1", default_lmstudio_url.trim_end_matches('/'));
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::OpenAiCompatible,
+                    base_url: base,
+                    api_key: None,
+                    model: explicit_model.unwrap_or(lm_model),
+                    provider_label: "LM Studio (Yerel)".to_string(),
+                });
+            }
+
+            // 3. Local llama-server (127.0.0.1:8080/v1/models)
+            if let Some(llama_model) = llama_model {
+                let base = format!("{}/v1", default_llama_url.trim_end_matches('/'));
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::OpenAiCompatible,
+                    base_url: base,
+                    api_key: None,
+                    model: explicit_model.unwrap_or(llama_model),
+                    provider_label: "llama-server (Yerel)".to_string(),
+                });
+            }
+
+            // 4. Infer provider from explicit cfg.api_key prefix
+            if let Some(key) = explicit_key {
+                let inferred = AiSubtitleConfig::infer_provider_from_key(&key)
+                    .unwrap_or(AiSubtitleProvider::OpenAiCompatible);
+                let base_url = match inferred {
+                    AiSubtitleProvider::OpenAiCompatible => explicit_url.unwrap_or_else(|| {
+                        inferred.default_base_url().to_string()
+                    }),
+                    _ => inferred.default_base_url().to_string(),
+                };
+                let model = explicit_model
+                    .unwrap_or_else(|| inferred.default_model().to_string());
+                return Ok(ResolvedAiBackend {
+                    provider: inferred,
+                    base_url,
+                    api_key: Some(key),
+                    model,
+                    provider_label: inferred.label_tr().to_string(),
+                });
+            }
+
+            // 5. Check environment variables in priority order
+            if let Some((_, key)) =
+                first_non_empty_env(&["GEMINI_API_KEY", "GOOGLE_API_KEY"], &env_lookup)
+            {
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::Gemini,
+                    base_url: AiSubtitleProvider::Gemini.default_base_url().to_string(),
+                    api_key: Some(key),
+                    model: explicit_model
+                        .unwrap_or_else(|| AiSubtitleProvider::Gemini.default_model().to_string()),
+                    provider_label: "Google Gemini".to_string(),
+                });
+            }
+            if let Some((_, key)) = first_non_empty_env(&["GROQ_API_KEY"], &env_lookup) {
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::Groq,
+                    base_url: AiSubtitleProvider::Groq.default_base_url().to_string(),
+                    api_key: Some(key),
+                    model: explicit_model
+                        .unwrap_or_else(|| AiSubtitleProvider::Groq.default_model().to_string()),
+                    provider_label: "Groq".to_string(),
+                });
+            }
+            if let Some((_, key)) = first_non_empty_env(&["OPENROUTER_API_KEY"], &env_lookup) {
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::OpenRouter,
+                    base_url: AiSubtitleProvider::OpenRouter
+                        .default_base_url()
+                        .to_string(),
+                    api_key: Some(key),
+                    model: explicit_model.unwrap_or_else(|| {
+                        AiSubtitleProvider::OpenRouter.default_model().to_string()
+                    }),
+                    provider_label: "OpenRouter".to_string(),
+                });
+            }
+            if let Some((_, key)) = first_non_empty_env(&["OPENAI_API_KEY"], &env_lookup) {
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::OpenAiCompatible,
+                    base_url: AiSubtitleProvider::OpenAiCompatible
+                        .default_base_url()
+                        .to_string(),
+                    api_key: Some(key),
+                    model: explicit_model.unwrap_or_else(|| {
+                        AiSubtitleProvider::OpenAiCompatible
+                            .default_model()
+                            .to_string()
+                    }),
+                    provider_label: "OpenAI".to_string(),
+                });
+            }
+            if let Some((_, key)) = first_non_empty_env(&["DEEPSEEK_API_KEY"], &env_lookup) {
+                return Ok(ResolvedAiBackend {
+                    provider: AiSubtitleProvider::OpenAiCompatible,
+                    base_url: "https://api.deepseek.com/v1".to_string(),
+                    api_key: Some(key),
+                    model: explicit_model.unwrap_or_else(|| "deepseek-chat".to_string()),
+                    provider_label: "DeepSeek".to_string(),
+                });
+            }
+
+            // 6. No local runtime and no API key configured -> explicit NotConfigured error!
+            Err(AiSubtitleError::NotConfigured(
+                "AI motoru yapılandırılmadı. Yerel Ollama başlatın veya Ayarlar'dan Gemini, Groq, OpenRouter ya da OpenAI API anahtarı ekleyin."
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// Resolves the active real LLM backend according to `cfg` (probing local runtimes in `Auto` mode).
+pub async fn resolve_active_backend(
+    cfg: &AiSubtitleConfig,
+    http: &reqwest::Client,
+) -> Result<ResolvedAiBackend, AiSubtitleError> {
+    resolve_active_backend_with_probes(
+        cfg,
+        http,
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234",
+        "http://127.0.0.1:8080",
+        system_env_lookup,
+    )
+    .await
+}
+
+// ============================================================================
+// CONTEXT-AWARE CINEMA PROMPTING & MULTI-STAGE ROBUST PARSER
+// ============================================================================
+
+pub fn build_system_prompt(tone: AiSubtitleTone) -> String {
+    format!(
+        "Sen profesyonel bir film ve dizi Türkçe altyazı çevirmenisin.\n\
+         Görevin: Verilen İngilizce altyazı satırlarını Türkçeye çevirmek.\n\
+         Ton kuralı: {tone_rule}\n\
+         Zorunlu kurallar:\n\
+         1. Her satırın \"id\" tamsayısını birebir koru; hiçbir satırı atlama, birleştirme veya bölme.\n\
+         2. Satır içi biçim etiketlerini (<i>, </i>, <b>, </b>) ve satır sonlarını (\\n) aynen koru.\n\
+         3. Özel isimleri (karakter adları, yer ve marka adları) yerleşik Türkçe karşılığı yoksa çevirme.\n\
+         4. Altyazı okuma hızına uygun, kısa ve doğal cümleler kur.\n\
+         5. Yanıt olarak SADECE geçerli bir JSON nesnesi döndür; başka açıklama veya markdown ekleme.\n\
+         Zorunlu JSON şeması: {{\"items\":[{{\"id\":1,\"tr\":\"Türkçe çeviri\"}}]}}",
+        tone_rule = tone.prompt_instruction()
+    )
+}
+
+pub fn build_user_prompt(
+    batch: &[IndexedCue],
+    media_ctx: &MediaSubtitleContext,
+    rolling_context: &[(String, String)],
+) -> String {
+    let mut out = String::new();
+    let header = media_ctx.prompt_header();
+    if !header.is_empty() {
+        out.push_str("Yapım bilgisi: ");
+        out.push_str(&header);
+        out.push_str("\n\n");
+    }
+    if !rolling_context.is_empty() {
+        out.push_str(
+            "Önceki diyalog bağlamı (ton ve zamir sürekliliği içindir, çıktı JSON'una ekleme):\n",
+        );
+        for (en, tr) in rolling_context {
+            out.push_str("- EN: ");
+            out.push_str(&en.replace('\n', " / "));
+            out.push_str(" => TR: ");
+            out.push_str(&tr.replace('\n', " / "));
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    let items: Vec<Value> = batch
+        .iter()
+        .map(|c| json!({ "id": c.id, "en": c.text }))
+        .collect();
+    let payload = serde_json::to_string(&json!({ "items": items })).unwrap_or_default();
+    out.push_str("Çevrilecek satırlar (JSON):\n");
+    out.push_str(&payload);
+    out
+}
+
+fn strip_think_and_fences(raw: &str) -> String {
+    static RE_THINK: OnceLock<Regex> = OnceLock::new();
+    let re_think = RE_THINK.get_or_init(|| Regex::new(r"(?is)<think>.*?</think>").unwrap());
+    let without_think = re_think.replace_all(raw, "");
+    let trimmed = without_think.trim();
+
+    static RE_FENCE: OnceLock<Regex> = OnceLock::new();
+    let re_fence =
+        RE_FENCE.get_or_init(|| Regex::new(r"(?is)```(?:json)?\s*(.*?)\s*```").unwrap());
+    if let Some(caps) = re_fence.captures(trimmed) {
+        if let Some(inner) = caps.get(1) {
+            return inner.as_str().trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_id_value(v: &Value) -> Option<usize> {
+    if let Some(n) = v.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return digits.parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn parse_translated_text_field(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["tr", "t", "text", "translation", "translated", "turkish"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let clean = normalize_translated_line(s);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_translated_line(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn extract_items_from_json_value(
+    val: &Value,
+    expected: &HashSet<usize>,
+    out: &mut HashMap<usize, String>,
+) {
+    let mut consume_array = |arr: &[Value]| {
+        for entry in arr {
+            if let Some(obj) = entry.as_object() {
+                let id = obj
+                    .get("id")
+                    .or_else(|| obj.get("index"))
+                    .or_else(|| obj.get("i"))
+                    .and_then(parse_id_value);
+                if let (Some(id), Some(tr)) = (id, parse_translated_text_field(obj)) {
+                    if expected.contains(&id) {
+                        out.insert(id, tr);
+                    }
+                }
+            }
+        }
+    };
+
+    match val {
+        Value::Array(arr) => consume_array(arr),
+        Value::Object(map) => {
+            for key in ["items", "translations", "subtitles", "cues", "lines", "results"] {
+                if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
+                    consume_array(arr);
+                }
+            }
+            if out.is_empty() {
+                for (k, v) in map {
+                    if let (Ok(id), Some(s)) = (k.trim().parse::<usize>(), v.as_str()) {
+                        let clean = normalize_translated_line(s);
+                        if expected.contains(&id) && !clean.is_empty() {
+                            out.insert(id, clean);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Multi-stage LLM response parser:
+/// 1. Strips optional `<think>...</think>` blocks and markdown code fences (` ```json ... ``` `)
+/// 2. Extracts and parses `{"items":[{"id":1,"tr":"..."}]}` (also accepting bare arrays,
+///    `"t"`/`"text"` keys, string IDs, and `{"1":"..."}` object maps)
+/// 3. Falls back to numbered line regex (`[1] ...`, `1. ...`, `1: ...`) for any unparsed IDs.
+pub fn parse_ai_batch_response(raw: &str, expected_ids: &[usize]) -> HashMap<usize, String> {
+    let expected: HashSet<usize> = expected_ids.iter().copied().collect();
+    let mut parsed: HashMap<usize, String> = HashMap::new();
+    if expected.is_empty() || raw.trim().is_empty() {
+        return parsed;
+    }
+
+    let cleaned = strip_think_and_fences(raw);
+
+    // Stage 1a: Direct JSON parse
+    if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
+        extract_items_from_json_value(&val, &expected, &mut parsed);
+    }
+
+    // Stage 1b: Extract outermost `{ ... }` object slice
+    if parsed.len() < expected.len() {
+        if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+            if start < end {
+                if let Ok(val) = serde_json::from_str::<Value>(&cleaned[start..=end]) {
+                    extract_items_from_json_value(&val, &expected, &mut parsed);
+                }
+            }
+        }
+    }
+
+    // Stage 1c: Extract outermost `[ ... ]` array slice
+    if parsed.len() < expected.len() {
+        if let (Some(start), Some(end)) = (cleaned.find('['), cleaned.rfind(']')) {
+            if start < end {
+                if let Ok(val) = serde_json::from_str::<Value>(&cleaned[start..=end]) {
+                    extract_items_from_json_value(&val, &expected, &mut parsed);
+                }
+            }
+        }
+    }
+
+    // Stage 2: Fallback numbered line parser (`[1] ...`, `1. ...`, `1: ...`, `1) ...`)
+    if parsed.len() < expected.len() {
+        static RE_LINE: OnceLock<Regex> = OnceLock::new();
+        let re_line = RE_LINE.get_or_init(|| {
+            Regex::new(r"^\s*\[?(\d+)\]?\s*(?:[:.)\-–—]|=>|->|\|)?\s+(.+?)\s*$").unwrap()
+        });
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('{')
+                || trimmed.starts_with('}')
+                || trimmed.starts_with('[')
+                || trimmed.starts_with(']')
+            {
+                // Allow `[1] text` which starts with `[` + digit!
+                let starts_bracket_id = trimmed.starts_with('[')
+                    && trimmed.as_bytes().get(1).map(|b| b.is_ascii_digit()).unwrap_or(false);
+                if !starts_bracket_id {
+                    continue;
+                }
+            }
+            if let Some(caps) = re_line.captures(trimmed) {
+                if let Ok(id) = caps[1].parse::<usize>() {
+                    if expected.contains(&id) && !parsed.contains_key(&id) {
+                        let mut text = caps[2].trim().to_string();
+                        if text.len() >= 2
+                            && ((text.starts_with('"') && text.ends_with('"'))
+                                || (text.starts_with('\'') && text.ends_with('\'')))
+                        {
+                            text = text[1..text.len() - 1].trim().to_string();
+                        }
+                        let text = text.replace("\\n", "\n");
+                        let clean = normalize_translated_line(&text);
+                        if !clean.is_empty() {
+                            parsed.insert(id, clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    parsed
+}
+
+// ============================================================================
+// PROVIDER HTTP ADAPTERS + EXPONENTIAL BACKOFF RETRY
+// ============================================================================
+
+fn extract_error_message(body: &str) -> String {
+    if let Ok(json) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = json
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(|m| m.as_str())
+        {
+            return truncate_err(msg, 200);
+        }
+        if let Some(msg) = json.get("message").and_then(|m| m.as_str()) {
+            return truncate_err(msg, 200);
+        }
+    }
+    truncate_err(body, 200)
+}
+
+async fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<(), AiSubtitleError> {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiSubtitleError::Cancelled);
+    }
+    Ok(())
+}
+
+async fn call_ollama_chat(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, AiSubtitleError> {
+    let url = format!("{}/api/chat", backend.base_url.trim_end_matches('/'));
+    let payload = json!({
+        "model": backend.model,
+        "stream": false,
+        "format": "json",
+        "options": { "temperature": 0.2 },
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+
+    let resp = http
+        .post(&url)
+        .timeout(Duration::from_secs(90))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+
+    let json: Value = serde_json::from_str(&body)
+        .map_err(|e| AiSubtitleError::Parse(format!("Ollama JSON hatası: {e}")))?;
+    json.get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .or_else(|| json.get("response").and_then(|r| r.as_str()))
+        .map(String::from)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AiSubtitleError::Parse("Ollama boş yanıt döndürdü.".to_string()))
+}
+
+async fn call_gemini_generate(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, AiSubtitleError> {
+    let api_key = backend
+        .api_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            AiSubtitleError::NotConfigured("Google Gemini API anahtarı eksik.".to_string())
+        })?;
+
+    let base = backend.base_url.trim_end_matches('/');
+    let url = format!("{base}/models/{}:generateContent", backend.model.trim());
+    let payload = json!({
+        "systemInstruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": user_prompt }]
+        }],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json"
+        }
+    });
+
+    let resp = http
+        .post(&url)
+        .header("x-goog-api-key", api_key)
+        .timeout(Duration::from_secs(60))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+
+    let json: Value = serde_json::from_str(&body)
+        .map_err(|e| AiSubtitleError::Parse(format!("Gemini JSON hatası: {e}")))?;
+
+    let mut combined = String::new();
+    if let Some(parts) = json
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|cand| cand.get("content"))
+        .and_then(|content| content.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                combined.push_str(t);
+            }
+        }
+    }
+
+    if combined.trim().is_empty() {
+        if let Some(reason) = json
+            .get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+            .and_then(|r| r.as_str())
+        {
+            return Err(AiSubtitleError::Parse(format!(
+                "Gemini güvenlik filtresi yanıtı engelledi ({reason})."
+            )));
+        }
+        return Err(AiSubtitleError::Parse(
+            "Gemini boş yanıt döndürdü.".to_string(),
+        ));
+    }
+
+    Ok(combined)
+}
+
+async fn call_openai_compatible_chat(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+    include_response_format: bool,
+) -> Result<String, AiSubtitleError> {
+    let base = backend.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+
+    let mut payload = json!({
+        "model": backend.model,
+        "temperature": 0.2,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    if include_response_format {
+        payload["response_format"] = json!({ "type": "json_object" });
+    }
+
+    let mut req = http
+        .post(&url)
+        .timeout(Duration::from_secs(60))
+        .json(&payload);
+
+    if let Some(key) = backend.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    if backend.provider == AiSubtitleProvider::OpenRouter {
+        req = req
+            .header("HTTP-Referer", "https://github.com/aether-player/aether-gpui")
+            .header("X-Title", "AetherPlayer GPUI");
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+
+    let json: Value = serde_json::from_str(&body)
+        .map_err(|e| AiSubtitleError::Parse(format!("Chat completions JSON hatası: {e}")))?;
+
+    let message = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("message"));
+
+    let content = message.and_then(|m| {
+        if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+            Some(s.to_string())
+        } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+            let joined: String = arr
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        } else {
+            None
+        }
+    });
+
+    content
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AiSubtitleError::Parse("AI yanıtında metin içeriği bulunamadı.".to_string()))
+}
+
+async fn invoke_llm_raw(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+    cancel: &AtomicBool,
+) -> Result<String, AiSubtitleError> {
+    let mut attempt: u32 = 0;
+    let max_retries: u32 = 2;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+
+        let res = match backend.provider {
+            AiSubtitleProvider::Ollama => {
+                call_ollama_chat(http, backend, system_prompt, user_prompt).await
+            }
+            AiSubtitleProvider::Gemini => {
+                call_gemini_generate(http, backend, system_prompt, user_prompt).await
+            }
+            AiSubtitleProvider::Groq
+            | AiSubtitleProvider::OpenRouter
+            | AiSubtitleProvider::OpenAiCompatible
+            | AiSubtitleProvider::Auto => {
+                match call_openai_compatible_chat(http, backend, system_prompt, user_prompt, true)
+                    .await
+                {
+                    Err(AiSubtitleError::HttpStatus { status: 400, .. }) => {
+                        // Automatic single retry without response_format for servers/models that reject json_object
+                        call_openai_compatible_chat(
+                            http,
+                            backend,
+                            system_prompt,
+                            user_prompt,
+                            false,
+                        )
+                        .await
+                    }
+                    other => other,
+                }
+            }
+        };
+
+        match res {
+            Ok(text) => return Ok(text),
+            Err(AiSubtitleError::HttpStatus {
+                status: 429 | 502 | 503 | 504,
+                message,
+            }) if attempt < max_retries => {
+                attempt += 1;
+                let backoff_ms = 400u64 * (1u64 << (attempt - 1));
+                let _ = message;
+                sleep_cancellable(Duration::from_millis(backoff_ms), cancel).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn translate_batch_with_retry(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    batch: &[IndexedCue],
+    media_ctx: &MediaSubtitleContext,
+    rolling_context: &[(String, String)],
+    tone: AiSubtitleTone,
+    cancel: &AtomicBool,
+) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    let expected_ids: Vec<usize> = batch.iter().map(|c| c.id).collect();
+    let system_prompt = build_system_prompt(tone);
+    let user_prompt = build_user_prompt(batch, media_ctx, rolling_context);
+
+    let raw = invoke_llm_raw(http, backend, &system_prompt, &user_prompt, cancel).await?;
+    let mut mapped = parse_ai_batch_response(&raw, &expected_ids);
+
+    // Targeted 1-time retry for any missing/empty cue IDs in this batch
+    let missing: Vec<IndexedCue> = batch
+        .iter()
+        .filter(|c| {
+            mapped
+                .get(&c.id)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+
+    if !missing.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let missing_ids: Vec<usize> = missing.iter().map(|c| c.id).collect();
+        let retry_prompt = build_user_prompt(&missing, media_ctx, rolling_context);
+        if let Ok(retry_raw) =
+            invoke_llm_raw(http, backend, &system_prompt, &retry_prompt, cancel).await
+        {
+            let recovered = parse_ai_batch_response(&retry_raw, &missing_ids);
+            for (id, tr) in recovered {
+                if !tr.trim().is_empty() {
+                    mapped.insert(id, tr);
+                }
+            }
+        }
+    }
+
+    Ok(mapped)
+}
+
+// ============================================================================
+// PROGRESSIVE STREAMING PIPELINE + ATOMIC DISK CACHE + CANCELLATION
+// ============================================================================
+
+/// Splits cues into a fast-start Batch 0 (`<= 15` cues so Turkish subtitles hit screen in ~2-4s)
+/// followed by steady batches of `steady_batch_size.clamp(10, 60)` cues.
+pub fn build_fast_start_batches(
+    cues: &[SubtitleCue],
+    steady_batch_size: usize,
+) -> Vec<Vec<IndexedCue>> {
+    if cues.is_empty() {
+        return Vec::new();
+    }
+    let steady = steady_batch_size.clamp(10, 60);
+    let first_cap = FAST_START_BATCH_SIZE.min(steady);
+
+    let indexed: Vec<IndexedCue> = cues
+        .iter()
+        .enumerate()
+        .map(|(i, c)| IndexedCue {
+            id: i + 1,
+            start_sec: c.start_sec,
+            end_sec: c.end_sec,
+            text: c.text.clone(),
+        })
+        .collect();
+
+    let mut batches = Vec::new();
+    let split_at = first_cap.min(indexed.len());
+    batches.push(indexed[..split_at].to_vec());
+
+    let mut pos = split_at;
+    while pos < indexed.len() {
+        let end = (pos + steady).min(indexed.len());
+        batches.push(indexed[pos..end].to_vec());
+        pos = end;
+    }
+    batches
+}
+
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), AiSubtitleError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| AiSubtitleError::Network(format!("Önbellek dizini oluşturulamadı: {e}")))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ai_sub.vtt"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)
+        .map_err(|e| AiSubtitleError::Network(format!("Geçici altyazı yazılamadı: {e}")))?;
+
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, content)
+            .map_err(|e| AiSubtitleError::Network(format!("Altyazı dosyası yazılamadı: {e}")))?;
+    }
+    Ok(())
+}
+
+async fn translate_cues_with_ai_progressive_in_dir<F>(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    source_key: &str,
+    generate_dual: bool,
+    cancel: Arc<AtomicBool>,
+    cache_dir: &Path,
+    mut on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    if cues_en.is_empty() {
+        return Err(AiSubtitleError::EmptySubtitles);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiSubtitleError::Cancelled);
+    }
+
+    let backend = resolve_active_backend(cfg, http).await?;
+    let total_cues = cues_en.len();
+
+    let cache_hash = hash_subtitle_key(&format!(
+        "v1|{}|{}|{}",
+        source_key,
+        backend.cache_tag(),
+        cfg.tone.id_str()
+    ));
+    let final_tr_path = cache_dir.join(format!("{cache_hash}_tr.vtt"));
+    let final_dual_path = cache_dir.join(format!("{cache_hash}_dual.vtt"));
+    let partial_tr_path = cache_dir.join(format!("{cache_hash}_partial_tr.vtt"));
+    let partial_dual_path = cache_dir.join(format!("{cache_hash}_partial_dual.vtt"));
+
+    // Instant 0ms disk cache hit!
+    if final_tr_path.is_file() {
+        if let Ok(existing_raw) = fs::read_to_string(&final_tr_path) {
+            let parsed_tr = parse_subtitle_cues(&existing_raw);
+            if !parsed_tr.is_empty() {
+                let dual_opt = if generate_dual {
+                    if !final_dual_path.is_file() {
+                        let _ = write_file_atomic(
+                            &final_dual_path,
+                            &cues_to_dual_vtt(&parsed_tr, cues_en),
+                        );
+                    }
+                    Some(final_dual_path)
+                } else {
+                    None
+                };
+                let progress = AiTranslationProgress {
+                    job_id,
+                    translated_cues: total_cues,
+                    total_cues,
+                    percent: 100,
+                    provider_label: backend.provider_label,
+                    model: backend.model,
+                    vtt_path: final_tr_path,
+                    dual_vtt_path: dual_opt,
+                    is_partial: false,
+                    from_cache: true,
+                };
+                on_progress(progress.clone());
+                return Ok(progress);
+            }
+        }
+    }
+
+    let batches = build_fast_start_batches(cues_en, cfg.batch_size.clamp(10, 60));
+    let ctx_window = cfg.context_window.clamp(0, 6);
+    let mut working_cues: Vec<SubtitleCue> = cues_en.to_vec();
+    let mut rolling_ctx: Vec<(String, String)> = Vec::new();
+    let mut translated_so_far = 0usize;
+
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+
+        let translated_map = translate_batch_with_retry(
+            http,
+            &backend,
+            batch,
+            media_ctx,
+            &rolling_ctx,
+            cfg.tone,
+            &cancel,
+        )
+        .await?;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+
+        for cue in batch {
+            let idx = cue.id.saturating_sub(1);
+            let final_text = translated_map
+                .get(&cue.id)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| cue.text.clone());
+
+            if let Some(slot) = working_cues.get_mut(idx) {
+                slot.text = final_text.clone();
+            }
+            if ctx_window > 0 {
+                rolling_ctx.push((cue.text.clone(), final_text));
+            }
+        }
+        if ctx_window > 0 && rolling_ctx.len() > ctx_window {
+            let excess = rolling_ctx.len() - ctx_window;
+            rolling_ctx.drain(0..excess);
+        }
+
+        translated_so_far = (translated_so_far + batch.len()).min(total_cues);
+        let is_last = batch_idx + 1 == batches.len();
+        let percent = if is_last {
+            100
+        } else {
+            ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8
+        };
+
+        let tr_vtt = cues_to_vtt(&working_cues);
+        let dual_vtt = if generate_dual {
+            Some(cues_to_dual_vtt(&working_cues, cues_en))
+        } else {
+            None
+        };
+
+        if !is_last {
+            write_file_atomic(&partial_tr_path, &tr_vtt)?;
+            let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
+                write_file_atomic(&partial_dual_path, dual_content)?;
+                Some(partial_dual_path.clone())
+            } else {
+                None
+            };
+            on_progress(AiTranslationProgress {
+                job_id,
+                translated_cues: translated_so_far,
+                total_cues,
+                percent,
+                provider_label: backend.provider_label.clone(),
+                model: backend.model.clone(),
+                vtt_path: partial_tr_path.clone(),
+                dual_vtt_path: dual_path_opt,
+                is_partial: true,
+                from_cache: false,
+            });
+        } else {
+            write_file_atomic(&final_tr_path, &tr_vtt)?;
+            // Keep partial file synchronized too in case MPV is reloading it in-place.
+            if partial_tr_path.is_file() {
+                let _ = write_file_atomic(&partial_tr_path, &tr_vtt);
+            }
+            let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
+                write_file_atomic(&final_dual_path, dual_content)?;
+                if partial_dual_path.is_file() {
+                    let _ = write_file_atomic(&partial_dual_path, dual_content);
+                }
+                Some(final_dual_path.clone())
+            } else {
+                None
+            };
+
+            let final_progress = AiTranslationProgress {
+                job_id,
+                translated_cues: total_cues,
+                total_cues,
+                percent: 100,
+                provider_label: backend.provider_label.clone(),
+                model: backend.model.clone(),
+                vtt_path: final_tr_path,
+                dual_vtt_path: dual_path_opt,
+                is_partial: false,
+                from_cache: false,
+            };
+            on_progress(final_progress.clone());
+            return Ok(final_progress);
+        }
+    }
+
+    Err(AiSubtitleError::EmptySubtitles)
+}
+
+/// Progressively translates English cues to Turkish using the configured/discovered real LLM,
+/// persisting atomic `.vtt` chunks to `%APPDATA%\aether-gpui\ai-subs\` and invoking `on_progress`
+/// after every chunk (Batch 0 = 15 cues for 2-4s fast start).
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_cues_with_ai_progressive<F>(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    source_key: &str,
+    generate_dual: bool,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    let cache_dir = ai_subtitle_cache_dir();
+    translate_cues_with_ai_progressive_in_dir(
+        http,
+        cfg,
+        job_id,
+        cues_en,
+        media_ctx,
+        source_key,
+        generate_dual,
+        cancel,
+        &cache_dir,
+        on_progress,
+    )
+    .await
+}
+
+// ============================================================================
+// ONLINE SUBTITLE DOWNLOADER (HTTP GZIP + RAW .GZ + .ZIP + UTF-8/16/CP1254/1252)
+// ============================================================================
+
+/// Downloads an online subtitle URL, transparently decompressing HTTP gzip, raw `.gz`, or `.zip`
+/// archives, decoding UTF-8/UTF-16/Windows-1254/1252, and parsing SRT/VTT/ASS cues.
+pub async fn download_and_parse_subtitle_cues(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+    let resp = http
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(format!("Altyazı indirilemedi: {e}")))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: format!("Altyazı sunucusu HTTP {} döndürdü.", status.as_u16()),
+        });
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| AiSubtitleError::Network(format!("Altyazı gövdesi okunamadı: {e}")))?;
+
+    let raw = unpack_subtitle_archive_bytes(&bytes)?;
+    let decoded = decode_subtitle_bytes(&raw);
+    let cues = parse_subtitle_cues(&decoded);
+    if cues.is_empty() {
+        return Err(AiSubtitleError::EmptySubtitles);
+    }
+    Ok(cues)
+}
+
+fn unpack_subtitle_archive_bytes(bytes: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
+    // Raw GZIP stream (`1F 8B 08 ...`)
+    if bytes.len() >= 10 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
+        return gunzip_bytes(bytes);
+    }
+    // ZIP archive (`PK\x03\x04`)
+    if bytes.len() >= 30 && &bytes[0..4] == b"PK\x03\x04" {
+        return extract_subtitle_from_zip(bytes);
+    }
+    Ok(bytes.to_vec())
+}
+
+fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
+    if data.len() < 10 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 {
+        return Err(AiSubtitleError::Parse("Geçersiz gzip altyazı başlığı.".into()));
+    }
+    let flg = data[3];
+    let mut pos = 10usize;
+    // FEXTRA
+    if (flg & 0x04) != 0 {
+        if pos + 2 > data.len() {
+            return Err(AiSubtitleError::Parse("Bozuk gzip FEXTRA alanı.".into()));
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + xlen;
+    }
+    // FNAME
+    if (flg & 0x08) != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    // FCOMMENT
+    if (flg & 0x10) != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    // FHCRC
+    if (flg & 0x02) != 0 {
+        pos += 2;
+    }
+    if pos >= data.len() {
+        return Err(AiSubtitleError::Parse("Eksik gzip veri akışı.".into()));
+    }
+    inflate_rfc1951(&data[pos..])
+}
+
+fn extract_subtitle_from_zip(data: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
+    struct ZipEntry<'a> {
+        name: String,
+        method: u16,
+        payload: &'a [u8],
+    }
+
+    let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+        buf.get(off..off + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        buf.get(off..off + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    let mut entries: Vec<ZipEntry<'_>> = Vec::new();
+
+    // Prefer Central Directory via EOCD (`PK\x05\x06`) so streaming ZIPs with data descriptors work!
+    let search_start = data.len().saturating_sub(65_557);
+    if let Some(eocd_rel) = data[search_start..]
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+    {
+        let eocd = search_start + eocd_rel;
+        if let (Some(cd_size), Some(cd_off)) = (read_u32(data, eocd + 12), read_u32(data, eocd + 16))
+        {
+            let mut pos = cd_off as usize;
+            let cd_end = pos.saturating_add(cd_size as usize).min(data.len());
+            while pos + 46 <= cd_end && &data[pos..pos + 4] == b"PK\x01\x02" {
+                let method = read_u16(data, pos + 10).unwrap_or(0);
+                let comp_size = read_u32(data, pos + 20).unwrap_or(0) as usize;
+                let name_len = read_u16(data, pos + 28).unwrap_or(0) as usize;
+                let extra_len = read_u16(data, pos + 30).unwrap_or(0) as usize;
+                let comment_len = read_u16(data, pos + 32).unwrap_or(0) as usize;
+                let local_off = read_u32(data, pos + 42).unwrap_or(0) as usize;
+                let name = data
+                    .get(pos + 46..pos + 46 + name_len)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+
+                if local_off + 30 <= data.len() && &data[local_off..local_off + 4] == b"PK\x03\x04" {
+                    let l_name_len = read_u16(data, local_off + 26).unwrap_or(0) as usize;
+                    let l_extra_len = read_u16(data, local_off + 28).unwrap_or(0) as usize;
+                    let data_start = local_off + 30 + l_name_len + l_extra_len;
+                    let data_end = data_start.saturating_add(comp_size);
+                    if !name.ends_with('/') && data_end <= data.len() {
+                        entries.push(ZipEntry {
+                            name,
+                            method,
+                            payload: &data[data_start..data_end],
+                        });
+                    }
+                }
+                pos = pos
+                    .saturating_add(46)
+                    .saturating_add(name_len)
+                    .saturating_add(extra_len)
+                    .saturating_add(comment_len);
+            }
+        }
+    }
+
+    // Fallback: sequential local file header scan
+    if entries.is_empty() {
+        let mut pos = 0usize;
+        while pos + 30 <= data.len() && &data[pos..pos + 4] == b"PK\x03\x04" {
+            let method = read_u16(data, pos + 8).unwrap_or(0);
+            let comp_size = read_u32(data, pos + 18).unwrap_or(0) as usize;
+            let name_len = read_u16(data, pos + 26).unwrap_or(0) as usize;
+            let extra_len = read_u16(data, pos + 28).unwrap_or(0) as usize;
+            let name = data
+                .get(pos + 30..pos + 30 + name_len)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            let data_start = pos + 30 + name_len + extra_len;
+            let data_end = data_start.saturating_add(comp_size);
+            if data_end > data.len() {
+                break;
+            }
+            if !name.ends_with('/') && comp_size > 0 {
+                entries.push(ZipEntry {
+                    name,
+                    method,
+                    payload: &data[data_start..data_end],
+                });
+            }
+            pos = data_end;
+        }
+    }
+
+    let is_sub_ext = |name: &str| {
+        let l = name.to_ascii_lowercase();
+        l.ends_with(".srt")
+            || l.ends_with(".vtt")
+            || l.ends_with(".ass")
+            || l.ends_with(".ssa")
+            || l.ends_with(".sub")
+            || l.ends_with(".txt")
+    };
+
+    let chosen = entries
+        .iter()
+        .find(|e| is_sub_ext(&e.name))
+        .or_else(|| entries.first())
+        .ok_or_else(|| AiSubtitleError::Parse("ZIP arşivinde altyazı dosyası bulunamadı.".into()))?;
+
+    match chosen.method {
+        0 => Ok(chosen.payload.to_vec()),
+        8 => inflate_rfc1951(chosen.payload),
+        other => Err(AiSubtitleError::Parse(format!(
+            "Desteklenmeyen ZIP sıkıştırma yöntemi ({other})."
+        ))),
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u32,
+    bit_cnt: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32, AiSubtitleError> {
+        while self.bit_cnt < n {
+            if self.byte_pos >= self.data.len() {
+                return Err(AiSubtitleError::Parse("Sıkıştırılmış akış beklenmeden bitti.".into()));
+            }
+            self.bit_buf |= u32::from(self.data[self.byte_pos]) << self.bit_cnt;
+            self.byte_pos += 1;
+            self.bit_cnt += 8;
+        }
+        let mask = (1u32 << n) - 1;
+        let val = self.bit_buf & mask;
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Ok(val)
+    }
+
+    fn align_to_byte(&mut self) {
+        let rem = self.bit_cnt % 8;
+        if rem > 0 {
+            self.bit_buf >>= rem;
+            self.bit_cnt -= rem;
+        }
+        // Return any whole buffered bytes back to byte_pos
+        while self.bit_cnt >= 8 {
+            self.byte_pos -= 1;
+            self.bit_cnt -= 8;
+        }
+        self.bit_buf = 0;
+        self.bit_cnt = 0;
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, AiSubtitleError> {
+        if self.byte_pos + 2 > self.data.len() {
+            return Err(AiSubtitleError::Parse("Sıkıştırılmış blok uzunluğu eksik.".into()));
+        }
+        let val = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
+        self.byte_pos += 2;
+        Ok(val)
+    }
+}
+
+struct CanonicalHuffman {
+    counts: [u16; 16],
+    first_code: [u32; 16],
+    offsets: [usize; 16],
+    symbols: Vec<u16>,
+}
+
+impl CanonicalHuffman {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, AiSubtitleError> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len as usize >= counts.len() {
+                return Err(AiSubtitleError::Parse("Geçersiz Huffman kod uzunluğu.".into()));
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let mut first_code = [0u32; 16];
+        let mut offsets = [0usize; 16];
+        let mut code = 0u32;
+        let mut total = 0usize;
+        for bits in 1..=15 {
+            code = (code + u32::from(counts[bits - 1])) << 1;
+            first_code[bits] = code;
+            offsets[bits] = total;
+            total += counts[bits] as usize;
+        }
+        let mut symbols = vec![0u16; total];
+        let mut next_slot = offsets;
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = next_slot[len as usize];
+                symbols[idx] = sym as u16;
+                next_slot[len as usize] += 1;
+            }
+        }
+        Ok(Self {
+            counts,
+            first_code,
+            offsets,
+            symbols,
+        })
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, AiSubtitleError> {
+        let mut code = 0u32;
+        for bits in 1..=15 {
+            code = (code << 1) | reader.read_bits(1)?;
+            let cnt = u32::from(self.counts[bits]);
+            if cnt > 0 && code >= self.first_code[bits] && code < self.first_code[bits] + cnt {
+                let idx = self.offsets[bits] + (code - self.first_code[bits]) as usize;
+                return Ok(self.symbols[idx]);
+            }
+        }
+        Err(AiSubtitleError::Parse("Geçersiz Huffman sembolü.".into()))
+    }
+}
+
+fn inflate_rfc1951(input: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let mut reader = BitReader::new(input);
+    let mut out = Vec::new();
+
+    loop {
+        let bfinal = reader.read_bits(1)?;
+        let btype = reader.read_bits(2)?;
+
+        match btype {
+            0 => {
+                reader.align_to_byte();
+                let len = reader.read_u16_le()? as usize;
+                let nlen = reader.read_u16_le()?;
+                if (len as u16) != !nlen {
+                    return Err(AiSubtitleError::Parse("Bozuk deflate stored blok.".into()));
+                }
+                if reader.byte_pos + len > reader.data.len() {
+                    return Err(AiSubtitleError::Parse("Eksik deflate stored blok.".into()));
+                }
+                if out.len() + len > MAX_SUBTITLE_DECOMPRESSED_BYTES {
+                    return Err(AiSubtitleError::Parse("Altyazı boyutu sınırı aştı.".into()));
+                }
+                out.extend_from_slice(&reader.data[reader.byte_pos..reader.byte_pos + len]);
+                reader.byte_pos += len;
+            }
+            1 | 2 => {
+                let (litlen_tree, dist_tree) = if btype == 1 {
+                    let mut ll = [0u8; 288];
+                    ll[..144].fill(8);
+                    ll[144..256].fill(9);
+                    ll[256..280].fill(7);
+                    ll[280..288].fill(8);
+                    let dl = [5u8; 32];
+                    (
+                        CanonicalHuffman::from_lengths(&ll)?,
+                        CanonicalHuffman::from_lengths(&dl)?,
+                    )
+                } else {
+                    let hlit = reader.read_bits(5)? as usize + 257;
+                    let hdist = reader.read_bits(5)? as usize + 1;
+                    let hclen = reader.read_bits(4)? as usize + 4;
+                    let mut cl_lengths = [0u8; 19];
+                    for i in 0..hclen {
+                        cl_lengths[CL_ORDER[i]] = reader.read_bits(3)? as u8;
+                    }
+                    let cl_tree = CanonicalHuffman::from_lengths(&cl_lengths)?;
+                    let total_codes = hlit + hdist;
+                    let mut lengths = Vec::with_capacity(total_codes);
+                    while lengths.len() < total_codes {
+                        let sym = cl_tree.decode(&mut reader)?;
+                        match sym {
+                            0..=15 => lengths.push(sym as u8),
+                            16 => {
+                                let prev = *lengths.last().ok_or_else(|| {
+                                    AiSubtitleError::Parse("Geçersiz Huffman RLE(16).".into())
+                                })?;
+                                let repeat = reader.read_bits(2)? as usize + 3;
+                                lengths.resize((lengths.len() + repeat).min(total_codes), prev);
+                            }
+                            17 => {
+                                let repeat = reader.read_bits(3)? as usize + 3;
+                                lengths.resize((lengths.len() + repeat).min(total_codes), 0);
+                            }
+                            18 => {
+                                let repeat = reader.read_bits(7)? as usize + 11;
+                                lengths.resize((lengths.len() + repeat).min(total_codes), 0);
+                            }
+                            _ => {
+                                return Err(AiSubtitleError::Parse(
+                                    "Geçersiz Huffman kod uzunluğu sembolü.".into(),
+                                ))
+                            }
+                        }
+                    }
+                    (
+                        CanonicalHuffman::from_lengths(&lengths[..hlit])?,
+                        CanonicalHuffman::from_lengths(&lengths[hlit..hlit + hdist])?,
+                    )
+                };
+
+                loop {
+                    let sym = litlen_tree.decode(&mut reader)?;
+                    if sym < 256 {
+                        if out.len() >= MAX_SUBTITLE_DECOMPRESSED_BYTES {
+                            return Err(AiSubtitleError::Parse("Altyazı boyutu sınırı aştı.".into()));
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let len_idx = (sym as usize).saturating_sub(257);
+                        if len_idx >= LEN_BASE.len() {
+                            return Err(AiSubtitleError::Parse("Geçersiz deflate uzunluk kodu.".into()));
+                        }
+                        let length = LEN_BASE[len_idx] + reader.read_bits(LEN_EXTRA[len_idx])? as usize;
+                        let dist_sym = dist_tree.decode(&mut reader)? as usize;
+                        if dist_sym >= DIST_BASE.len() {
+                            return Err(AiSubtitleError::Parse("Geçersiz deflate mesafe kodu.".into()));
+                        }
+                        let dist =
+                            DIST_BASE[dist_sym] + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err(AiSubtitleError::Parse("Geçersiz deflate geri referansı.".into()));
+                        }
+                        if out.len() + length > MAX_SUBTITLE_DECOMPRESSED_BYTES {
+                            return Err(AiSubtitleError::Parse("Altyazı boyutu sınırı aştı.".into()));
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return Err(AiSubtitleError::Parse("Geçersiz deflate blok tipi.".into())),
+        }
+
+        if bfinal == 1 {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
+// ============================================================================
+// EMBEDDED FFMPEG SUBTITLE DISCOVERY & EXTRACTION
+// ============================================================================
+
+/// Discovers `ffmpeg.exe` (`ffmpeg` on Unix) in priority order:
+/// 1. `AETHER_FFMPEG_PATH` env var
+/// 2. `<exe_dir>/ffmpeg.exe`
+/// 3. `%LOCALAPPDATA%\Programs\Stremio\ffmpeg.exe`
+/// 4. `%LOCALAPPDATA%\Programs\stremio-enhanced\ffmpeg.exe`
+/// 5. `PATH`
+pub fn discover_ffmpeg_path() -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    if let Ok(explicit) = std::env::var("AETHER_FFMPEG_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join(exe_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Some(local_app_data) =
+        dirs::data_local_dir().or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+    {
+        for folder in ["Stremio", "stremio-enhanced"] {
+            let p = local_app_data.join("Programs").join(folder).join(exe_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                let p = dir.join(exe_name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns true only for text-based embedded subtitle codecs extractable to WebVTT by FFmpeg.
+/// Explicitly rejects bitmap codecs (`pgs`, `hdmv_pgs_subtitle`, `dvd_subtitle`, `vobsub`, `dvbsub`).
+pub fn is_text_subtitle_codec(codec: Option<&str>) -> bool {
+    let Some(raw) = codec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let low = raw.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "pgs"
+            | "hdmv_pgs_subtitle"
+            | "dvd_subtitle"
+            | "dvdsub"
+            | "vobsub"
+            | "dvbsub"
+            | "dvb_subtitle"
+            | "xsub"
+    ) {
+        return false;
+    }
+    matches!(
+        low.as_str(),
+        "subrip"
+            | "srt"
+            | "ass"
+            | "ssa"
+            | "webvtt"
+            | "vtt"
+            | "mov_text"
+            | "tx3g"
+            | "text"
+            | "utf8"
+            | "utf-8"
+            | "ttml"
+            | "sami"
+            | "microdvd"
+            | "subviewer"
+            | "subviewer1"
+    )
+}
+
+/// Extracts an embedded text subtitle stream from `media_url` as parsed `SubtitleCue`s via FFmpeg.
+/// Runs with `CREATE_NO_WINDOW` on Windows and a strict 30-second timeout.
+pub async fn extract_embedded_subtitle_cues(
+    ffmpeg_path: &Path,
+    media_url: &str,
+    ff_index: Option<i64>,
+    rel_sub_idx: usize,
+) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+    if !ffmpeg_path.is_file() {
+        return Err(AiSubtitleError::FfmpegUnavailable(format!(
+            "FFmpeg bulunamadı: {}",
+            ffmpeg_path.display()
+        )));
+    }
+    let url = media_url.trim().to_string();
+    if url.is_empty() {
+        return Err(AiSubtitleError::FfmpegUnavailable(
+            "Medya adresi boş.".to_string(),
+        ));
+    }
+
+    let ff_bin = ffmpeg_path.to_path_buf();
+    let map_spec = match ff_index {
+        Some(idx) if idx >= 0 => format!("0:{idx}"),
+        _ => format!("0:s:{rel_sub_idx}"),
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+        let mut cmd = Command::new(&ff_bin);
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &url,
+            "-map",
+            &map_spec,
+            "-f",
+            "webvtt",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            AiSubtitleError::FfmpegUnavailable(format!("FFmpeg başlatılamadı: {e}"))
+        })?;
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(FFMPEG_TIMEOUT_SECS);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(AiSubtitleError::FfmpegUnavailable(
+                            "FFmpeg 30 saniye içinde yanıt vermedi (zaman aşımı).".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(AiSubtitleError::FfmpegUnavailable(format!(
+                        "FFmpeg işlem hatası: {e}"
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let err_txt = String::from_utf8_lossy(&stderr_bytes);
+            return Err(AiSubtitleError::FfmpegUnavailable(format!(
+                "FFmpeg çıkış kodu {:?}: {}",
+                status.code(),
+                truncate_err(&err_txt, 160)
+            )));
+        }
+
+        let decoded = decode_subtitle_bytes(&stdout_bytes);
+        let cues = parse_subtitle_cues(&decoded);
+        if cues.is_empty() {
+            return Err(AiSubtitleError::EmptySubtitles);
+        }
+        Ok(cues)
+    })
+    .await
+    .map_err(|e| AiSubtitleError::FfmpegUnavailable(format!("FFmpeg görevi başarısız: {e}")))?
+}
+
+// ============================================================================
+// HEALTH CHECK
+// ============================================================================
+
+/// Resolves the active backend and translates a 1-cue cinema sentence to verify end-to-end
+/// connectivity, model readiness, JSON compliance, and latency.
+pub async fn test_ai_connection(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+) -> Result<AiHealthCheckResult, AiSubtitleError> {
+    let started = Instant::now();
+    let backend = resolve_active_backend(cfg, http).await?;
+    let sample_batch = vec![IndexedCue {
+        id: 1,
+        start_sec: 0.0,
+        end_sec: 3.0,
+        text: "We need to leave before dark.".to_string(),
+    }];
+    let media_ctx = MediaSubtitleContext {
+        title: "Connection Check".to_string(),
+        media_type: "movie".to_string(),
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mapped = translate_batch_with_retry(
+        http,
+        &backend,
+        &sample_batch,
+        &media_ctx,
+        &[],
+        cfg.tone,
+        &cancel,
+    )
+    .await?;
+
+    let sample_translation = mapped
+        .get(&1)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AiSubtitleError::Parse("AI test cümlesi için geçerli bir Türkçe çeviri döndürmedi.".into())
+        })?;
+
+    Ok(AiHealthCheckResult {
+        provider_label: backend.provider_label,
+        model: backend.model,
+        latency_ms: started.elapsed().as_millis() as u64,
+        sample_translation,
+    })
+}
+
+// ============================================================================
+// COMPREHENSIVE UNIT & REAL LOCAL MOCK HTTP SERVER TESTS
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Tiny local HTTP/1.1 mock server reading complete headers + Content-Length body.
+    async fn spawn_mock_http_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String, String) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    let Some(he) = header_end else { return };
+                    let hdr_str = String::from_utf8_lossy(&buf[..he - 4]).to_string();
+                    let req_line = hdr_str.lines().next().unwrap_or("");
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let body = String::from_utf8_lossy(&buf[he..he + content_len]).to_string();
+
+                    let (status, resp_body) = handler(path, hdr_str, body);
+                    let status_text = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        429 => "Too Many Requests",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    fn extract_ids_and_en_from_prompt(prompt: &str) -> Vec<(usize, String)> {
+        let marker = "Çevrilecek satırlar (JSON):\n";
+        let Some(pos) = prompt.find(marker) else {
+            return Vec::new();
+        };
+        let slice = &prompt[pos + marker.len()..];
+        let Ok(v) = serde_json::from_str::<Value>(slice) else {
+            return Vec::new();
+        };
+        v.get("items")
+            .and_then(|i| i.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = item.get("id")?.as_u64()? as usize;
+                        let en = item.get("en")?.as_str()?.to_string();
+                        Some((id, en))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn static_zero_google_translate_in_subtitle_modules() {
+        let forbidden = [
+            ["translate", "googleapis", "com"].join("."),
+            "TRANSLATE_API_BASE".to_string(),
+            "parse_google_translate_response".to_string(),
+        ];
+        let subtitles_src = include_str!("subtitles.rs");
+        let ai_src = include_str!("ai_subtitles.rs");
+
+        for needle in &forbidden {
+            assert!(
+                !subtitles_src.contains(needle.as_str()),
+                "subtitles.rs must NOT contain forbidden Google Translate token: {needle}"
+            );
+        }
+        assert!(
+            !ai_src.contains(&["translate", "googleapis", "com"].join(".")),
+            "ai_subtitles.rs must NEVER reference legacy machine translation host"
+        );
+    }
+
+    #[test]
+    fn codec_filter_and_ffmpeg_discovery_on_machine() {
+        for ok in [
+            "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "utf8", "ASS",
+        ] {
+            assert!(
+                is_text_subtitle_codec(Some(ok)),
+                "expected text codec allowed: {ok}"
+            );
+        }
+        for bad in [
+            "pgs",
+            "hdmv_pgs_subtitle",
+            "dvd_subtitle",
+            "vobsub",
+            "dvbsub",
+            "",
+        ] {
+            assert!(
+                !is_text_subtitle_codec(Some(bad)),
+                "expected bitmap/empty codec rejected: {bad}"
+            );
+        }
+        assert!(!is_text_subtitle_codec(None));
+
+        // On Windows dev machines with Stremio installed, discover_ffmpeg_path finds Stremio's ffmpeg.exe
+        if let Some(stremio_ff) = dirs::data_local_dir()
+            .map(|d| d.join("Programs").join("Stremio").join("ffmpeg.exe"))
+            .filter(|p| p.is_file())
+        {
+            let found = discover_ffmpeg_path().expect("expected Stremio ffmpeg.exe discovered");
+            assert!(found.is_file());
+            assert_eq!(found, stremio_ff);
+        }
+    }
+
+    #[test]
+    fn parser_handles_fenced_json_bare_array_alternate_keys_and_numbered_fallback() {
+        let expected = vec![1, 2, 3];
+
+        // 1. Markdown fenced JSON + <think> tag + HTML tag preservation
+        let fenced = "<think>reasoning here</think>\n```json\n{\"items\":[{\"id\":1,\"tr\":\"<i>Fırtına</i> geliyor.\"},{\"id\":\"2\",\"t\":\"<b>Hemen</b> gitmeliyiz.\"},{\"id\":3,\"text\":\"Satır 1\\nSatır 2\"}]}\n```";
+        let p1 = parse_ai_batch_response(fenced, &expected);
+        assert_eq!(p1.get(&1).map(String::as_str), Some("<i>Fırtına</i> geliyor."));
+        assert_eq!(p1.get(&2).map(String::as_str), Some("<b>Hemen</b> gitmeliyiz."));
+        assert_eq!(p1.get(&3).map(String::as_str), Some("Satır 1\nSatır 2"));
+
+        // 2. Bare JSON array
+        let bare = r#"[{"id":1,"tr":"Merhaba"},{"id":2,"tr":"Dünya"},{"id":3,"tr":"Sinema"}]"#;
+        let p2 = parse_ai_batch_response(bare, &expected);
+        assert_eq!(p2.len(), 3);
+        assert_eq!(p2.get(&3).map(String::as_str), Some("Sinema"));
+
+        // 3. Fallback numbered line format
+        let fallback = "[1] Karanlık çökmeden gitmeliyiz.\n2. Bunu unutma.\n3: Hazır mısın?";
+        let p3 = parse_ai_batch_response(fallback, &expected);
+        assert_eq!(
+            p3.get(&1).map(String::as_str),
+            Some("Karanlık çökmeden gitmeliyiz.")
+        );
+        assert_eq!(p3.get(&2).map(String::as_str), Some("Bunu unutma."));
+        assert_eq!(p3.get(&3).map(String::as_str), Some("Hazır mısın?"));
+    }
+
+    #[test]
+    fn mock_http_openai_progressive_fast_start_retry_tags_cache_and_cancel() {
+        crate::tokio_runtime().block_on(async {
+            let call_count = Arc::new(AtomicUsize::new(0));
+            let call_count_srv = Arc::clone(&call_count);
+
+            let (base_url, server_handle) = spawn_mock_http_server(move |path, headers, body| {
+                assert!(
+                    path.ends_with("/chat/completions"),
+                    "unexpected path: {path}"
+                );
+                assert!(
+                    headers.to_ascii_lowercase().contains("authorization: bearer sk-test-mock"),
+                    "missing Bearer auth header"
+                );
+                let n = call_count_srv.fetch_add(1, Ordering::SeqCst);
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let user_msg = req["messages"][1]["content"].as_str().unwrap_or("");
+                let items = extract_ids_and_en_from_prompt(user_msg);
+
+                // On first call (Batch 0 of 15 cues), intentionally omit ID 15 to verify missing-ID retry!
+                let mut out_items = Vec::new();
+                for (id, en) in items {
+                    if n == 0 && id == 15 {
+                        continue;
+                    }
+                    let tr = if en.contains("<i>") {
+                        format!("<i>Türkçe {id}</i>")
+                    } else {
+                        format!("Türkçe satır {id}")
+                    };
+                    out_items.push(json!({ "id": id, "tr": tr }));
+                }
+                let content = serde_json::to_string(&json!({ "items": out_items })).unwrap();
+                (
+                    200,
+                    serde_json::to_string(&json!({
+                        "choices": [{ "message": { "content": content } }]
+                    }))
+                    .unwrap(),
+                )
+            })
+            .await;
+
+            // 32 cues with batch_size=20 -> Batch 0 = 15 cues (fast-start!), Batch 1 = 17 cues
+            let cues_en: Vec<SubtitleCue> = (1..=32)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64 * 2.0,
+                    end_sec: i as f64 * 2.0 + 1.8,
+                    text: if i == 3 {
+                        "<i>Whispered line</i>".to_string()
+                    } else {
+                        format!("English dialogue line {i}.")
+                    },
+                })
+                .collect();
+
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::OpenAiCompatible,
+                api_key: "sk-test-mock".into(),
+                base_url: format!("{base_url}/v1"),
+                model: "gpt-4o-mini".into(),
+                batch_size: 20,
+                context_window: 3,
+                tone: AiSubtitleTone::NaturalCinema,
+            };
+            let media_ctx = MediaSubtitleContext {
+                title: "Breaking Bad".into(),
+                media_type: "series".into(),
+                season: Some(1),
+                episode: Some(6),
+                extra_note: None,
+            };
+
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-ai-sub-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let http = reqwest::Client::new();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut events = Vec::new();
+
+            let final_res = translate_cues_with_ai_progressive_in_dir(
+                &http,
+                &cfg,
+                42,
+                &cues_en,
+                &media_ctx,
+                "mock://bb-s01e06.srt",
+                true,
+                Arc::clone(&cancel),
+                &cache_dir,
+                |p| events.push(p),
+            )
+            .await
+            .expect("progressive translation succeeds");
+
+            // Batch 0 (15 cues) -> partial progress, then Batch 1 (17 cues) -> final 100%
+            assert_eq!(events.len(), 2);
+            assert!(events[0].is_partial);
+            assert_eq!(events[0].translated_cues, 15);
+            assert_eq!(events[0].total_cues, 32);
+            assert!(events[0].vtt_path.is_file());
+
+            assert!(!final_res.is_partial);
+            assert!(!final_res.from_cache);
+            assert_eq!(final_res.percent, 100);
+            assert_eq!(final_res.job_id, 42);
+            assert!(final_res.vtt_path.is_file());
+            assert!(final_res.dual_vtt_path.as_ref().unwrap().is_file());
+
+            // 3 HTTP calls: Batch 0 + targeted retry for missing ID 15 + Batch 1!
+            assert_eq!(call_count.load(Ordering::SeqCst), 3);
+
+            let final_vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
+            assert!(final_vtt.contains("<i>Türkçe 3</i>"), "must preserve <i> tags");
+            assert!(
+                final_vtt.contains("Türkçe satır 15"),
+                "missing ID 15 must be recovered by targeted retry"
+            );
+            assert!(final_vtt.contains("Türkçe satır 32"));
+
+            // Cache hit returns immediately with 0 extra HTTP requests!
+            let calls_before_cache = call_count.load(Ordering::SeqCst);
+            let cached_res = translate_cues_with_ai_progressive_in_dir(
+                &http,
+                &cfg,
+                43,
+                &cues_en,
+                &media_ctx,
+                "mock://bb-s01e06.srt",
+                true,
+                Arc::clone(&cancel),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("cache hit");
+            assert!(cached_res.from_cache);
+            assert_eq!(call_count.load(Ordering::SeqCst), calls_before_cache);
+
+            // Cancellation aborts cleanly via AtomicBool
+            let pre_cancelled = Arc::new(AtomicBool::new(true));
+            let err = translate_cues_with_ai_progressive_in_dir(
+                &http,
+                &cfg,
+                44,
+                &cues_en,
+                &media_ctx,
+                "mock://uncached.srt",
+                false,
+                pre_cancelled,
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_cancelled());
+
+            server_handle.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    #[test]
+    fn mock_http_ollama_auto_detection_and_gemini_adapter_and_not_configured() {
+        crate::tokio_runtime().block_on(async {
+            // 1. Mock local Ollama server (`/api/tags` + `/api/chat`)
+            let (ollama_url, ollama_srv) = spawn_mock_http_server(|path, _hdrs, body| {
+                if path == "/api/tags" {
+                    return (
+                        200,
+                        json!({
+                            "models": [
+                                { "name": "nomic-embed-text:latest" },
+                                { "name": "llama3.1:8b" },
+                                { "name": "qwen2.5:14b" }
+                            ]
+                        })
+                        .to_string(),
+                    );
+                }
+                if path == "/api/chat" {
+                    let req: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(req["model"].as_str(), Some("qwen2.5:14b"));
+                    assert_eq!(req["format"].as_str(), Some("json"));
+                    return (
+                        200,
+                        json!({
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"items\":[{\"id\":1,\"tr\":\"Karanlık çökmeden gitmeliyiz.\"}]}"
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            })
+            .await;
+
+            let http = reqwest::Client::new();
+            let models = detect_ollama_models(&http, &ollama_url)
+                .await
+                .expect("detect ollama models");
+            assert_eq!(models.len(), 3);
+            assert_eq!(
+                pick_best_ollama_model(&models).as_deref(),
+                Some("qwen2.5:14b")
+            );
+
+            // Auto mode resolves mock Ollama and prefers qwen2.5:14b
+            let auto_backend = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                &http,
+                &ollama_url,
+                "",
+                "",
+                |_| None,
+            )
+            .await
+            .expect("Auto resolves local Ollama");
+            assert_eq!(auto_backend.provider, AiSubtitleProvider::Ollama);
+            assert_eq!(auto_backend.model, "qwen2.5:14b");
+
+            // End-to-end Ollama health check
+            let ollama_cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Ollama,
+                base_url: ollama_url.clone(),
+                ..Default::default()
+            };
+            let health = test_ai_connection(&http, &ollama_cfg)
+                .await
+                .expect("Ollama health check");
+            assert_eq!(health.model, "qwen2.5:14b");
+            assert_eq!(health.sample_translation, "Karanlık çökmeden gitmeliyiz.");
+
+            // 2. Mock Gemini server (`/models/gemini-2.5-flash:generateContent`)
+            let (gemini_url, gemini_srv) = spawn_mock_http_server(|path, hdrs, body| {
+                assert!(
+                    path.ends_with("/models/gemini-2.5-flash:generateContent"),
+                    "unexpected Gemini path: {path}"
+                );
+                assert!(
+                    hdrs.to_ascii_lowercase()
+                        .contains("x-goog-api-key: aiza-mock-gemini-key"),
+                    "missing x-goog-api-key header"
+                );
+                let req: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    req["generationConfig"]["responseMimeType"].as_str(),
+                    Some("application/json")
+                );
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": "{\"items\":[{\"id\":1,\"tr\":\"Hava kararmadan çıkmamız lazım.\"}]}"
+                                }]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                )
+            })
+            .await;
+
+            let gemini_cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Gemini,
+                api_key: "AIza-mock-gemini-key".into(),
+                base_url: gemini_url.clone(),
+                model: "gemini-2.5-flash".into(),
+                ..Default::default()
+            };
+            let gemini_health = test_ai_connection(&http, &gemini_cfg)
+                .await
+                .expect("Gemini health check");
+            assert_eq!(gemini_health.provider_label, "Google Gemini");
+            assert_eq!(
+                gemini_health.sample_translation,
+                "Hava kararmadan çıkmamız lazım."
+            );
+
+            // 3. NotConfigured error when no local server, no key, and no env vars exist
+            let err = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                &http,
+                "",
+                "",
+                "",
+                |_| None,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_not_configured());
+            assert!(err.user_message_tr().contains("yapılandırılmadı"));
+
+            ollama_srv.abort();
+            gemini_srv.abort();
+        });
+    }
+
+    #[test]
+    fn unpacks_stored_zip_and_fixed_deflate_gzip_subtitles() {
+        // Minimal valid GZIP with stored RFC 1951 block containing SRT subtitle text
+        let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello from gzip.\n";
+        let len = srt.len() as u16;
+        let mut gz = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF];
+        gz.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        gz.extend_from_slice(&len.to_le_bytes());
+        gz.extend_from_slice(&(!len).to_le_bytes());
+        gz.extend_from_slice(srt);
+        gz.extend_from_slice(&[0u8; 8]); // trailer
+
+        let unpacked = unpack_subtitle_archive_bytes(&gz).expect("gunzip stored block");
+        assert_eq!(unpacked, srt);
+
+        // Minimal valid ZIP (method 0 stored) containing `movie.srt`
+        let fname = b"movie.srt";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+        zip.extend_from_slice(&0u32.to_le_bytes()); // time/date
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+        zip.extend_from_slice(&(srt.len() as u32).to_le_bytes()); // comp size
+        zip.extend_from_slice(&(srt.len() as u32).to_le_bytes()); // uncomp size
+        zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(fname);
+        zip.extend_from_slice(srt);
+
+        let unpacked_zip = unpack_subtitle_archive_bytes(&zip).expect("unzip stored srt");
+        assert_eq!(unpacked_zip, srt);
+    }
+
+    #[test]
+    fn mock_http_openrouter_400_response_format_fallback_and_429_retry() {
+        crate::tokio_runtime().block_on(async {
+            let step = Arc::new(AtomicUsize::new(0));
+            let step_srv = Arc::clone(&step);
+
+            let (base_url, srv) = spawn_mock_http_server(move |path, hdrs, body| {
+                assert!(path.ends_with("/chat/completions"));
+                let hdrs_low = hdrs.to_ascii_lowercase();
+                assert!(
+                    hdrs_low.contains("http-referer:") && hdrs_low.contains("x-title: aetherplayer gpui"),
+                    "OpenRouter must send HTTP-Referer and X-Title headers"
+                );
+                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                let req: Value = serde_json::from_str(&body).unwrap();
+                match n {
+                    // Attempt 0: reject response_format with HTTP 400
+                    0 => {
+                        assert!(req.get("response_format").is_some());
+                        (
+                            400,
+                            json!({"error":{"message":"response_format json_object not supported"}})
+                                .to_string(),
+                        )
+                    }
+                    // Attempt 1 (immediate retry without response_format): return transient 429
+                    1 => {
+                        assert!(req.get("response_format").is_none());
+                        (429, json!({"error":{"message":"rate limit"}}).to_string())
+                    }
+                    // Attempt 2 (backoff retry -> tries with response_format -> 400 -> retry without -> 200)
+                    2 => (
+                        400,
+                        json!({"error":{"message":"still no json_object"}}).to_string(),
+                    ),
+                    _ => {
+                        assert!(req.get("response_format").is_none());
+                        (
+                            200,
+                            json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": "{\"items\":[{\"id\":1,\"tr\":\"Karanlık çökmeden yola çıkmalıyız.\"}]}"
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            })
+            .await;
+
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::OpenRouter,
+                api_key: "sk-or-v1-mock".into(),
+                base_url: format!("{base_url}/v1"),
+                model: "google/gemma-4-31b-it:free".into(),
+                ..Default::default()
+            };
+            let http = reqwest::Client::new();
+            let health = test_ai_connection(&http, &cfg)
+                .await
+                .expect("OpenRouter 400+429 recovery succeeds");
+            assert_eq!(health.provider_label, "OpenRouter");
+            assert_eq!(
+                health.sample_translation,
+                "Karanlık çökmeden yola çıkmalıyız."
+            );
+            assert!(step.load(Ordering::SeqCst) >= 4);
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_auto_detection_lmstudio_key_prefix_and_env_priority() {
+        crate::tokio_runtime().block_on(async {
+            // Mock LM Studio server at /v1/models
+            let (lm_url, lm_srv) = spawn_mock_http_server(|path, _, _| {
+                if path == "/v1/models" {
+                    return (
+                        200,
+                        json!({ "data": [{ "id": "qwen2.5-14b-instruct" }] }).to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            })
+            .await;
+
+            let http = reqwest::Client::new();
+
+            // 1. Auto detects LM Studio when Ollama unavailable
+            let lm = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                &http,
+                "",
+                &lm_url,
+                "",
+                |_| None,
+            )
+            .await
+            .expect("Auto resolves LM Studio");
+            assert_eq!(lm.provider, AiSubtitleProvider::OpenAiCompatible);
+            assert_eq!(lm.provider_label, "LM Studio (Yerel)");
+            assert_eq!(lm.model, "qwen2.5-14b-instruct");
+
+            // 2. Prefix inference on cfg.api_key
+            for (key, expected_provider) in [
+                ("AIzaSyTest", AiSubtitleProvider::Gemini),
+                ("gsk_test123", AiSubtitleProvider::Groq),
+                ("sk-or-v1-test", AiSubtitleProvider::OpenRouter),
+                ("sk-proj-test", AiSubtitleProvider::OpenAiCompatible),
+            ] {
+                let cfg = AiSubtitleConfig {
+                    provider: AiSubtitleProvider::Auto,
+                    api_key: key.into(),
+                    ..Default::default()
+                };
+                let b = resolve_active_backend_with_probes(&cfg, &http, "", "", "", |_| None)
+                    .await
+                    .expect("prefix resolution");
+                assert_eq!(b.provider, expected_provider);
+            }
+
+            // 3. Env var priority: GEMINI > GROQ > OPENROUTER > OPENAI > DEEPSEEK
+            let b_gem = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                &http,
+                "",
+                "",
+                "",
+                |name| match name {
+                    "GEMINI_API_KEY" => Some("AIzaEnv".into()),
+                    "GROQ_API_KEY" => Some("gsk_env".into()),
+                    _ => None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(b_gem.provider, AiSubtitleProvider::Gemini);
+
+            let b_ds = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                &http,
+                "",
+                "",
+                "",
+                |name| {
+                    if name == "DEEPSEEK_API_KEY" {
+                        Some("sk-ds".into())
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(b_ds.provider, AiSubtitleProvider::OpenAiCompatible);
+            assert_eq!(b_ds.provider_label, "DeepSeek");
+            assert_eq!(b_ds.model, "deepseek-chat");
+
+            lm_srv.abort();
+        });
+    }
+
+    #[test]
+    fn mock_http_download_and_parse_subtitle_cues_over_http() {
+        crate::tokio_runtime().block_on(async {
+            let (base_url, srv) = spawn_mock_http_server(|path, _, _| {
+                if path == "/sub.srt" {
+                    return (
+                        200,
+                        "1\r\n00:00:01,000 --> 00:00:03,500\r\nWe need to leave.\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,250\r\n<i>Right now!</i>\r\n".to_string(),
+                    );
+                }
+                (404, "not found".to_string())
+            })
+            .await;
+
+            let http = ai_subtitle_pooled_client();
+            let cues = download_and_parse_subtitle_cues(http, &format!("{base_url}/sub.srt"))
+                .await
+                .expect("download & parse SRT");
+            assert_eq!(cues.len(), 2);
+            assert_eq!(cues[0].text, "We need to leave.");
+            assert_eq!(cues[1].text, "<i>Right now!</i>");
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn pooled_client_returns_singleton_instance() {
+        let c1 = ai_subtitle_pooled_client();
+        let c2 = ai_subtitle_pooled_client();
+        assert!(std::ptr::eq(c1, c2));
+    }
+
+    #[test]
+    fn live_ffmpeg_extracts_embedded_mkv_subtitle_cues_when_available() {
+        let Some(ffmpeg) = discover_ffmpeg_path() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-ffmpeg-sub-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let srt_path = dir.join("en.srt");
+        let mkv_path = dir.join("sample.mkv");
+
+        fs::write(
+            &srt_path,
+            "1\n00:00:00,200 --> 00:00:01,500\nWe need to leave before dark.\n\n2\n00:00:01,600 --> 00:00:02,800\nStay quiet and follow me.\n",
+        )
+        .unwrap();
+
+        let mut mux = Command::new(&ffmpeg);
+        mux.args([
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x90:d=3:r=5",
+            "-i",
+        ])
+        .arg(&srt_path)
+        .args([
+            "-c:v",
+            "mpeg4",
+            "-c:s",
+            "srt",
+            "-metadata:s:s:0",
+            "language=eng",
+        ])
+        .arg(&mkv_path);
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            mux.creation_flags(0x0800_0000);
+        }
+
+        let status = mux.status().expect("spawn ffmpeg mux");
+        assert!(status.success(), "ffmpeg mux sample.mkv failed");
+
+        crate::tokio_runtime().block_on(async {
+            let mkv_str = mkv_path.to_string_lossy().to_string();
+            let cues = extract_embedded_subtitle_cues(&ffmpeg, &mkv_str, None, 0)
+                .await
+                .expect("extract embedded subtitle by rel index");
+            assert_eq!(cues.len(), 2);
+            assert_eq!(cues[0].text, "We need to leave before dark.");
+            assert_eq!(cues[1].text, "Stay quiet and follow me.");
+
+            let cues_by_ff = extract_embedded_subtitle_cues(&ffmpeg, &mkv_str, Some(1), 0)
+                .await
+                .expect("extract embedded subtitle by ff_index=1");
+            assert_eq!(cues_by_ff.len(), 2);
+            assert_eq!(cues_by_ff[0].text, "We need to leave before dark.");
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,33 @@
+# Build outputs & compiled binaries
+/target/
+**/*.rs.bk
+*.exe
+*.dll
+*.pdb
+*.lib
+*.res
+
+# Local toolchain wrapper & precompiled local shaders
+/.cargo/
+
+# Local user data, credentials, caches & runtime artifacts
+.env
+.env.*
+session.json
+config.json
+library.json
+tr_cache.json
+reviews_cache.json
+catalog_cache.json
+/ai-subs/
+*.log
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
