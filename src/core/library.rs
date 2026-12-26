@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::api::stremio::{
@@ -13,9 +14,153 @@ use crate::api::stremio::{
 };
 use crate::core::config::{app_data_dir, AppConfig};
 
+/// Maximum number of daily rolling JSON snapshots retained in `Documents\AetherPlayer\snapshots`.
+pub const MAX_PORTABLE_SNAPSHOTS: usize = 14;
+
 /// Returns `%APPDATA%\aether-gpui\library.json`.
 pub fn library_file_path() -> PathBuf {
     app_data_dir().join("library.json")
+}
+
+/// Returns `%APPDATA%\aether-gpui\library.bak.json`.
+pub fn library_backup_file_path() -> PathBuf {
+    app_data_dir().join("library.bak.json")
+}
+
+/// Returns the user-visible portable backup folder (`Documents\AetherPlayer`),
+/// falling back to `app_data_dir().join("AetherPlayer")` if Documents is unavailable.
+pub fn portable_backup_dir() -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(app_data_dir)
+        .join("AetherPlayer")
+}
+
+/// Returns `Documents\AetherPlayer\aether-backup-latest.json`.
+pub fn portable_latest_backup_path() -> PathBuf {
+    portable_backup_dir().join("aether-backup-latest.json")
+}
+
+/// Returns `Documents\AetherPlayer\snapshots`.
+pub fn portable_snapshots_dir() -> PathBuf {
+    portable_backup_dir().join("snapshots")
+}
+
+/// Returns `Documents\AetherPlayer\aether-library-export.csv`.
+pub fn portable_csv_export_path() -> PathBuf {
+    portable_backup_dir().join("aether-library-export.csv")
+}
+
+fn sibling_tmp_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    let tmp_path = sibling_tmp_path(path);
+    {
+        let mut file = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush temp file {}", tmp_path.display()))?;
+    }
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        if let Err(copy_err) = fs::copy(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(anyhow!(
+                "failed to atomically replace {} (rename: {rename_err}; copy: {copy_err})",
+                path.display()
+            ));
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
+fn is_daily_snapshot_filename(name: &str) -> bool {
+    name.starts_with("aether-backup-")
+        && name.ends_with(".json")
+        && name != "aether-backup-latest.json"
+}
+
+fn resolve_snapshots_dir(dir: &Path) -> PathBuf {
+    let nested = dir.join("snapshots");
+    if nested.is_dir() {
+        nested
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+fn list_portable_snapshots_ascending(dir: &Path) -> Vec<PathBuf> {
+    let target = resolve_snapshots_dir(dir);
+    let Ok(rd) = fs::read_dir(&target) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_daily_snapshot_filename(&name) {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    snaps.sort_by(|a, b| a.0.cmp(&b.0));
+    snaps.into_iter().map(|(_, p)| p).collect()
+}
+
+fn parse_library_store_str(raw: &str, allow_backup_wrapper: bool) -> Option<LibraryStore> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    if allow_backup_wrapper && obj.contains_key("library") {
+        if let Ok(backup) = import_backup_json(raw) {
+            return Some(backup.library);
+        }
+    }
+    if !obj.contains_key("entries") {
+        return None;
+    }
+    let mut store: LibraryStore = serde_json::from_value(val).ok()?;
+    if store.collections.is_empty() {
+        store.collections = default_collections();
+    }
+    Some(store)
+}
+
+fn watch_status_richness(status: Option<WatchStatus>) -> u8 {
+    match status {
+        Some(WatchStatus::Completed) => 4,
+        Some(WatchStatus::Watching) => 3,
+        Some(WatchStatus::Planned) => 2,
+        Some(WatchStatus::Dropped) => 1,
+        None => 0,
+    }
+}
+
+fn csv_escape_field(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
 }
 
 // ============================================================================
@@ -568,7 +713,50 @@ impl Default for LibraryStore {
 
 impl LibraryStore {
     pub fn load() -> Self {
-        Self::load_from(&library_file_path())
+        let primary = library_file_path();
+        let mut fallbacks = vec![library_backup_file_path(), portable_latest_backup_path()];
+        let mut newest_snapshots = list_portable_snapshots_ascending(&portable_snapshots_dir());
+        newest_snapshots.reverse();
+        fallbacks.extend(newest_snapshots);
+
+        let (store, recovered_from) = Self::load_with_fallbacks(&primary, &fallbacks);
+        if recovered_from.is_some() && !store.entries.is_empty() {
+            let _ = store.save_atomic_to(&primary, None);
+        }
+        store
+    }
+
+    /// Loads the library from `primary` when valid, or transparently self-heals from the first
+    /// valid fallback in `fallbacks` (supporting both raw `LibraryStore` JSON such as
+    /// `library.bak.json` and redacted `AetherBackup` files such as `aether-backup-latest.json`
+    /// and rolling daily snapshots).
+    pub fn load_with_fallbacks(primary: &Path, fallbacks: &[PathBuf]) -> (Self, Option<PathBuf>) {
+        if let Ok(raw) = fs::read_to_string(primary) {
+            if let Some(store) = parse_library_store_str(&raw, false) {
+                return (store, None);
+            }
+        }
+
+        let mut empty_fallback: Option<(Self, PathBuf)> = None;
+        for fb in fallbacks {
+            let Ok(raw) = fs::read_to_string(fb) else {
+                continue;
+            };
+            let Some(store) = parse_library_store_str(&raw, true) else {
+                continue;
+            };
+            if !store.entries.is_empty() {
+                return (store, Some(fb.clone()));
+            }
+            if empty_fallback.is_none() {
+                empty_fallback = Some((store, fb.clone()));
+            }
+        }
+
+        if let Some((store, fb)) = empty_fallback {
+            return (store, Some(fb));
+        }
+        (Self::default(), None)
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -587,18 +775,195 @@ impl LibraryStore {
     }
 
     pub fn save(&self) -> Result<()> {
-        self.save_to(&library_file_path())
+        self.save_atomic_to(&library_file_path(), Some(&library_backup_file_path()))
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.save_atomic_to(path, None)
+    }
+
+    /// Crash-safe atomic JSON persistence with optional `.bak` rotation:
+    /// 1. Serializes JSON.
+    /// 2. Writes and `sync_all()`s `<path>.tmp`.
+    /// 3. If `backup_path` is `Some(bak)` and `path` exists as valid non-empty `LibraryStore`
+    ///    JSON, atomically copies `path` -> `bak` (protecting a non-empty `bak` from being
+    ///    overwritten by corrupt or empty files).
+    /// 4. Atomically renames `<path>.tmp` -> `path` (copy + remove fallback on Windows).
+    pub fn save_atomic_to(&self, path: &Path, backup_path: Option<&Path>) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create library dir {}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create library dir {}", parent.display())
+                })?;
+            }
         }
+
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)
-            .with_context(|| format!("failed to write library {}", path.display()))?;
+        let tmp_path = sibling_tmp_path(path);
+        {
+            let mut file = fs::File::create(&tmp_path)
+                .with_context(|| format!("failed to create temp library {}", tmp_path.display()))?;
+            file.write_all(json.as_bytes())
+                .with_context(|| format!("failed to write temp library {}", tmp_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("failed to sync temp library {}", tmp_path.display()))?;
+        }
+
+        if let Some(bak) = backup_path {
+            if path.is_file() {
+                if let Ok(existing_raw) = fs::read_to_string(path) {
+                    if let Some(existing_store) = parse_library_store_str(&existing_raw, false) {
+                        let bak_has_entries = fs::read_to_string(bak)
+                            .ok()
+                            .and_then(|s| parse_library_store_str(&s, false))
+                            .map(|b| !b.entries.is_empty())
+                            .unwrap_or(false);
+                        if !existing_store.entries.is_empty() || !bak_has_entries {
+                            let _ = write_bytes_atomic(bak, existing_raw.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Err(rename_err) = fs::rename(&tmp_path, path) {
+            if let Err(copy_err) = fs::copy(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(anyhow!(
+                    "failed to write library {} (rename: {rename_err}; copy: {copy_err})",
+                    path.display()
+                ));
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+
         Ok(())
+    }
+
+    /// Non-destructively merges an incoming backup `LibraryStore` into `self`:
+    /// - Unions custom `LibraryCollection` entries (deduplicated by `id`).
+    /// - Inserts missing entries cleanly without deleting existing local entries.
+    /// - For colliding entries, retains newer timestamps, maximum watch counters/progress,
+    ///   logical OR of watched/favorite/library flags, existing or incoming rating, union of
+    ///   collections, and the richest `WatchStatus` (`Completed` > `Watching` > `Planned`).
+    /// Returns the total number of entries added or merged from `incoming`.
+    pub fn merge_from_backup(&mut self, incoming: LibraryStore) -> usize {
+        for col in incoming.collections {
+            if !self.collections.iter().any(|c| c.id == col.id) {
+                self.collections.push(col);
+            }
+        }
+
+        let mut merged_count = 0usize;
+        for (raw_key, mut inc) in incoming.entries {
+            let id = {
+                let norm = normalize_media_id(&inc.id);
+                if norm.is_empty() {
+                    normalize_media_id(&raw_key)
+                } else {
+                    norm
+                }
+            };
+            if id.is_empty() {
+                continue;
+            }
+            inc.id = id.clone();
+
+            if let Some(existing) = self.entries.get_mut(&id) {
+                let inc_newer = inc.updated_at > existing.updated_at
+                    || inc.effective_last_watched() > existing.effective_last_watched();
+
+                existing.updated_at = existing.updated_at.max(inc.updated_at);
+                existing.added_at = existing.added_at.min(inc.added_at);
+                existing.last_watched_at = match (existing.last_watched_at, inc.last_watched_at) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+
+                if inc.resume_position_sec.is_finite() {
+                    existing.resume_position_sec =
+                        existing.resume_position_sec.max(inc.resume_position_sec);
+                }
+                if inc.duration_sec.is_finite() {
+                    existing.duration_sec = existing.duration_sec.max(inc.duration_sec);
+                }
+                existing.times_watched = existing.times_watched.max(inc.times_watched);
+                existing.time_watched_ms = existing.time_watched_ms.max(inc.time_watched_ms);
+                existing.overall_time_watched_ms = existing
+                    .overall_time_watched_ms
+                    .max(inc.overall_time_watched_ms);
+
+                existing.flagged_watched |= inc.flagged_watched;
+                existing.favorite |= inc.favorite;
+                existing.in_stremio_library |= inc.in_stremio_library;
+                existing.stremio_temp =
+                    !existing.in_stremio_library && (existing.stremio_temp || inc.stremio_temp);
+                existing.synced_from_stremio |= inc.synced_from_stremio;
+
+                if existing.rating.is_none() {
+                    existing.rating = inc.rating;
+                }
+
+                for cid in inc.collections {
+                    if !existing.collections.iter().any(|c| c == &cid) {
+                        existing.collections.push(cid);
+                    }
+                }
+
+                if watch_status_richness(inc.status) > watch_status_richness(existing.status) {
+                    existing.status = inc.status;
+                }
+
+                let cur_ep = match (existing.last_season, existing.last_episode_num) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+                let inc_ep = match (inc.last_season, inc.last_episode_num) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+                if inc_ep.is_some() && (cur_ep.is_none() || inc_newer || inc_ep > cur_ep) {
+                    existing.last_season = inc.last_season;
+                    existing.last_episode_num = inc.last_episode_num;
+                    existing.last_episode = inc.last_episode.or_else(|| {
+                        format_episode_tag(existing.last_season, existing.last_episode_num)
+                    });
+                    if inc.stremio_video_id.is_some() {
+                        existing.stremio_video_id = inc.stremio_video_id;
+                    }
+                } else if existing.stremio_video_id.is_none() && inc.stremio_video_id.is_some() {
+                    existing.stremio_video_id = inc.stremio_video_id;
+                }
+
+                if existing.title.trim().is_empty() || existing.title == existing.id {
+                    if !inc.title.trim().is_empty() {
+                        existing.title = inc.title;
+                    }
+                }
+                apply_missing_metadata(
+                    existing,
+                    &inc.genres,
+                    inc.runtime_min,
+                    inc.year.as_deref(),
+                    inc.imdb_rating.as_deref(),
+                    inc.poster.as_deref(),
+                    inc.background.as_deref(),
+                );
+                if existing.stremio_watched_bitfield.is_none()
+                    && inc.stremio_watched_bitfield.is_some()
+                {
+                    existing.stremio_watched_bitfield = inc.stremio_watched_bitfield;
+                }
+                if existing.stremio_poster_shape.is_none() && inc.stremio_poster_shape.is_some() {
+                    existing.stremio_poster_shape = inc.stremio_poster_shape;
+                }
+            } else {
+                self.entries.insert(id, inc);
+            }
+            merged_count += 1;
+        }
+
+        merged_count
     }
 
     pub fn get(&self, raw_id: &str) -> Option<&LibraryEntry> {
@@ -1721,18 +2086,124 @@ pub fn export_backup_to_file(
     config: &AppConfig,
     library: &LibraryStore,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let json = export_backup_json(config, library)?;
-    fs::write(path, json)?;
-    Ok(())
+    write_bytes_atomic(path, json.as_bytes())
 }
 
 pub fn import_backup_from_file(path: &Path) -> Result<AetherBackup> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read backup file {}", path.display()))?;
     import_backup_json(&raw)
+}
+
+/// Writes a redacted portable JSON backup atomically to `dir/aether-backup-latest.json`
+/// and maintains up to 14 daily rolling snapshots in `dir/snapshots/aether-backup-YYYY-MM-DD.json`.
+pub fn mirror_portable_backup_to_dir(
+    dir: &Path,
+    config: &AppConfig,
+    library: &LibraryStore,
+) -> Result<PathBuf> {
+    let json = export_backup_json(config, library)?;
+    let latest_path = dir.join("aether-backup-latest.json");
+    write_bytes_atomic(&latest_path, json.as_bytes())?;
+
+    let snap_dir = dir.join("snapshots");
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today_path = snap_dir.join(format!("aether-backup-{today}.json"));
+    write_bytes_atomic(&today_path, json.as_bytes())?;
+
+    let mut snaps = list_portable_snapshots_ascending(&snap_dir);
+    while snaps.len() > MAX_PORTABLE_SNAPSHOTS {
+        let oldest = snaps.remove(0);
+        let _ = fs::remove_file(oldest);
+    }
+
+    Ok(latest_path)
+}
+
+/// Mirrors the redacted portable backup + rolling 14-day snapshots into `Documents\AetherPlayer`.
+pub fn mirror_portable_backup(config: &AppConfig, library: &LibraryStore) -> Result<PathBuf> {
+    mirror_portable_backup_to_dir(&portable_backup_dir(), config, library)
+}
+
+/// Counts daily rolling snapshots inside `dir` (accepting either the portable root directory
+/// containing `snapshots/` or the `snapshots/` directory itself).
+pub fn count_portable_snapshots(dir: &Path) -> usize {
+    list_portable_snapshots_ascending(dir).len()
+}
+
+/// Exports the library to an Excel / Google Sheets / Trakt / Letterboxd friendly UTF-8 BOM
+/// RFC-4180 CSV sorted by `effective_last_watched` descending.
+pub fn export_library_csv(library: &LibraryStore) -> String {
+    let col_names: HashMap<&str, &str> = library
+        .collections
+        .iter()
+        .map(|c| (c.id.as_str(), c.name.as_str()))
+        .collect();
+
+    let mut entries: Vec<&LibraryEntry> = library.entries.values().collect();
+    entries.sort_by(|a, b| {
+        b.effective_last_watched()
+            .cmp(&a.effective_last_watched())
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut out = String::with_capacity(entries.len() * 128 + 128);
+    out.push('\u{FEFF}');
+    out.push_str(
+        "imdb_id,title,media_type,year,status,rating,favorite,season,episode,progress_pct,last_watched,collections\n",
+    );
+
+    for entry in entries {
+        let status = match entry.status {
+            Some(WatchStatus::Watching) => "watching",
+            Some(WatchStatus::Completed) => "completed",
+            Some(WatchStatus::Planned) => "planned",
+            Some(WatchStatus::Dropped) => "dropped",
+            None => "",
+        };
+        let rating = entry.rating.map(|r| r.to_string()).unwrap_or_default();
+        let favorite = if entry.favorite { "true" } else { "false" };
+        let season = entry.last_season.map(|s| s.to_string()).unwrap_or_default();
+        let episode = entry
+            .last_episode_num
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        let progress_pct = format!("{}", (entry.progress_ratio() * 100.0).round() as u32);
+        let last_watched = entry.effective_last_watched().to_rfc3339();
+        let collections_joined = entry
+            .collections
+            .iter()
+            .map(|cid| col_names.get(cid.as_str()).copied().unwrap_or(cid.as_str()))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let fields = [
+            csv_escape_field(&entry.id),
+            csv_escape_field(&entry.title),
+            csv_escape_field(&entry.media_type),
+            csv_escape_field(entry.year.as_deref().unwrap_or("")),
+            csv_escape_field(status),
+            csv_escape_field(&rating),
+            csv_escape_field(favorite),
+            csv_escape_field(&season),
+            csv_escape_field(&episode),
+            csv_escape_field(&progress_pct),
+            csv_escape_field(&last_watched),
+            csv_escape_field(&collections_joined),
+        ];
+        out.push_str(&fields.join(","));
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Atomically writes the open-format UTF-8 BOM CSV export to `path`.
+pub fn export_library_csv_to_file(path: &Path, library: &LibraryStore) -> Result<()> {
+    let csv = export_library_csv(library);
+    write_bytes_atomic(path, csv.as_bytes())
 }
 
 #[cfg(test)]
@@ -2362,5 +2833,313 @@ mod tests {
         assert_eq!(imported.config.ai_sub.provider, AiSubtitleProvider::Gemini);
         assert_eq!(imported.config.ai_sub.model, "gemini-2.5-flash");
         assert_eq!(imported.config.ai_sub.tone, AiSubtitleTone::NaturalCinema);
+    }
+
+    #[test]
+    fn atomic_save_rotates_bak_and_protects_against_corrupt_primary() {
+        let dir = std::env::temp_dir().join(format!("aether-gpui-bak-test-{}", uuid::Uuid::new_v4()));
+        let primary = dir.join("library.json");
+        let bak = dir.join("library.bak.json");
+
+        // Save 1: creates primary (no bak yet)
+        let mut store1 = LibraryStore::default();
+        store1.set_status(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            Some("2024".into()),
+            Some("8.5".into()),
+            Some(WatchStatus::Completed),
+        );
+        store1.save_atomic_to(&primary, Some(&bak)).unwrap();
+        assert!(primary.is_file());
+        assert!(!bak.exists());
+        assert!(!sibling_tmp_path(&primary).exists());
+
+        // Save 2: rotates store1 -> bak, writes store2 -> primary
+        let mut store2 = store1.clone();
+        store2.set_status(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            None,
+            Some("2022".into()),
+            Some("8.7".into()),
+            Some(WatchStatus::Watching),
+        );
+        store2.save_atomic_to(&primary, Some(&bak)).unwrap();
+        assert!(bak.is_file());
+        assert_eq!(LibraryStore::load_from(&primary).entries.len(), 2);
+        assert_eq!(LibraryStore::load_from(&bak).entries.len(), 1);
+        assert!(LibraryStore::load_from(&bak).get("tt15239678").is_some());
+
+        // Corrupt primary, then verify load_with_fallbacks auto-recovers from bak
+        fs::write(&primary, "{corrupted json truncated").unwrap();
+        let (recovered, used_fb) =
+            LibraryStore::load_with_fallbacks(&primary, std::slice::from_ref(&bak));
+        assert_eq!(used_fb.as_deref(), Some(bak.as_path()));
+        assert_eq!(recovered.entries.len(), 1);
+        assert!(recovered.get("tt15239678").is_some());
+
+        // Saving while primary is corrupt must NOT overwrite valid bak with corrupt data
+        let mut store3 = store2.clone();
+        store3.set_rating("tt11280740", "series", "Severance", Some(9));
+        store3.save_atomic_to(&primary, Some(&bak)).unwrap();
+        assert_eq!(LibraryStore::load_from(&bak).entries.len(), 1);
+        assert_eq!(LibraryStore::load_from(&primary).entries.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wiped_appdata_recovers_from_portable_aether_backup_and_prunes_14_snapshots() {
+        use crate::core::config::{AiSubtitleConfig, AiSubtitleProvider};
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-gpui-portable-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let appdata_primary = dir.join("appdata").join("library.json");
+        let appdata_bak = dir.join("appdata").join("library.bak.json");
+        let portable_dir = dir.join("Documents").join("AetherPlayer");
+        let snaps_dir = portable_dir.join("snapshots");
+        fs::create_dir_all(&snaps_dir).unwrap();
+
+        // Seed 17 older daily snapshots so mirroring today triggers pruning to 14
+        for day in 1..=17u32 {
+            let path = snaps_dir.join(format!("aether-backup-2025-01-{day:02}.json"));
+            fs::write(&path, "{}").unwrap();
+        }
+        assert_eq!(count_portable_snapshots(&portable_dir), 17);
+
+        let mut store = LibraryStore::default();
+        store.set_status(
+            "tt0133093",
+            "movie",
+            "The Matrix",
+            None,
+            None,
+            Some("1999".into()),
+            Some("8.7".into()),
+            Some(WatchStatus::Completed),
+        );
+        let cfg = AppConfig {
+            ai_sub: AiSubtitleConfig {
+                provider: AiSubtitleProvider::Gemini,
+                api_key: "AIzaSecretNeverMirrorToDocs123".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let latest_path = mirror_portable_backup_to_dir(&portable_dir, &cfg, &store).unwrap();
+        assert!(latest_path.is_file());
+        let raw_latest = fs::read_to_string(&latest_path).unwrap();
+        assert!(
+            !raw_latest.contains("AIzaSecretNeverMirrorToDocs123"),
+            "portable mirror must redact API keys"
+        );
+        assert_eq!(
+            count_portable_snapshots(&portable_dir),
+            MAX_PORTABLE_SNAPSHOTS,
+            "daily snapshots must prune oldest files beyond 14"
+        );
+        assert!(
+            !snaps_dir.join("aether-backup-2025-01-01.json").exists(),
+            "oldest snapshot must be pruned"
+        );
+
+        // Simulate wiped AppData (both primary and bak missing) -> recover from portable AetherBackup!
+        let (recovered, used_fb) = LibraryStore::load_with_fallbacks(
+            &appdata_primary,
+            &[appdata_bak, latest_path.clone()],
+        );
+        assert_eq!(used_fb.as_deref(), Some(latest_path.as_path()));
+        assert_eq!(recovered.entries.len(), 1);
+        assert_eq!(
+            recovered.get("tt0133093").unwrap().title,
+            "The Matrix"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_library_csv_bom_rfc4180_and_sorting() {
+        use crate::api::stremio::parse_rfc3339_utc;
+
+        let dir = std::env::temp_dir().join(format!("aether-gpui-csv-test-{}", uuid::Uuid::new_v4()));
+        let csv_path = dir.join("aether-library-export.csv");
+
+        let mut store = LibraryStore::default();
+        let col = store.create_collection("Bilim, \"Kurgu\" Listesi").unwrap();
+
+        store.set_status(
+            "tt15239678",
+            "movie",
+            "Dune, \"Part Two\"",
+            None,
+            None,
+            Some("2024".into()),
+            Some("8.5".into()),
+            Some(WatchStatus::Completed),
+        );
+        store.toggle_favorite("tt15239678", "movie", "Dune, \"Part Two\"", None, None);
+        store.set_rating("tt15239678", "movie", "Dune, \"Part Two\"", Some(10));
+        store.toggle_collection("tt15239678", "movie", "Dune, \"Part Two\"", None, &col.id);
+        let t_old = parse_rfc3339_utc("2026-01-01T10:00:00Z").unwrap();
+        let e1 = store.entries.get_mut("tt15239678").unwrap();
+        e1.resume_position_sec = 950.0;
+        e1.duration_sec = 1000.0;
+        e1.last_watched_at = Some(t_old);
+        e1.updated_at = t_old;
+
+        store.update_playback_progress(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            None,
+            Some(2),
+            Some(4),
+            1200.0,
+            2400.0,
+        );
+        let t_new = parse_rfc3339_utc("2026-02-15T20:00:00Z").unwrap();
+        let e2 = store.entries.get_mut("tt16358384").unwrap();
+        e2.last_watched_at = Some(t_new);
+        e2.updated_at = t_new;
+
+        let csv = export_library_csv(&store);
+        assert!(csv.starts_with('\u{FEFF}'), "CSV must begin with UTF-8 BOM");
+        let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
+        assert_eq!(
+            lines[0],
+            "imdb_id,title,media_type,year,status,rating,favorite,season,episode,progress_pct,last_watched,collections"
+        );
+        assert_eq!(lines.len(), 3);
+        // Newer Tulsa King must come first
+        assert!(lines[1].starts_with("tt16358384,Tulsa King,series,,watching,,false,2,4,50,"));
+        // RFC-4180 quoted title & collection for Dune
+        assert!(lines[2].contains("\"Dune, \"\"Part Two\"\"\""));
+        assert!(lines[2].contains(",movie,2024,completed,10,true,,,95,"));
+        assert!(lines[2].ends_with("\"Bilim, \"\"Kurgu\"\" Listesi\""));
+
+        export_library_csv_to_file(&csv_path, &store).unwrap();
+        let on_disk = fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(on_disk, csv);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_from_backup_is_non_destructive_and_preserves_richest_state() {
+        use crate::api::stremio::parse_rfc3339_utc;
+
+        let t1 = parse_rfc3339_utc("2026-01-05T12:00:00Z").unwrap();
+        let t2 = parse_rfc3339_utc("2026-02-20T18:30:00Z").unwrap();
+
+        let mut local = LibraryStore::default();
+        let local_col = local.create_collection("Yerel Liste").unwrap();
+        local.set_status(
+            "tt1111111",
+            "movie",
+            "Local Only Movie",
+            None,
+            None,
+            Some("2023".into()),
+            None,
+            Some(WatchStatus::Completed),
+        );
+        local.set_status(
+            "tt2222222",
+            "series",
+            "Shared Show",
+            None,
+            None,
+            Some("2022".into()),
+            None,
+            Some(WatchStatus::Planned),
+        );
+        local.set_rating("tt2222222", "series", "Shared Show", Some(8));
+        local.toggle_collection("tt2222222", "series", "Shared Show", None, &local_col.id);
+        {
+            let shared = local.entries.get_mut("tt2222222").unwrap();
+            shared.resume_position_sec = 300.0;
+            shared.times_watched = 1;
+            shared.time_watched_ms = 300_000;
+            shared.overall_time_watched_ms = 300_000;
+            shared.updated_at = t1;
+            shared.last_watched_at = Some(t1);
+        }
+
+        let mut incoming = LibraryStore::default();
+        let inc_col = incoming.create_collection("Yedek Liste").unwrap();
+        incoming.set_status(
+            "tt2222222",
+            "series",
+            "Shared Show",
+            None,
+            None,
+            Some("2022".into()),
+            Some("8.9".into()),
+            Some(WatchStatus::Completed),
+        );
+        incoming.toggle_favorite("tt2222222", "series", "Shared Show", None, None);
+        incoming.set_rating("tt2222222", "series", "Shared Show", Some(10));
+        incoming.toggle_collection("tt2222222", "series", "Shared Show", None, &inc_col.id);
+        {
+            let shared = incoming.entries.get_mut("tt2222222").unwrap();
+            shared.resume_position_sec = 1450.0;
+            shared.times_watched = 2;
+            shared.time_watched_ms = 1_450_000;
+            shared.overall_time_watched_ms = 2_900_000;
+            shared.flagged_watched = true;
+            shared.updated_at = t2;
+            shared.last_watched_at = Some(t2);
+            shared.last_season = Some(2);
+            shared.last_episode_num = Some(6);
+            shared.last_episode = Some("S2 E6".into());
+        }
+        incoming.set_status(
+            "tt3333333",
+            "movie",
+            "Restored From Backup",
+            None,
+            None,
+            Some("2020".into()),
+            None,
+            Some(WatchStatus::Watching),
+        );
+
+        let merged = local.merge_from_backup(incoming);
+        assert_eq!(merged, 2);
+        // Existing local-only movie MUST NOT be deleted
+        assert!(local.get("tt1111111").is_some());
+        // Missing incoming entry added
+        assert!(local.get("tt3333333").is_some());
+        // Collections unioned
+        assert!(local.collections.iter().any(|c| c.id == local_col.id));
+        assert!(local.collections.iter().any(|c| c.id == inc_col.id));
+
+        // Shared entry merged non-destructively
+        let shared = local.get("tt2222222").unwrap();
+        assert_eq!(shared.status, Some(WatchStatus::Completed));
+        assert_eq!(shared.rating, Some(8), "existing local rating must be preserved");
+        assert!(shared.favorite, "favorite flags must OR");
+        assert!(shared.flagged_watched, "flagged_watched must OR");
+        assert!(shared.in_stremio_library);
+        assert_eq!(shared.resume_position_sec, 1450.0);
+        assert_eq!(shared.times_watched, 2);
+        assert_eq!(shared.time_watched_ms, 1_450_000);
+        assert_eq!(shared.overall_time_watched_ms, 2_900_000);
+        assert_eq!(shared.updated_at, t2);
+        assert_eq!(shared.last_watched_at, Some(t2));
+        assert_eq!(shared.last_episode.as_deref(), Some("S2 E6"));
+        assert!(shared.collections.contains(&local_col.id));
+        assert!(shared.collections.contains(&inc_col.id));
     }
 }

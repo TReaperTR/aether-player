@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,9 +33,10 @@ use crate::api::stremio::{
     metahub_background_url, metahub_poster_url, pick_random_recommendation,
     reset_addon_circuit_breaker, search_cinemeta_fast, search_stage2_addons, session_file_path,
     store_stage1_search, AddonHealthResult, AddonStreamFetchReport, CastMember, CatalogCache,
-    DiscoverFilter, DiscoverSort, DiscoverYearRange, EpisodeInfo, HomeCatalogBundle,
-    ImdbSuggestionResult, LinkPollStatus, MetaDetail, MetaSummary, RawAddonStream,
-    SearchPersonHit, StremioClient, StremioLinkCode, StremioSession, CINEMETA_PAGE_SIZE,
+    CloudLibraryPutItem, DiscoverFilter, DiscoverSort, DiscoverYearRange, EpisodeInfo,
+    HomeCatalogBundle, ImdbSuggestionResult, LinkPollStatus, MetaDetail, MetaSummary,
+    RawAddonStream, SearchPersonHit, StremioClient, StremioLinkCode, StremioSession,
+    CINEMETA_PAGE_SIZE,
 };
 use crate::api::trailer::{best_trailer_watch_url, resolve_trailer_stream, ResolvedTrailer};
 use crate::core::ai_subtitles::{
@@ -58,8 +59,10 @@ use crate::core::local_ai::{
     LocalAiDownloadProgress, LocalAiInstallStatus, BUILTIN_LOCAL_AI_ENDPOINT,
 };
 use crate::core::library::{
-    export_backup_to_file, import_backup_from_file, library_file_path, LibraryCounts,
-    LibraryEntry, LibraryFilter, LibraryFilterTab, LibrarySort, LibraryStore, WatchStatus,
+    count_portable_snapshots, export_library_csv_to_file, import_backup_from_file,
+    mirror_portable_backup, portable_backup_dir, portable_csv_export_path,
+    portable_latest_backup_path, LibraryCounts, LibraryEntry, LibraryFilter, LibraryFilterTab,
+    LibrarySort, LibraryStore, WatchStatus,
 };
 use crate::core::stream_ranker::{
     filter_and_sort_streams, rank_streams_with_options, RankedStream, Resolution, StreamFilter,
@@ -1182,6 +1185,7 @@ pub struct AetherApp {
     // Non-Blocking Coalesced Atomic Disk Persistence (0 UI-thread fs::write stalls!)
     library_save_gen: Arc<AtomicU64>,
     library_save_lock: Arc<Mutex<()>>,
+    last_portable_mirror: Arc<Mutex<Option<Instant>>>,
     config_save_gen: Arc<AtomicU64>,
     config_save_lock: Arc<Mutex<()>>,
     session_save_gen: Arc<AtomicU64>,
@@ -1391,6 +1395,11 @@ pub struct AetherApp {
     pub custom_addon_url: String,
     pub addon_install_busy: bool,
     pub backup_status: Option<String>,
+    pub pending_cloud_push_ids: HashSet<String>,
+    pending_cloud_push_items: HashMap<String, CloudLibraryPutItem>,
+    pub cloud_push_busy: bool,
+    pub last_cloud_push_status: Option<String>,
+    pub portable_backup_snapshot_count: usize,
 
     // Command Palette (Ctrl+K)
     pub palette_open: bool,
@@ -1639,6 +1648,7 @@ impl AetherApp {
             cached_filtered_streams: Vec::new(),
             library_save_gen: Arc::new(AtomicU64::new(0)),
             library_save_lock: Arc::new(Mutex::new(())),
+            last_portable_mirror: Arc::new(Mutex::new(None)),
             config_save_gen: Arc::new(AtomicU64::new(0)),
             config_save_lock: Arc::new(Mutex::new(())),
             session_save_gen: Arc::new(AtomicU64::new(0)),
@@ -1831,6 +1841,11 @@ impl AetherApp {
             custom_addon_url: String::new(),
             addon_install_busy: false,
             backup_status: None,
+            pending_cloud_push_ids: HashSet::new(),
+            pending_cloud_push_items: HashMap::new(),
+            cloud_push_busy: false,
+            last_cloud_push_status: None,
+            portable_backup_snapshot_count: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -2297,7 +2312,8 @@ impl AetherApp {
         }
     }
 
-    /// Coalesced non-blocking atomic disk write for `library.json` (marks O(1) caches dirty).
+    /// Coalesced non-blocking atomic disk write for `library.json` (with `.bak` rotation,
+    /// throttled 60s portable mirror to `Documents\AetherPlayer`, and O(1) cache invalidation).
     fn persist_library_async(&mut self) {
         self.mark_library_dirty();
         if self.demo_showcase {
@@ -2305,16 +2321,81 @@ impl AetherApp {
         }
         let gen = self.library_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let snapshot = self.library.clone();
+        let config_snapshot = self.config.clone();
         let gen_arc = self.library_save_gen.clone();
         let lock = self.library_save_lock.clone();
+        let last_mirror = self.last_portable_mirror.clone();
         crate::tokio_handle().spawn_blocking(move || {
             let _guard = lock.lock();
             if gen_arc.load(Ordering::SeqCst) != gen {
                 return;
             }
-            let path = library_file_path();
-            write_atomic_json(&path, |tmp| snapshot.save_to(tmp));
+            let _ = snapshot.save();
+            if !snapshot.entries.is_empty() {
+                let should_mirror = {
+                    let mut guard = last_mirror.lock().unwrap_or_else(|e| e.into_inner());
+                    let due = guard
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if due {
+                        *guard = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_mirror {
+                    let _ = mirror_portable_backup(&config_snapshot, &snapshot);
+                }
+            }
         });
+    }
+
+    /// Synchronous zero-loss shutdown flush (called inside `Drop for AetherApp`):
+    /// 1. Captures active non-trailer playback progress before exit.
+    /// 2. Synchronously saves `library.json` (atomic + `.bak` rotation) and `config.json`.
+    /// 3. Mirrors non-empty library & redacted config to `Documents\AetherPlayer` + daily snapshot.
+    /// Strictly a no-op in `--demo-showcase` mode so demo sessions never write user files.
+    pub fn flush_user_data_sync(&mut self) {
+        if self.demo_showcase {
+            return;
+        }
+        if !self.playing_trailer
+            && self.mpv_state.duration > 30.0
+            && self.mpv_state.time_pos > 2.0
+        {
+            if let Some(meta) = self.now_playing_meta.clone() {
+                let (s, e) = self
+                    .now_playing_episode
+                    .as_ref()
+                    .map(|ep| (Some(ep.season), Some(ep.episode)))
+                    .unwrap_or((None, None));
+                let _ = self.library.update_playback_progress(
+                    &meta.id,
+                    &meta.media_type,
+                    &meta.name,
+                    meta.poster.clone(),
+                    meta.background.clone(),
+                    s,
+                    e,
+                    self.mpv_state.time_pos,
+                    self.mpv_state.duration,
+                );
+            }
+        }
+        self.library_save_gen.fetch_add(1, Ordering::SeqCst);
+        self.config_save_gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let _lib_guard = self.library_save_lock.lock();
+            let _ = self.library.save();
+        }
+        {
+            let _cfg_guard = self.config_save_lock.lock();
+            let _ = self.config.save();
+        }
+        if !self.library.entries.is_empty() {
+            let _ = mirror_portable_backup(&self.config, &self.library);
+        }
     }
 
     /// Coalesced non-blocking atomic disk write for `config.json`.
@@ -4457,7 +4538,7 @@ impl AetherApp {
                     self.mpv_state.duration,
                 ) {
                     self.persist_library_async();
-                    self.push_entry_to_stremio_cloud(&entry, false);
+                    self.push_entry_to_stremio_cloud(&entry, false, cx);
                 }
                 self.last_progress_save = Instant::now();
             }
@@ -4816,6 +4897,7 @@ impl AetherApp {
             }
             if matches!(route, Route::Settings) {
                 self.sync_local_ai_status_silent();
+                self.refresh_portable_backup_stats(cx);
                 if self.settings_tab == SettingsTab::BackupSystem || self.disk_cache_stats.is_none()
                 {
                     self.refresh_disk_cache_stats(cx);
@@ -5244,11 +5326,12 @@ impl AetherApp {
             Route::Addons if self.health_results.is_empty() => {
                 self.refresh_server_health(cx);
             }
-            Route::Settings
-                if self.settings_tab == SettingsTab::BackupSystem
-                    || self.disk_cache_stats.is_none() =>
-            {
-                self.refresh_disk_cache_stats(cx);
+            Route::Settings => {
+                self.refresh_portable_backup_stats(cx);
+                if self.settings_tab == SettingsTab::BackupSystem || self.disk_cache_stats.is_none()
+                {
+                    self.refresh_disk_cache_stats(cx);
+                }
             }
             _ => {}
         }
@@ -5732,7 +5815,7 @@ impl AetherApp {
         );
         self.persist_library_async();
         if let Some(ref entry) = updated {
-            self.push_entry_to_stremio_cloud(entry, !next_in);
+            self.push_entry_to_stremio_cloud(entry, !next_in, cx);
         }
         let msg = if next_in {
             format!("{} — Kütüphaneme eklendi", meta.name)
@@ -7946,6 +8029,36 @@ impl AetherApp {
         stop_playback: bool,
         cx: &mut Context<Self>,
     ) {
+        // Flush live playback progress BEFORE stopping libmpv so mid-episode exits never lose position
+        if !self.demo_showcase
+            && !self.playing_trailer
+            && self.mpv_state.duration > 30.0
+            && self.mpv_state.time_pos > 2.0
+        {
+            if let Some(meta) = self.now_playing_meta.clone() {
+                let (s, e) = self
+                    .now_playing_episode
+                    .as_ref()
+                    .map(|ep| (Some(ep.season), Some(ep.episode)))
+                    .unwrap_or((None, None));
+                if let Some(entry) = self.library.update_playback_progress(
+                    &meta.id,
+                    &meta.media_type,
+                    &meta.name,
+                    meta.poster.clone(),
+                    meta.background.clone(),
+                    s,
+                    e,
+                    self.mpv_state.time_pos,
+                    self.mpv_state.duration,
+                ) {
+                    self.persist_library_async();
+                    self.push_entry_to_stremio_cloud(&entry, false, cx);
+                    self.last_progress_save = Instant::now();
+                }
+            }
+        }
+
         let mut window_opt = window;
         if let Some(w) = window_opt.as_deref() {
             if w.is_fullscreen() {
@@ -9500,7 +9613,7 @@ impl AetherApp {
                 0.0,
             ) {
                 self.persist_library_async();
-                self.push_entry_to_stremio_cloud(&entry, false);
+                self.push_entry_to_stremio_cloud(&entry, false, cx);
             }
         }
 
@@ -10508,13 +10621,8 @@ impl AetherApp {
             AiSubtitleProvider::Auto => {
                 if !ai.api_key.trim().is_empty() {
                     "Otomatik (Özel API Anahtarı)".to_string()
-                } else if self.local_ai_status.ready() {
-                    format!(
-                        "Otomatik · Yerel AI ({} · Hazır)",
-                        self.local_ai_status.active_preset.short_label_tr()
-                    )
                 } else {
-                    "Otomatik · Ücretsiz Bulut (İndirmesiz · Hazır)".to_string()
+                    "Otomatik · Ücretsiz Bulut (Reverso Nöral · Hazır)".to_string()
                 }
             }
             AiSubtitleProvider::Ollama => {
@@ -11229,9 +11337,9 @@ impl AetherApp {
         let updated = self.library.set_status_from_summary(&summary, status);
         self.persist_library_async();
         if let Some(ref entry) = updated {
-            self.push_entry_to_stremio_cloud(entry, status.is_none());
+            self.push_entry_to_stremio_cloud(entry, status.is_none(), cx);
         } else if let Some(ref prev) = prev_entry {
-            self.push_entry_to_stremio_cloud(prev, true);
+            self.push_entry_to_stremio_cloud(prev, true, cx);
         }
         let msg = match status {
             Some(st) => format!("{meta_name} — {}", st.label_tr()),
@@ -11456,9 +11564,23 @@ impl AetherApp {
         let auth_key = self.session.auth_key.clone();
         let needs_profile = self.session.username.is_none();
         let client = self.client.clone();
+        let pending_retry_items = self.collect_pending_cloud_put_items();
+        let pending_retry_ids: Vec<String> =
+            pending_retry_items.iter().map(|i| i.id.clone()).collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let res = crate::tokio_handle()
                 .spawn(async move {
+                    let mut flushed_pending = false;
+                    if !pending_retry_items.is_empty() {
+                        let mut all_ok = true;
+                        for chunk in pending_retry_items.chunks(40) {
+                            if client.push_cloud_library_items(&auth_key, chunk).await.is_err() {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        flushed_pending = all_ok;
+                    }
                     let profile_fut = async {
                         if needs_profile {
                             client.fetch_user_profile(&auth_key).await.ok()
@@ -11473,7 +11595,7 @@ impl AetherApp {
                     );
                     let addons = addons_res?;
                     let cloud = cloud_res.unwrap_or_default();
-                    Ok::<_, anyhow::Error>((addons, cloud, profile_opt))
+                    Ok::<_, anyhow::Error>((addons, cloud, profile_opt, flushed_pending))
                 })
                 .await;
 
@@ -11481,7 +11603,19 @@ impl AetherApp {
                 app.login_busy = false;
                 app.stremio_sync_busy = false;
                 match res {
-                    Ok(Ok((addons, cloud, profile_opt))) => {
+                    Ok(Ok((addons, cloud, profile_opt, flushed_pending))) => {
+                        if flushed_pending {
+                            for id in &pending_retry_ids {
+                                app.pending_cloud_push_ids.remove(id);
+                                app.pending_cloud_push_items.remove(id);
+                            }
+                            if !pending_retry_ids.is_empty() {
+                                app.last_cloud_push_status = Some(format!(
+                                    "Bekleyen {} kayıt Stremio Bulutuna aktarıldı",
+                                    pending_retry_ids.len()
+                                ));
+                            }
+                        }
                         let count = addons.len();
                         app.session.addons = addons;
                         if let Some((email, user_id, username)) = profile_opt {
@@ -11716,18 +11850,164 @@ impl AetherApp {
         }
     }
 
-    /// Two-Way Sync helper: pushes a library add/remove/progress change to Stremio Cloud
-    /// (`datastorePut`) silently in background when the user is authenticated.
-    fn push_entry_to_stremio_cloud(&self, entry: &LibraryEntry, removed: bool) {
+    fn collect_pending_cloud_put_items(&self) -> Vec<CloudLibraryPutItem> {
+        let mut items = Vec::new();
+        for id in &self.pending_cloud_push_ids {
+            if let Some(entry) = self.library.get(id) {
+                items.push(entry.to_cloud_put_item(false));
+            } else if let Some(cached) = self.pending_cloud_push_items.get(id) {
+                items.push(cached.clone());
+            }
+        }
+        items
+    }
+
+    /// Resilient Two-Way Sync helper: pushes a library add/remove/progress change (plus any
+    /// previously failed retries queued in `pending_cloud_push_ids`) to Stremio Cloud
+    /// (`datastorePut`) in the background, keeping IDs queued if a transient network error occurs.
+    fn push_entry_to_stremio_cloud(
+        &mut self,
+        entry: &LibraryEntry,
+        removed: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.demo_showcase || !self.session.is_authenticated() {
             return;
         }
         let auth_key = self.session.auth_key.clone();
         let client = self.client.clone();
-        let put_item = entry.to_cloud_put_item(removed);
-        crate::tokio_handle().spawn(async move {
-            let _ = client.push_cloud_library_items(&auth_key, &[put_item]).await;
-        });
+        let primary_item = entry.to_cloud_put_item(removed);
+        let primary_id = primary_item.id.clone();
+
+        let mut batch_map: HashMap<String, CloudLibraryPutItem> = HashMap::new();
+        for item in self.collect_pending_cloud_put_items() {
+            batch_map.insert(item.id.clone(), item);
+        }
+        batch_map.insert(primary_id, primary_item);
+        let batch: Vec<CloudLibraryPutItem> = batch_map.into_values().collect();
+        let batch_for_retry = batch.clone();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let push_res = crate::tokio_handle()
+                .spawn(async move {
+                    for chunk in batch.chunks(40) {
+                        client.push_cloud_library_items(&auth_key, chunk).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match push_res {
+                    Ok(Ok(())) => {
+                        for item in &batch_for_retry {
+                            app.pending_cloud_push_ids.remove(&item.id);
+                            app.pending_cloud_push_items.remove(&item.id);
+                        }
+                        let ts = chrono::Local::now().format("%H:%M").to_string();
+                        app.last_cloud_push_status =
+                            Some(format!("Buluta kaydedildi ({ts})"));
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        for item in batch_for_retry {
+                            let id = item.id.clone();
+                            app.pending_cloud_push_ids.insert(id.clone());
+                            app.pending_cloud_push_items.insert(id, item);
+                        }
+                        app.last_cloud_push_status = Some(format!(
+                            "{} değişiklik kuyrukta (yeniden denenecek)",
+                            app.pending_cloud_push_ids.len()
+                        ));
+                    }
+                }
+                if matches!(app.route, Route::Settings) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Bulk-pushes every non-empty library entry (and any queued removals) to Stremio Cloud
+    /// in chunks of 40 via `datastorePut`, clearing `pending_cloud_push_ids` on success.
+    pub fn push_all_to_stremio_cloud(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda bulut yazımı devre dışı", false, cx);
+            return;
+        }
+        if !self.session.is_authenticated() {
+            self.show_toast("Önce Stremio hesabınıza giriş yapın", true, cx);
+            return;
+        }
+        if self.cloud_push_busy {
+            return;
+        }
+
+        let mut items_map: HashMap<String, CloudLibraryPutItem> = HashMap::new();
+        for (id, item) in &self.pending_cloud_push_items {
+            if self.pending_cloud_push_ids.contains(id) {
+                items_map.insert(id.clone(), item.clone());
+            }
+        }
+        for entry in self.library.entries.values() {
+            if !entry.id.trim().is_empty() {
+                let put = entry.to_cloud_put_item(false);
+                items_map.insert(put.id.clone(), put);
+            }
+        }
+        let items: Vec<CloudLibraryPutItem> = items_map.into_values().collect();
+        let total = items.len();
+        if total == 0 {
+            self.pending_cloud_push_ids.clear();
+            self.pending_cloud_push_items.clear();
+            self.last_cloud_push_status = Some("Gönderilecek kütüphane kaydı yok".to_string());
+            self.show_toast("Stremio Bulutuna yedeklendi (0 kayıt)", false, cx);
+            return;
+        }
+
+        self.cloud_push_busy = true;
+        self.last_cloud_push_status =
+            Some(format!("Stremio Bulutuna gönderiliyor ({total} kayıt)..."));
+        cx.notify();
+
+        let auth_key = self.session.auth_key.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    for chunk in items.chunks(40) {
+                        client.push_cloud_library_items(&auth_key, chunk).await?;
+                    }
+                    Ok::<usize, anyhow::Error>(total)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.cloud_push_busy = false;
+                match res {
+                    Ok(Ok(count)) => {
+                        app.pending_cloud_push_ids.clear();
+                        app.pending_cloud_push_items.clear();
+                        app.config.mark_stremio_synced();
+                        app.persist_config_async();
+                        let msg = format!("Stremio Bulutuna yedeklendi ({count} kayıt)");
+                        app.last_cloud_push_status = Some(msg.clone());
+                        app.show_toast(msg, false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("Bulut yedekleme hatası: {err}");
+                        app.last_cloud_push_status = Some(msg.clone());
+                        app.show_toast(msg, true, cx);
+                    }
+                    Err(err) => {
+                        let msg = format!("Bulut yedekleme görevi hatası: {err}");
+                        app.last_cloud_push_status = Some(msg.clone());
+                        app.show_toast(msg, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Lazily enriches missing `year`, `imdb_rating`, and `background` for synced Stremio items
@@ -11767,6 +12047,10 @@ impl AetherApp {
         self.persist_session_async();
         self.invalidate_next_episode_prefetch();
         self.health_results.clear();
+        self.pending_cloud_push_ids.clear();
+        self.pending_cloud_push_items.clear();
+        self.cloud_push_busy = false;
+        self.last_cloud_push_status = None;
         self.login_message = Some("Misafir Moduna geçildi.".to_string());
         self.show_toast("Hesaptan çıkıldı · Misafir Modu aktif", false, cx);
     }
@@ -11843,6 +12127,7 @@ impl AetherApp {
             self.sync_local_ai_status_silent();
         } else if tab == SettingsTab::BackupSystem {
             self.refresh_disk_cache_stats(cx);
+            self.refresh_portable_backup_stats(cx);
         }
         cx.notify();
     }
@@ -11962,17 +12247,50 @@ impl AetherApp {
         cx.notify();
     }
 
-    fn backup_file_path() -> PathBuf {
-        app_data_dir().join("aether-backup-latest.json")
+    pub fn refresh_portable_backup_stats(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.portable_backup_snapshot_count = 0;
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let count = crate::tokio_handle()
+                .spawn_blocking(|| count_portable_snapshots(&portable_backup_dir()))
+                .await
+                .unwrap_or(0);
+            let _ = this.update(cx, |app, cx| {
+                if app.portable_backup_snapshot_count != count {
+                    app.portable_backup_snapshot_count = count;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn export_backup(&mut self, cx: &mut Context<Self>) {
-        let path = Self::backup_file_path();
-        match export_backup_to_file(&path, &self.config, &self.library) {
-            Ok(()) => {
-                let msg = format!("Yedek kaydedildi: {}", path.display());
-                self.backup_status = Some(msg.clone());
-                self.show_toast("Ayarlar ve Kütüphane yedeklendi (.json)", false, cx);
+        if self.demo_showcase {
+            self.show_toast("Demo modunda yerel yedek yazılmaz", false, cx);
+            return;
+        }
+        let csv_path = portable_csv_export_path();
+        match mirror_portable_backup(&self.config, &self.library)
+            .and_then(|json_path| export_library_csv_to_file(&csv_path, &self.library).map(|()| json_path))
+        {
+            Ok(json_path) => {
+                self.portable_backup_snapshot_count =
+                    count_portable_snapshots(&portable_backup_dir());
+                let count = self.library.entries.len();
+                let msg = format!(
+                    "Yedeklendi: {} + CSV ({count} kayıt · {} anlık görüntü)",
+                    json_path.display(),
+                    self.portable_backup_snapshot_count
+                );
+                self.backup_status = Some(msg);
+                self.show_toast(
+                    format!("JSON + CSV yedeği Belgeler\\AetherPlayer klasörüne kaydedildi ({count} kayıt)"),
+                    false,
+                    cx,
+                );
             }
             Err(err) => {
                 self.backup_status = Some(format!("Yedekleme hatası: {err}"));
@@ -11982,27 +12300,81 @@ impl AetherApp {
     }
 
     pub fn import_latest_backup(&mut self, cx: &mut Context<Self>) {
-        let path = Self::backup_file_path();
+        let portable_path = portable_latest_backup_path();
+        let legacy_path = app_data_dir().join("aether-backup-latest.json");
+        let path = if portable_path.is_file() {
+            portable_path
+        } else {
+            legacy_path
+        };
+
         match import_backup_from_file(&path) {
             Ok(backup) => {
+                let prev_api_key = self.config.ai_sub.api_key.clone();
+                let prev_sync = self.config.last_stremio_sync;
                 self.config = backup.config;
+                if self.config.ai_sub.api_key.trim().is_empty() && !prev_api_key.trim().is_empty()
+                {
+                    self.config.ai_sub.api_key = prev_api_key;
+                }
+                self.config.last_stremio_sync = match (prev_sync, self.config.last_stremio_sync) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
                 self.config.sanitize();
                 self.persist_config_async();
-                self.library = backup.library;
+
+                let merged = self.library.merge_from_backup(backup.library);
                 self.persist_library_async();
                 self.refresh_taste_recommendations(cx);
-                let count = self.library.entries.len();
+                self.refresh_calendar_schedule(false, cx);
+
+                let total = self.library.entries.len();
                 self.backup_status = Some(format!(
-                    "Geri yüklendi: {} ({count} kütüphane kaydı)",
+                    "Akıllı geri yükleme tamamlandı: {} ({merged} birleştirildi · toplam {total} kayıt)",
                     path.display()
                 ));
-                self.show_toast(format!("Yedek içe aktarıldı ({count} kayıt)"), false, cx);
+                self.show_toast(
+                    format!("Yedek akıllı olarak birleştirildi ({merged} kayıt · toplam {total})"),
+                    false,
+                    cx,
+                );
+                if self.session.is_authenticated() && !self.demo_showcase {
+                    self.push_all_to_stremio_cloud(cx);
+                }
             }
             Err(err) => {
                 self.backup_status = Some(format!("İçe aktarma hatası: {err}"));
                 self.show_toast(format!("Yedek bulunamadı veya geçersiz: {err}"), true, cx);
             }
         }
+    }
+
+    pub fn open_backup_folder(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda yedek klasörü açılmaz", false, cx);
+            return;
+        }
+        let dir = portable_backup_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.show_toast(format!("Yedek klasörü oluşturulamadı: {err}"), true, cx);
+            return;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        }
+        self.show_toast("Yedek klasörü açılıyor...", false, cx);
     }
 
     // ========================================================================
@@ -13686,6 +14058,7 @@ pub fn launch(app: Application) {
 
 impl Drop for AetherApp {
     fn drop(&mut self) {
+        self.flush_user_data_sync();
         if let Some(cancel) = self.local_ai_install_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -13698,6 +14071,7 @@ impl Drop for AetherApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn hover_stillness_threshold_rejects_small_jitter_and_resets_on_sweeps() {

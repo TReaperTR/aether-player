@@ -2017,7 +2017,6 @@ fn render_settings_backup_system_tab(
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
     let hover_bg = t.bg_surface_hover;
-    let cta_hover = t.cta_bg_hover;
     let text_primary = t.text_primary;
     let accent = t.accent;
     let ram_summary = format_ram_cache_summary(app.ram_image_cache_len(cx));
@@ -2494,17 +2493,248 @@ fn render_settings_backup_system_tab(
                     )
                 }),
         )
-        // 3. Yedekleme ve Geri Yükleme (.json)
+        // 3. Veri Güvencesi & Kalıcı Yedek (3-Layer Zero-Data-Loss Vault)
+        .child(render_data_durability_card(app, t, cx))
+        .into_any_element()
+}
+
+fn render_data_durability_card(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_bg = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
+    let is_authed = app.session.is_authenticated();
+    let push_busy = app.cloud_push_busy;
+    let pending_count = app.pending_cloud_push_ids.len();
+    let snap_count = app.portable_backup_snapshot_count;
+
+    let cloud_desc = if is_authed {
+        "Kütüphane ve izlenme ilerlemeniz izledikçe Stremio hesabınıza yazılır — resmî Stremio veya başka cihazda kaldığınız yerden devam edebilirsiniz"
+    } else {
+        "Stremio hesabınıza giriş yaptığınızda kütüphane ve izlenme ilerlemeniz izledikçe buluta yazılır — resmî Stremio veya başka cihazda kaldığınız yerden devam edebilirsiniz"
+    };
+
+    let cloud_status_line: Option<(String, bool)> = match (
+        app.last_cloud_push_status.as_deref(),
+        pending_count,
+    ) {
+        (Some(st), 0) => Some((st.to_string(), false)),
+        (Some(st), n) => Some((format!("{st} · {n} bekleyen değişiklik"), true)),
+        (None, 0) => None,
+        (None, n) => Some((format!("{n} bekleyen değişiklik yeniden denenecek"), true)),
+    };
+
+    let portable_desc = format!(
+        "Uygulamayı kapatsanız veya silseniz bile kütüphane, izlenme ve koleksiyonlarınız otomatik yedeklenir · {snap_count} günlük anlık görüntü"
+    );
+
+    div()
+        .id("settings-data-durability-card")
+        .p(t.s(20.0))
+        .rounded(t.panel_radius())
+        .bg(t.bg_elevated)
+        .border_1()
+        .border_color(t.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(t.s(16.0))
+        // Card header
         .child(
             div()
-                .p(t.s(20.0))
-                .rounded(t.panel_radius())
-                .bg(t.bg_elevated)
-                .border_1()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(t.s(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child("Veri Güvencesi & Kalıcı Yedek"),
+                )
+                .child(
+                    div()
+                        .text_size(t.s(11.5))
+                        .text_color(t.text_muted)
+                        .child("Kütüphane, izlenme ilerlemesi, koleksiyon ve puanlarınız 3 katmanlı otomatik korumayla saklanır (API ve hesap anahtarları asla dışa aktarılmaz)"),
+                ),
+        )
+        // Layer 1: Stremio Bulut (İki Yönlü Eşitleme)
+        .child(
+            div()
+                .pt(t.s(14.0))
+                .border_t_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(t.s(14.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(t.s(260.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(if is_authed { t.status_ok } else { t.text_muted }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child("Stremio Bulut (İki Yönlü Eşitleme)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .text_color(t.text_muted)
+                                .child(cloud_desc),
+                        )
+                        .when_some(cloud_status_line, |col, (status_text, is_warn)| {
+                            col.child(
+                                div()
+                                    .text_size(t.s(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_warn {
+                                        t.status_warn
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .child(status_text),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("settings-cloud-push-all")
+                        .flex_shrink_0()
+                        .h(t.s(34.0))
+                        .px(t.s(14.0))
+                        .rounded(t.pill_radius())
+                        .bg(t.bg_surface)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if !is_authed || push_busy {
+                            t.text_muted
+                        } else {
+                            t.text_primary
+                        })
+                        .when(is_authed && !push_busy, |btn| {
+                            btn.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.session.is_authenticated() && !this.cloud_push_busy {
+                                this.push_all_to_stremio_cloud(cx);
+                            }
+                        }))
+                        .child(if push_busy {
+                            "Gönderiliyor..."
+                        } else {
+                            "Buluta Şimdi Gönder"
+                        }),
+                ),
+        )
+        // Layer 2: Otomatik Kalıcı Yedek (Belgeler\AetherPlayer)
+        .child(
+            div()
+                .pt(t.s(14.0))
+                .border_t_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(t.s(14.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(t.s(260.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(t.status_ok),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child("Otomatik Kalıcı Yedek (Belgeler\\AetherPlayer)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .text_color(t.text_muted)
+                                .child(portable_desc),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-open-backup-folder")
+                        .flex_shrink_0()
+                        .h(t.s(34.0))
+                        .px(t.s(14.0))
+                        .rounded(t.pill_radius())
+                        .bg(t.bg_surface)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_backup_folder(cx);
+                        }))
+                        .child("Klasörü Aç"),
+                ),
+        )
+        // Layer 3: Taşınabilir Yedek (JSON + Excel/CSV)
+        .child(
+            div()
+                .pt(t.s(14.0))
+                .border_t_1()
                 .border_color(t.border_hairline)
                 .flex()
                 .flex_col()
-                .gap(t.s(12.0))
+                .gap(t.s(10.0))
                 .child(
                     div()
                         .flex()
@@ -2512,39 +2742,46 @@ fn render_settings_backup_system_tab(
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(t.s(12.0))
+                        .gap(t.s(14.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(t.s(260.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
                                 .child(
                                     div()
-                                        .text_size(t.s(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(t.s(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.text_primary)
-                                        .child("Yedekleme ve Geri Yükleme (.json)"),
+                                        .child("Taşınabilir Yedek (JSON + Excel/CSV)"),
                                 )
                                 .child(
                                     div()
                                         .text_size(t.s(11.5))
                                         .text_color(t.text_muted)
-                                        .child("Tema, ayarlar, kütüphane ve özel listeler dışa aktarılır (API ve hesap anahtarları asla dışa aktarılmaz)"),
+                                        .child("Excel, Google Sheets, Trakt ve Letterboxd uyumlu açık CSV + tam JSON yedeği; geri yükleme mevcut kayıtlarınızı silmeden birleştirir"),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .gap(t.s(8.0))
                                 .child(
                                     div()
                                         .id("settings-backup-export")
+                                        .h(t.s(34.0))
                                         .px(t.s(15.0))
-                                        .py(t.s(8.0))
                                         .rounded(t.pill_radius())
                                         .bg(t.cta_bg)
                                         .text_color(t.cta_text)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .text_size(t.s(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()
@@ -2552,25 +2789,29 @@ fn render_settings_backup_system_tab(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_backup(cx);
                                         }))
-                                        .child("Yedeği Dışa Aktar"),
+                                        .child("Şimdi Yedekle (JSON + CSV)"),
                                 )
                                 .child(
                                     div()
                                         .id("settings-backup-import")
+                                        .h(t.s(34.0))
                                         .px(t.s(15.0))
-                                        .py(t.s(8.0))
                                         .rounded(t.pill_radius())
                                         .bg(t.bg_surface)
                                         .border_1()
                                         .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .text_size(t.s(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.text_primary)
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(hover_bg))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.import_latest_backup(cx);
                                         }))
-                                        .child("Son Yedeği İçe Aktar"),
+                                        .child("Yedekten Akıllı Geri Yükle"),
                                 ),
                         ),
                 )

@@ -822,40 +822,14 @@ where
                 return Ok(cloud);
             }
 
-            // 2. Managed built-in free local AI (zero API key, zero manual model config!)
-            if let Some(status) = local_ai_status.filter(|s| s.ready()) {
-                let endpoint_res = if let Some(ep) = local_ai_endpoint_override {
-                    Ok(ep)
-                } else {
-                    ensure_builtin_local_ai_running(status.active_preset).await
-                };
-                match endpoint_res {
-                    Ok(endpoint_v1) => {
-                        return Ok(ResolvedAiBackend {
-                            provider: AiSubtitleProvider::BuiltinLocal,
-                            base_url: endpoint_v1,
-                            api_key: None,
-                            model: explicit_model
-                                .unwrap_or_else(|| status.active_preset.id().to_string()),
-                            provider_label: "Ücretsiz Yerel AI".to_string(),
-                        });
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "Built-in local AI startup failed in Auto mode ({err}); falling back to external local or FreeCloud"
-                        );
-                    }
-                }
-            }
-
-            // 3. Probe external local runtimes concurrently (Ollama > LM Studio > llama-server)
-            // so closed ports on Windows never add sequential latency.
+            // 2. Probe external local runtimes concurrently (Ollama > LM Studio > llama-server)
+            // so users actively running a large 14B/32B Ollama/LM Studio server get it automatically.
             let ollama_url = explicit_url.as_deref().unwrap_or(default_ollama_url);
             let ollama_fut = async {
                 if ollama_url.is_empty() {
                     None
                 } else {
-                    detect_ollama_models_timeout(http, ollama_url, Duration::from_millis(1500))
+                    detect_ollama_models_timeout(http, ollama_url, Duration::from_millis(1200))
                         .await
                         .ok()
                 }
@@ -864,7 +838,7 @@ where
                 if default_lmstudio_url.is_empty() {
                     None
                 } else {
-                    probe_openai_local_models(http, default_lmstudio_url, Duration::from_secs(1))
+                    probe_openai_local_models(http, default_lmstudio_url, Duration::from_millis(800))
                         .await
                 }
             };
@@ -872,7 +846,8 @@ where
                 if default_llama_url.is_empty() {
                     None
                 } else {
-                    probe_openai_local_models(http, default_llama_url, Duration::from_secs(1)).await
+                    probe_openai_local_models(http, default_llama_url, Duration::from_millis(800))
+                        .await
                 }
             };
 
@@ -915,8 +890,10 @@ where
                 });
             }
 
-            // 4. Instant zero-download, zero-API-key FreeCloud (Reverso Neural Context) fallback
-            // so out-of-the-box AI Turkish subtitles work in <1s on every fresh PC!
+            // 3. Instant zero-download, zero-VRAM, high-fluency FreeCloud (Reverso Neural Context)
+            // primary in Auto mode (~0.25s/batch, automatic failover to Google client=at -> BuiltinLocal
+            // if offline!). Users who want dedicated offline GPU LLM can pick BuiltinLocal directly.
+            let _ = (local_ai_status, local_ai_endpoint_override);
             Ok(ResolvedAiBackend {
                 provider: AiSubtitleProvider::FreeCloud,
                 base_url: FREE_CLOUD_REVERSO_URL.to_string(),
@@ -1210,6 +1187,22 @@ fn extract_error_message(body: &str) -> String {
         if let Some(msg) = json.get("message").and_then(|m| m.as_str()) {
             return truncate_err(msg, 200);
         }
+    }
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with('<')
+        || lower.contains("<html")
+        || lower.contains("<!doctype")
+        || lower.contains("<head")
+    {
+        if lower.contains("sorry")
+            || lower.contains("unusual traffic")
+            || lower.contains("captcha")
+            || lower.contains("too many requests")
+        {
+            return "Geçici hız limitine ulaşıldı — kısa süre sonra tekrar deneyin veya Ücretsiz Bulut (Reverso) / Yerel AI seçin.".to_string();
+        }
+        return "Sunucu geçici HTML hata sayfası döndürdü.".to_string();
     }
     truncate_err(body, 200)
 }
@@ -1697,37 +1690,42 @@ pub fn parse_google_gtx_translation_json(body: &str) -> Result<String, AiSubtitl
     Ok(normalized)
 }
 
-async fn call_google_translate_gtx_once(
+const MOZHI_GOOGLE_FALLBACK_URL: &str = "https://mozhi.adminforge.de/api/translate";
+
+/// Parses a Mozhi Google-proxy JSON payload (`{"translated-text": "..."}`) into normalized text.
+pub fn parse_mozhi_translation_json(body: &str) -> Result<String, AiSubtitleError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| AiSubtitleError::Parse(format!("Mozhi JSON hatası: {e}")))?;
+    let text = val
+        .get("translated-text")
+        .or_else(|| val.get("translatedText"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if text.trim().is_empty() {
+        return Err(AiSubtitleError::Parse(
+            "Yedek çeviri sunucusu boş yanıt döndürdü.".to_string(),
+        ));
+    }
+    Ok(text)
+}
+
+async fn post_google_single_endpoint(
     http: &reqwest::Client,
-    base_url: &str,
+    endpoint: &str,
     input: &str,
 ) -> Result<String, AiSubtitleError> {
-    let base = {
-        let trimmed = base_url.trim();
-        if trimmed.is_empty() {
-            GOOGLE_TRANSLATE_GTX_URL
-        } else {
-            trimmed
-        }
-    };
-    let endpoint = if base.contains("client=gtx") {
-        base.to_string()
-    } else if base.contains('?') {
-        format!("{base}&client=gtx&sl=en&tl=tr&dt=t")
-    } else {
-        format!("{base}?client=gtx&sl=en&tl=tr&dt=t")
-    };
     let form_body = format!("q={}", urlencoding::encode(input));
-
     let resp = http
-        .post(&endpoint)
+        .post(endpoint)
         .header("User-Agent", FREE_CLOUD_DESKTOP_USER_AGENT)
         .header(
             "Content-Type",
             "application/x-www-form-urlencoded;charset=UTF-8",
         )
         .header("Accept", "application/json, text/plain, */*")
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(15))
         .body(form_body)
         .send()
         .await
@@ -1743,6 +1741,91 @@ async fn call_google_translate_gtx_once(
     }
 
     parse_google_gtx_translation_json(&body)
+}
+
+async fn call_mozhi_google_fallback(
+    http: &reqwest::Client,
+    input: &str,
+) -> Result<String, AiSubtitleError> {
+    let url = format!(
+        "{MOZHI_GOOGLE_FALLBACK_URL}?engine=google&from=en&to=tr&text={}",
+        urlencoding::encode(input)
+    );
+    let resp = http
+        .get(&url)
+        .header("User-Agent", FREE_CLOUD_DESKTOP_USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+    parse_mozhi_translation_json(&body)
+}
+
+async fn call_google_translate_gtx_once(
+    http: &reqwest::Client,
+    base_url: &str,
+    input: &str,
+) -> Result<String, AiSubtitleError> {
+    let base = {
+        let trimmed = base_url.trim();
+        if trimmed.is_empty() {
+            GOOGLE_TRANSLATE_GTX_URL
+        } else {
+            trimmed
+        }
+    };
+
+    // Custom / mock localhost URL (used in offline unit tests) -> hit directly, no mirror hijack.
+    let is_default_google = base == GOOGLE_TRANSLATE_GTX_URL
+        || base.starts_with("https://translate.googleapis.com/translate_a/single");
+    if !is_default_google {
+        let endpoint = if base.contains("client=") {
+            base.to_string()
+        } else if base.contains('?') {
+            format!("{base}&client=gtx&sl=en&tl=tr&dt=t")
+        } else {
+            format!("{base}?client=gtx&sl=en&tl=tr&dt=t")
+        };
+        return post_google_single_endpoint(http, &endpoint, input).await;
+    }
+
+    // Live Google Translate multi-mirror chain:
+    // 1) client=at (separate quota bucket from synopsis client=gtx -> avoids IP HTTP 429!)
+    // 2) client=gtx (classic fallback)
+    // 3) mozhi.adminforge.de Google proxy (clean zero-429 mirror)
+    // 4) Reverso Neural safety net if all Google mirrors are rate-limited on this IP
+    let at_endpoint = format!("{GOOGLE_TRANSLATE_GTX_URL}?client=at&sl=en&tl=tr&dt=t");
+    let first_err = match post_google_single_endpoint(http, &at_endpoint, input).await {
+        Ok(ok) => return Ok(ok),
+        Err(err) => err,
+    };
+
+    let gtx_endpoint = format!("{GOOGLE_TRANSLATE_GTX_URL}?client=gtx&sl=en&tl=tr&dt=t");
+    if let Ok(ok) = post_google_single_endpoint(http, &gtx_endpoint, input).await {
+        return Ok(ok);
+    }
+
+    if input.len() <= 2400 {
+        if let Ok(ok) = call_mozhi_google_fallback(http, input).await {
+            return Ok(ok);
+        }
+    }
+
+    if let Ok(ok) = call_free_cloud_reverso_once(http, FREE_CLOUD_REVERSO_URL, input).await {
+        return Ok(ok);
+    }
+
+    Err(first_err)
 }
 
 async fn call_google_translate_gtx_with_retry(
@@ -4018,7 +4101,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_resolution_picks_builtin_local_when_ready_and_honors_optional_api_key() {
+    fn extract_error_message_scrubs_html_sorry_pages_and_parses_mozhi() {
+        let sorry_html = "<html><head><meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\"/><title>Sorry...</title><style>body { font-family: verdana; }</style></head></html>";
+        let clean = extract_error_message(sorry_html);
+        assert!(!clean.contains("<html") && !clean.contains("<head"), "raw HTML must never leak: {clean}");
+        assert!(clean.contains("hız limiti"), "got: {clean}");
+
+        let mozhi = parse_mozhi_translation_json(
+            r#"{"engine":"google","translated-text":"Şansını zorlama dostum."}"#,
+        )
+        .expect("mozhi json parses");
+        assert_eq!(mozhi, "Şansını zorlama dostum.");
+    }
+
+    #[test]
+    fn auto_resolution_prefers_fast_free_cloud_and_honors_optional_api_key_and_explicit_builtin_local() {
         crate::tokio_runtime().block_on(async {
             let http = reqwest::Client::new();
             let ready_status = LocalAiInstallStatus {
@@ -4040,8 +4137,8 @@ mod tests {
                 endpoint: BUILTIN_LOCAL_AI_ENDPOINT.to_string(),
             };
 
-            // 1. Auto with empty api_key + ready BuiltinLocal -> chooses BuiltinLocal automatically!
-            let b_local = resolve_active_backend_with_probes(
+            // 1. Auto with empty api_key & no Ollama -> chooses fast 0.25s FreeCloud (Reverso) by default!
+            let b_auto = resolve_active_backend_with_probes(
                 &AiSubtitleConfig::default(),
                 LocalAiModelPreset::Gemma3_4B,
                 &http,
@@ -4053,7 +4150,28 @@ mod tests {
                 |_| None,
             )
             .await
-            .expect("Auto resolves BuiltinLocal automatically");
+            .expect("Auto resolves fast FreeCloud automatically");
+            assert_eq!(b_auto.provider, AiSubtitleProvider::FreeCloud);
+            assert!(b_auto.api_key.is_none());
+
+            // 1b. Explicit BuiltinLocal -> resolves local Vulkan llama-server cleanly!
+            let explicit_local_cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::BuiltinLocal,
+                ..Default::default()
+            };
+            let b_local = resolve_active_backend_with_probes(
+                &explicit_local_cfg,
+                LocalAiModelPreset::Gemma3_4B,
+                &http,
+                "",
+                "",
+                "",
+                Some(ready_status.clone()),
+                Some("http://127.0.0.1:11435/v1".to_string()),
+                |_| None,
+            )
+            .await
+            .expect("Explicit BuiltinLocal resolves cleanly");
             assert_eq!(b_local.provider, AiSubtitleProvider::BuiltinLocal);
             assert_eq!(b_local.model, "gemma-3-4b");
             assert_eq!(b_local.base_url, "http://127.0.0.1:11435/v1");

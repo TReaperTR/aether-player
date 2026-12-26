@@ -596,7 +596,7 @@ mod bootstrap_tests {
         let ua = gpui::http_client::HttpClient::user_agent(&client)
             .and_then(|v| v.to_str().ok());
         assert_eq!(ua, Some(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))));
-        assert_eq!(ua, Some("AetherPlayer/0.3.0"));
+        assert_eq!(ua, Some("AetherPlayer/0.3.1"));
     }
 
     #[test]

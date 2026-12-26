@@ -4,6 +4,20 @@ All notable changes to **AetherPlayer** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-26
+
+### Added
+- **3-Layer Zero-Data-Loss Vault (`src/core/library.rs`, `src/app.rs`, `src/ui/addons_settings.rs`)**:
+  - **Self-Healing Atomic Storage**: Atomic `.tmp` + `sync_all()` writes with rolling `library.bak.json` rotation and automatic startup recovery from `.bak`, `Documents\AetherPlayer\aether-backup-latest.json`, or daily snapshots if primary `library.json` is missing or damaged.
+  - **Synchronous Shutdown & Player-Exit Flush**: Saves active watch progress (`time_pos`), `library.json`, `config.json`, and the portable Documents mirror synchronously on player exit and window close (`Drop`).
+  - **Portable `Documents\AetherPlayer\` Mirror + 14-Day Snapshots + CSV Export**: Automatically keeps a redacted portable JSON backup and 14-day rolling snapshots outside hidden `AppData`, exports Excel/Trakt/Letterboxd-ready UTF-8 CSV (`aether-library-export.csv`), supports non-destructive smart-merge restore, and adds 1-click **"Buluta Şimdi Gönder"** chunked Stremio Cloud backup with retry queue.
+
+### Fixed
+- **Google Translate HTTP 429 & HTML Error Scrubbing (`src/core/ai_subtitles.rs`, `src/app.rs`)**:
+  - Routed Google Translate through a multi-mirror failover chain (`client=at` -> `client=gtx` -> `mozhi.adminforge.de` -> Reverso Neural safety net) so per-IP `client=gtx` rate limits no longer fail health checks or episode translation.
+  - Scrubbed raw HTML error pages (`<html><head><title>Sorry...</title>`) into clean Turkish status messages.
+  - Prioritized instant zero-VRAM **Reverso Neural (`FreeCloud`, ~0.25s/batch)** in `Otomatik (Ücretsiz)` mode while keeping **Google Translate** and **Built-In Local GPU AI** directly selectable in 1 click.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

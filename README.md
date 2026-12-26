@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TReaperTR/aether-player/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/Version-v0.3.0-09090c?style=flat-square" alt="Version v0.3.0" /></a>
+  <a href="https://github.com/TReaperTR/aether-player/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/Version-v0.3.1-09090c?style=flat-square" alt="Version v0.3.1" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-111319?style=flat-square" alt="Windows 10/11" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -74,7 +74,7 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
 
 ## Download & Run
 
-1. **Download & Extract** `AetherPlayer-v0.3.0-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases).
+1. **Download & Extract** `AetherPlayer-v0.3.1-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases).
 2. **`libmpv-2.dll` (one-time setup)** — Automatically detected if Stremio is already installed. Otherwise, download `libmpv-2.dll` from [`mpv-player-windows`](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) and drop it beside `aether-gpui.exe` (an in-app setup guide walks you through it if missing).
 3. **Launch `aether-gpui.exe`** — Browse immediately as a guest, or connect your Stremio account in one click.
 

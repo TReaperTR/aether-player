@@ -5707,7 +5707,7 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     use serde_json::json;
 
     // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
-    assert_eq!(APP_VERSION, "0.3.0");
+    assert_eq!(APP_VERSION, "0.3.1");
     assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
 
     let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
@@ -6737,5 +6737,318 @@ fn v030_zero_cmd_free_ai_and_optional_apikey_invariants() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn v030_data_durability_auto_recovery_csv_and_exit_flush() {
+    use api::stremio::parse_rfc3339_utc;
+    use core::config::{AiSubtitleConfig, AiSubtitleProvider, AppConfig};
+    use core::library::{
+        count_portable_snapshots, export_library_csv, export_library_csv_to_file,
+        library_backup_file_path, mirror_portable_backup_to_dir, portable_backup_dir,
+        portable_csv_export_path, portable_latest_backup_path, portable_snapshots_dir,
+        LibraryStore, WatchStatus, MAX_PORTABLE_SNAPSHOTS,
+    };
+
+    // 1. Path helper sanity
+    assert_eq!(
+        library_backup_file_path().file_name().and_then(|s| s.to_str()),
+        Some("library.bak.json")
+    );
+    assert_eq!(
+        portable_backup_dir().file_name().and_then(|s| s.to_str()),
+        Some("AetherPlayer")
+    );
+    assert_eq!(
+        portable_latest_backup_path().file_name().and_then(|s| s.to_str()),
+        Some("aether-backup-latest.json")
+    );
+    assert_eq!(
+        portable_snapshots_dir().file_name().and_then(|s| s.to_str()),
+        Some("snapshots")
+    );
+    assert_eq!(
+        portable_csv_export_path().file_name().and_then(|s| s.to_str()),
+        Some("aether-library-export.csv")
+    );
+
+    let root_tmp = std::env::temp_dir().join(format!(
+        "aether_qa_durability_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let primary = root_tmp.join("appdata").join("library.json");
+    let bak = root_tmp.join("appdata").join("library.bak.json");
+    let portable_dir = root_tmp.join("Documents").join("AetherPlayer");
+    let snaps_dir = portable_dir.join("snapshots");
+
+    // 2. Crash-safe atomic save + .bak rotation + corrupt primary self-healing
+    let mut store_v1 = LibraryStore::default();
+    store_v1.set_status(
+        "tt15239678",
+        "movie",
+        "Dune, \"Part Two\"",
+        None,
+        None,
+        Some("2024".into()),
+        Some("8.5".into()),
+        Some(WatchStatus::Completed),
+    );
+    store_v1.toggle_favorite("tt15239678", "movie", "Dune, \"Part Two\"", None, None);
+    store_v1.set_rating("tt15239678", "movie", "Dune, \"Part Two\"", Some(10));
+    store_v1
+        .save_atomic_to(&primary, Some(&bak))
+        .expect("save v1");
+    assert!(primary.is_file());
+    assert!(!bak.exists(), "first save should not create .bak yet");
+
+    let mut store_v2 = store_v1.clone();
+    store_v2.update_playback_progress(
+        "tt16358384",
+        "series",
+        "Tulsa King",
+        None,
+        None,
+        Some(2),
+        Some(5),
+        1200.0,
+        2400.0,
+    );
+    store_v2
+        .save_atomic_to(&primary, Some(&bak))
+        .expect("save v2 rotates v1 -> bak");
+    assert!(bak.is_file(), "second save must rotate previous valid library to .bak");
+    assert_eq!(LibraryStore::load_from(&bak).entries.len(), 1);
+    assert_eq!(LibraryStore::load_from(&primary).entries.len(), 2);
+
+    // Corrupt primary and verify self-healing recovery from .bak
+    fs::write(&primary, "{corrupted-truncated-json").expect("corrupt primary");
+    let (recovered_bak, used_bak) =
+        LibraryStore::load_with_fallbacks(&primary, std::slice::from_ref(&bak));
+    assert_eq!(used_bak.as_deref(), Some(bak.as_path()));
+    assert!(recovered_bak.get("tt15239678").is_some());
+
+    // 3. Portable mirror + API key redaction + 14-day snapshot cap + wiped AppData recovery
+    fs::create_dir_all(&snaps_dir).expect("create snapshots dir");
+    for day in 1..=16u32 {
+        let p = snaps_dir.join(format!("aether-backup-2025-02-{day:02}.json"));
+        fs::write(&p, "{}").expect("seed old snapshot");
+    }
+    let secret = "AIzaQaDurabilityNeverExport999";
+    let cfg = AppConfig {
+        ai_sub: AiSubtitleConfig {
+            provider: AiSubtitleProvider::Gemini,
+            api_key: secret.to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let latest_portable =
+        mirror_portable_backup_to_dir(&portable_dir, &cfg, &store_v2).expect("mirror portable");
+    let raw_portable = fs::read_to_string(&latest_portable).expect("read portable backup");
+    assert!(
+        !raw_portable.contains(secret),
+        "portable mirror must redact API keys"
+    );
+    assert_eq!(
+        count_portable_snapshots(&portable_dir),
+        MAX_PORTABLE_SNAPSHOTS,
+        "rolling daily snapshots must prune oldest files beyond 14"
+    );
+    assert!(
+        !snaps_dir.join("aether-backup-2025-02-01.json").exists(),
+        "oldest snapshot should have been pruned"
+    );
+
+    // Wipe AppData completely (remove both primary and .bak) -> recover from portable AetherBackup
+    let _ = fs::remove_file(&primary);
+    let _ = fs::remove_file(&bak);
+    let (recovered_portable, used_portable) =
+        LibraryStore::load_with_fallbacks(&primary, &[bak.clone(), latest_portable.clone()]);
+    assert_eq!(used_portable.as_deref(), Some(latest_portable.as_path()));
+    assert_eq!(recovered_portable.entries.len(), 2);
+    assert_eq!(
+        recovered_portable
+            .get("tt16358384")
+            .and_then(|e| e.last_episode.as_deref()),
+        Some("S2 E5")
+    );
+
+    // 4. Open-format RFC-4180 CSV export with UTF-8 BOM & descending last_watched sort
+    let t_old = parse_rfc3339_utc("2026-01-01T10:00:00Z").unwrap();
+    let t_new = parse_rfc3339_utc("2026-03-01T21:00:00Z").unwrap();
+    let col = store_v2.create_collection("Bilim, \"Kurgu\"").unwrap();
+    store_v2.toggle_collection("tt15239678", "movie", "Dune, \"Part Two\"", None, &col.id);
+    {
+        let d = store_v2.entries.get_mut("tt15239678").unwrap();
+        d.resume_position_sec = 900.0;
+        d.duration_sec = 1000.0;
+        d.last_watched_at = Some(t_old);
+        d.updated_at = t_old;
+    }
+    {
+        let tk = store_v2.entries.get_mut("tt16358384").unwrap();
+        tk.last_watched_at = Some(t_new);
+        tk.updated_at = t_new;
+    }
+    let csv = export_library_csv(&store_v2);
+    assert!(csv.starts_with('\u{FEFF}'), "CSV must begin with UTF-8 BOM");
+    let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
+    assert_eq!(
+        lines[0],
+        "imdb_id,title,media_type,year,status,rating,favorite,season,episode,progress_pct,last_watched,collections"
+    );
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[1].starts_with("tt16358384,Tulsa King,series,"),
+        "CSV must sort by effective_last_watched descending"
+    );
+    assert!(
+        lines[2].contains("\"Dune, \"\"Part Two\"\"\"")
+            && lines[2].contains("\"Bilim, \"\"Kurgu\"\"\""),
+        "CSV must RFC-4180 quote commas and embedded double quotes"
+    );
+    let csv_file = portable_dir.join("aether-library-export.csv");
+    export_library_csv_to_file(&csv_file, &store_v2).expect("write CSV atomically");
+    assert_eq!(fs::read_to_string(&csv_file).unwrap(), csv);
+
+    // 5. Smart non-destructive merge_from_backup
+    let mut current = LibraryStore::default();
+    let c_local = current.create_collection("Yerel Favori").unwrap();
+    current.set_status(
+        "tt9999991",
+        "movie",
+        "Keep Local Only",
+        None,
+        None,
+        Some("2025".into()),
+        None,
+        Some(WatchStatus::Planned),
+    );
+    current.set_status(
+        "tt15239678",
+        "movie",
+        "Dune, \"Part Two\"",
+        None,
+        None,
+        Some("2024".into()),
+        None,
+        Some(WatchStatus::Watching),
+    );
+    current.toggle_collection("tt15239678", "movie", "Dune, \"Part Two\"", None, &c_local.id);
+    current.entries.get_mut("tt15239678").unwrap().resume_position_sec = 250.0;
+
+    let merged_count = current.merge_from_backup(store_v2.clone());
+    assert_eq!(merged_count, 2);
+    assert!(
+        current.get("tt9999991").is_some(),
+        "merge_from_backup must never delete existing local-only items"
+    );
+    assert!(current.get("tt16358384").is_some());
+    let merged_dune = current.get("tt15239678").unwrap();
+    assert_eq!(
+        merged_dune.status,
+        Some(WatchStatus::Completed),
+        "merge_from_backup must preserve richer status (Completed > Watching)"
+    );
+    assert_eq!(merged_dune.rating, Some(10), "must adopt incoming rating when local is None");
+    assert!(merged_dune.favorite, "must OR favorite flag");
+    assert_eq!(merged_dune.resume_position_sec, 900.0, "must keep max resume_position_sec");
+    assert!(merged_dune.collections.contains(&c_local.id));
+    assert!(merged_dune.collections.contains(&col.id));
+
+    let _ = fs::remove_dir_all(&root_tmp);
+
+    // 6. Structural invariants on src/app.rs (Drop flush, player exit flush, demo_showcase guard, cloud push)
+    let root = manifest_dir();
+    let app_raw = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_raw.split("#[cfg(test)]").next().unwrap_or(&app_raw);
+    for token in [
+        "pub fn flush_user_data_sync(&mut self)",
+        "last_portable_mirror: Arc<Mutex<Option<Instant>>>",
+        "pub pending_cloud_push_ids: HashSet<String>",
+        "pub cloud_push_busy: bool",
+        "pub last_cloud_push_status: Option<String>",
+        "pub portable_backup_snapshot_count: usize",
+        "pub fn push_all_to_stremio_cloud(&mut self, cx: &mut Context<Self>)",
+        "pub fn open_backup_folder(&mut self, cx: &mut Context<Self>)",
+        "Stremio Bulutuna yedeklendi (",
+        "self.library.merge_from_backup(",
+        "export_library_csv_to_file(",
+        "mirror_portable_backup(",
+    ] {
+        assert!(
+            app_prod.contains(token),
+            "src/app.rs missing zero-data-loss durability token '{token}'"
+        );
+    }
+
+    // Verify Drop for AetherApp calls flush_user_data_sync()
+    let drop_section = app_prod
+        .find("impl Drop for AetherApp")
+        .map(|i| &app_prod[i..(i + 400).min(app_prod.len())])
+        .expect("impl Drop for AetherApp must exist");
+    assert!(
+        drop_section.contains("self.flush_user_data_sync();"),
+        "Drop for AetherApp must invoke self.flush_user_data_sync()"
+    );
+
+    // Verify demo_showcase write guards inside both flush_user_data_sync and persist_library_async
+    let flush_section = app_prod
+        .find("pub fn flush_user_data_sync")
+        .map(|i| &app_prod[i..(i + 250).min(app_prod.len())])
+        .expect("flush_user_data_sync must exist");
+    assert!(
+        flush_section.contains("if self.demo_showcase") && flush_section.contains("return;"),
+        "flush_user_data_sync must early-return in demo_showcase mode"
+    );
+    let persist_section = app_prod
+        .find("fn persist_library_async")
+        .map(|i| &app_prod[i..(i + 250).min(app_prod.len())])
+        .expect("persist_library_async must exist");
+    assert!(
+        persist_section.contains("if self.demo_showcase") && persist_section.contains("return;"),
+        "persist_library_async must early-return in demo_showcase mode"
+    );
+
+    // Verify exit_player_to_previous flushes playback progress BEFORE stopping libmpv
+    let exit_section = app_prod
+        .find("pub fn exit_player_to_previous")
+        .map(|i| &app_prod[i..(i + 4000).min(app_prod.len())])
+        .expect("exit_player_to_previous must exist");
+    let flush_pos = exit_section
+        .find("update_playback_progress")
+        .expect("exit_player_to_previous must call update_playback_progress");
+    let stop_pos = exit_section
+        .find("self.mpv.stop()")
+        .expect("exit_player_to_previous must call self.mpv.stop()");
+    assert!(
+        flush_pos < stop_pos,
+        "exit_player_to_previous must flush progress BEFORE stopping libmpv"
+    );
+
+    // 7. Settings UI card ("Veri Güvencesi & Kalıcı Yedek") invariants
+    let settings_raw = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read src/ui/addons_settings.rs");
+    let settings_prod = settings_raw
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&settings_raw);
+    for token in [
+        "Veri Güvencesi & Kalıcı Yedek",
+        "Stremio Bulut (İki Yönlü Eşitleme)",
+        "Buluta Şimdi Gönder",
+        "push_all_to_stremio_cloud",
+        "Otomatik Kalıcı Yedek (Belgeler\\\\AetherPlayer)",
+        "Klasörü Aç",
+        "open_backup_folder",
+        "Taşınabilir Yedek (JSON + Excel/CSV)",
+        "Şimdi Yedekle (JSON + CSV)",
+        "Yedekten Akıllı Geri Yükle",
+    ] {
+        assert!(
+            settings_prod.contains(token),
+            "src/ui/addons_settings.rs missing durability UI token '{token}'"
+        );
     }
 }
