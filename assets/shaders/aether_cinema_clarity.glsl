@@ -1,8 +1,8 @@
-//!HOOK MAIN
+//!HOOK OUTPUT
 //!BIND HOOKED
 //!DESC Aether OLED Cinema Clarity
 
-// Lightweight OLED cinema finishing pass:
+// Lightweight OLED cinema finishing pass (runs at OUTPUT post-scaling & post-HDR-tone-mapping):
 // 1. Local micro-contrast clarity (wider diagonal footprint, zero ringing)
 // 2. Subtle deep-shadow floor cleanup (reduces compressed grey lift without crushing blacks)
 // 3. Natural cinema vibrance & subtle warm midtone balance

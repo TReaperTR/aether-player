@@ -608,6 +608,66 @@ pub enum MpvPlaybackEvent {
     WindowClosed,
 }
 
+/// On-demand live streaming, audio, and color telemetry snapshot queried from `libmpv`
+/// exclusively while Stats for Nerds (`Ctrl+Shift+I`) or the X-Ray Stream Info tab is open
+/// (0% idle polling cost).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LivePlaybackTelemetry {
+    pub demuxer_cache_duration: f64,
+    pub cache_speed_bps: f64,
+    pub display_fps: f64,
+    pub audio_channels: u32,
+    pub audio_samplerate: u32,
+    pub video_primaries: String,
+    pub video_gamma: String,
+    pub video_bitrate_bps: f64,
+}
+
+/// Default bare `libmpv` User-Agent restored whenever a stream does not specify one
+/// (prevents addon custom User-Agents from leaking into subsequent IMDb CloudFront streams).
+pub const DEFAULT_MPV_USER_AGENT: &str = "libmpv";
+
+/// Extracts normalized `(user_agent, referrer, http_header_fields)` for a stream.
+///
+/// Whenever `headers` omits `User-Agent` (or supplies a blank value), `user_agent` explicitly
+/// resolves to [`DEFAULT_MPV_USER_AGENT`] (`"libmpv"`) so prior streams never leak custom UAs.
+pub fn extract_stream_http_headers(
+    headers: Option<&BTreeMap<String, String>>,
+) -> (String, String, String) {
+    let mut custom_ua: Option<&str> = None;
+    let mut custom_referrer: Option<&str> = None;
+    let mut field_pairs = Vec::new();
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            if k.eq_ignore_ascii_case("user-agent") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    custom_ua = Some(trimmed);
+                }
+            } else if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("referrer") {
+                custom_referrer = Some(v.as_str());
+            } else {
+                field_pairs.push(format!("{k}: {v}"));
+            }
+        }
+    }
+    (
+        custom_ua.unwrap_or(DEFAULT_MPV_USER_AGENT).to_string(),
+        custom_referrer.unwrap_or("").to_string(),
+        field_pairs.join(","),
+    )
+}
+
+pub(crate) fn apply_stream_http_headers(
+    raw: &RawMpv,
+    headers: Option<&BTreeMap<String, String>>,
+) {
+    let (user_agent, referrer, field_pairs) = extract_stream_http_headers(headers);
+    let _ = raw.set_property_string("user-agent", &user_agent);
+    let _ = raw.set_property_string("referrer", &referrer);
+    let _ = raw.set_property_string("http-header-fields", &field_pairs);
+}
+
 /// Thread-safe playback snapshot emitted by [`MpvController`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MpvState {
@@ -2288,7 +2348,8 @@ impl MpvController {
             let _ = apply_night_mode_af_raw(&raw, true);
         }
         let _ = apply_sub_style_raw(&raw, snapshot.sub_style);
-        let applied_shaders = apply_shader_profile_raw(&raw, snapshot.shader_profile, gpu_direct).ok();
+        let applied_shaders =
+            apply_shader_profile_raw(&raw, snapshot.shader_profile, gpu_direct, &initial_vo).ok();
 
         let session_id = self.inner.next_session_id.fetch_add(1, Ordering::SeqCst);
 
@@ -2420,22 +2481,8 @@ impl MpvController {
         // Clear any stale frame from a previous title while the new stream connects/buffers
         self.clear_frame();
 
-        // Apply optional per-stream HTTP headers before loadfile (reset prior referrer/headers cleanly)
-        let mut custom_referrer: Option<&str> = None;
-        let mut field_pairs = Vec::new();
-        if let Some(hdrs) = headers {
-            for (k, v) in hdrs {
-                if k.eq_ignore_ascii_case("user-agent") {
-                    let _ = raw.set_property_string("user-agent", v);
-                } else if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("referrer") {
-                    custom_referrer = Some(v.as_str());
-                } else {
-                    field_pairs.push(format!("{k}: {v}"));
-                }
-            }
-        }
-        let _ = raw.set_property_string("referrer", custom_referrer.unwrap_or(""));
-        let _ = raw.set_property_string("http-header-fields", &field_pairs.join(","));
+        // Apply optional per-stream HTTP headers before loadfile (always resets user-agent/referrer/headers cleanly)
+        apply_stream_http_headers(&raw, headers);
         let _ = raw.set_property_string("stream-lavf-o", stream_lavf_o_for_url(trimmed));
 
         let display_title = title
@@ -3108,6 +3155,60 @@ impl MpvController {
         Ok(())
     }
 
+    /// Queries live streaming, audio, and color telemetry properties from `libmpv` ON DEMAND.
+    ///
+    /// Intended to be polled at 1 Hz ONLY while Stats for Nerds (`Ctrl+Shift+I`) or the X-Ray
+    /// Stream Info tab is open (0% idle cost when closed).
+    pub fn query_live_telemetry(&self) -> LivePlaybackTelemetry {
+        let Some(raw) = self.current_raw() else {
+            return LivePlaybackTelemetry::default();
+        };
+
+        let non_neg_f64 = |name: &str| -> f64 {
+            raw.get_property_f64(name)
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0)
+        };
+        let non_neg_u32 = |name: &str| -> u32 {
+            raw.get_property_i64(name)
+                .ok()
+                .filter(|&v| v > 0)
+                .map(|v| v.min(u32::MAX as i64) as u32)
+                .unwrap_or(0)
+        };
+        let clean_str = |name: &str| -> String {
+            raw.get_property_string(name)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let cache_speed_bps = raw
+            .get_property_f64("cache-speed")
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| {
+                raw.get_property_i64("cache-speed")
+                    .ok()
+                    .filter(|&v| v >= 0)
+                    .map(|v| v as f64)
+            })
+            .unwrap_or(0.0);
+
+        LivePlaybackTelemetry {
+            demuxer_cache_duration: non_neg_f64("demuxer-cache-duration"),
+            cache_speed_bps,
+            display_fps: non_neg_f64("display-fps"),
+            audio_channels: non_neg_u32("audio-params/channel-count"),
+            audio_samplerate: non_neg_u32("audio-params/samplerate"),
+            video_primaries: clean_str("video-params/primaries"),
+            video_gamma: clean_str("video-params/gamma"),
+            video_bitrate_bps: non_neg_f64("video-bitrate"),
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Real GPU GLSL Shader Profiles (`Off`, `Pure4kHdr`, `CinemaClarity`, `AnimeCrisp`, `Fast1080p`)
     // ------------------------------------------------------------------------
@@ -3120,8 +3221,9 @@ impl MpvController {
     /// live inside `libmpv` with zero FPS collapse.
     pub fn apply_shader_profile(&self, profile: ShaderProfile) -> Result<ShaderApplyResult> {
         let is_gpu = self.is_gpu_direct_surface();
+        let vo_backend = self.inner.state.read().vo_backend.clone();
         let res = if let Some(raw) = self.current_raw() {
-            apply_shader_profile_raw(&raw, profile, is_gpu)?
+            apply_shader_profile_raw(&raw, profile, is_gpu, &vo_backend)?
         } else {
             let glsl_files = discover_shader_files(profile);
             ShaderApplyResult {
@@ -3644,6 +3746,41 @@ pub const MPV_STREAM_TUNING_OPTIONS: &[(&str, &str)] = &[
     ("stream-lavf-o", MPV_STREAM_LAVF_O_BASE),
 ];
 
+/// Audio downmix & playback-speed fidelity options for 5.1/7.1 -> 2.0 stereo clarity.
+///
+/// NOTE: `ad-lavc-downmix=no` is REQUIRED so `libswresample` performs the downmix inside
+/// mpv and `audio-normalize-downmix=yes` actually activates (preventing muffled center dialogue
+/// and multi-channel clipping).
+pub const MPV_AUDIO_FIDELITY_OPTIONS: &[(&str, &str)] = &[
+    ("audio-channels", "auto-safe"),
+    ("ad-lavc-downmix", "no"),
+    ("audio-normalize-downmix", "yes"),
+    ("audio-pitch-correction", "yes"),
+];
+
+/// Returns the optimal HDR-to-SDR tone-mapping operator for a `vo` backend:
+/// `spline` on `vo=gpu-next` (`libplacebo`), `bt.2446a` on legacy `vo=gpu`.
+pub fn preferred_tone_mapping_for_vo(vo_name: &str) -> &'static str {
+    if vo_name.trim().eq_ignore_ascii_case("gpu") {
+        "bt.2446a"
+    } else {
+        "spline"
+    }
+}
+
+/// HDR10 / Dolby Vision -> SDR tone-mapping & color-pipeline options applied to GPU sessions.
+pub fn hdr_to_sdr_options_for_vo(vo_name: &str) -> [(&'static str, &'static str); 7] {
+    [
+        ("target-colorspace-hint", "no"),
+        ("gamut-mapping-mode", "perceptual"),
+        ("tone-mapping", preferred_tone_mapping_for_vo(vo_name)),
+        ("hdr-compute-peak", "yes"),
+        ("allow-delayed-peak-detect", "yes"),
+        ("hdr-peak-percentile", "99.995"),
+        ("dither-depth", "auto"),
+    ]
+}
+
 fn set_best_effort_option(raw: &RawMpv, name: &str, value: &str) {
     if let Err(err) = raw.set_option_string(name, value) {
         log::debug!("libmpv optional tuning {name}={value} skipped: {err}");
@@ -3660,6 +3797,9 @@ fn configure_common_mpv_options(raw: &RawMpv) {
     set_best_effort_option(raw, "load-auto-profiles", "no");
     set_best_effort_option(raw, "load-select", "no");
     set_best_effort_option(raw, "audio-client-name", "AetherPlayer");
+    for &(name, value) in MPV_AUDIO_FIDELITY_OPTIONS {
+        set_best_effort_option(raw, name, value);
+    }
     let _ = raw.set_option_string("keep-open", "yes");
     let _ = raw.set_option_string("sub-auto", "no");
     let _ = raw.set_option_string("volume-max", "200");
@@ -3731,6 +3871,11 @@ fn try_init_gpu_mpv(
     let _ = raw.set_option_string("deband-threshold", "35");
     let _ = raw.set_option_string("deband-range", "16");
     let _ = raw.set_option_string("deband-grain", "12");
+
+    // Accurate HDR10 / Dolby Vision -> SDR tone-mapping locked to GPUI's SDR swapchain
+    for (name, value) in hdr_to_sdr_options_for_vo(vo_name) {
+        set_best_effort_option(&raw, name, value);
+    }
 
     let _ = raw.request_log_messages("warn");
     raw.initialize()?;
@@ -3893,6 +4038,7 @@ fn apply_shader_profile_raw(
     raw: &RawMpv,
     profile: ShaderProfile,
     is_gpu: bool,
+    vo_name: &str,
 ) -> Result<ShaderApplyResult> {
     let glsl_files = discover_shader_files(profile);
     let glsl_str = format_mpv_shader_list(&glsl_files);
@@ -3900,46 +4046,26 @@ fn apply_shader_profile_raw(
     let _ = raw.set_property_string("glsl-shaders", &glsl_str);
     let _ = raw.set_property_f64("sharpen", 0.0);
 
+    // Preserve dynamic HDR peak detection and high-fidelity tone-mapping across ALL profiles
+    // so HDR10 / Dolby Vision streams NEVER crush into washed-out gray!
+    let preferred_tm = preferred_tone_mapping_for_vo(vo_name);
+    if raw.set_property_string("tone-mapping", preferred_tm).is_err() {
+        let _ = raw.set_property_string("tone-mapping", "bt.2446a");
+    }
+    let _ = raw.set_property_flag("hdr-compute-peak", true);
+
     match profile {
-        ShaderProfile::Off => {
+        ShaderProfile::Off | ShaderProfile::Fast1080p => {
             let _ = raw.set_property_string("scale", "bilinear");
             let _ = raw.set_property_string("cscale", "bilinear");
             let _ = raw.set_property_string("dscale", "bilinear");
             let _ = raw.set_property_flag("deband", false);
-            let _ = raw.set_property_string("tone-mapping", "auto");
-            let _ = raw.set_property_flag("hdr-compute-peak", false);
         }
-        ShaderProfile::Pure4kHdr => {
+        ShaderProfile::Pure4kHdr | ShaderProfile::CinemaClarity | ShaderProfile::AnimeCrisp => {
             let _ = raw.set_property_string("scale", "spline36");
             let _ = raw.set_property_string("cscale", "spline36");
             let _ = raw.set_property_string("dscale", "mitchell");
             let _ = raw.set_property_flag("deband", true);
-            let _ = raw.set_property_string("tone-mapping", "bt.2446a");
-            let _ = raw.set_property_flag("hdr-compute-peak", true);
-        }
-        ShaderProfile::CinemaClarity => {
-            let _ = raw.set_property_string("scale", "spline36");
-            let _ = raw.set_property_string("cscale", "spline36");
-            let _ = raw.set_property_string("dscale", "mitchell");
-            let _ = raw.set_property_flag("deband", true);
-            let _ = raw.set_property_string("tone-mapping", "bt.2446a");
-            let _ = raw.set_property_flag("hdr-compute-peak", true);
-        }
-        ShaderProfile::AnimeCrisp => {
-            let _ = raw.set_property_string("scale", "spline36");
-            let _ = raw.set_property_string("cscale", "spline36");
-            let _ = raw.set_property_string("dscale", "mitchell");
-            let _ = raw.set_property_flag("deband", true);
-            let _ = raw.set_property_string("tone-mapping", "auto");
-            let _ = raw.set_property_flag("hdr-compute-peak", false);
-        }
-        ShaderProfile::Fast1080p => {
-            let _ = raw.set_property_string("scale", "bilinear");
-            let _ = raw.set_property_string("cscale", "bilinear");
-            let _ = raw.set_property_string("dscale", "bilinear");
-            let _ = raw.set_property_flag("deband", false);
-            let _ = raw.set_property_string("tone-mapping", "auto");
-            let _ = raw.set_property_flag("hdr-compute-peak", false);
         }
     }
 
@@ -4920,9 +5046,14 @@ mod tests {
             recommend_shader_profile(true, 1920, 1080, false),
             ShaderProfile::AnimeCrisp
         );
+        // 4K / HDR / DV animation or anime MUST select Pure4kHdr ahead of AnimeCrisp!
         assert_eq!(
             recommend_shader_profile(true, 3840, 2160, true),
-            ShaderProfile::AnimeCrisp
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            recommend_shader_profile(true, 1920, 1080, true),
+            ShaderProfile::Pure4kHdr
         );
         assert_eq!(
             recommend_shader_profile(false, 3840, 2160, false),
@@ -4936,6 +5067,137 @@ mod tests {
             recommend_shader_profile(false, 1920, 1080, false),
             ShaderProfile::CinemaClarity
         );
+    }
+
+    #[test]
+    fn hdr_tone_mapping_audio_downmix_user_agent_reset_and_live_telemetry_work_cleanly() {
+        // 1. HDR-to-SDR option contract for gpu-next vs legacy gpu
+        assert_eq!(preferred_tone_mapping_for_vo("gpu-next"), "spline");
+        assert_eq!(preferred_tone_mapping_for_vo("gpu"), "bt.2446a");
+        let gpu_next_hdr = hdr_to_sdr_options_for_vo("gpu-next");
+        assert!(gpu_next_hdr.contains(&("target-colorspace-hint", "no")));
+        assert!(gpu_next_hdr.contains(&("gamut-mapping-mode", "perceptual")));
+        assert!(gpu_next_hdr.contains(&("tone-mapping", "spline")));
+        assert!(gpu_next_hdr.contains(&("hdr-compute-peak", "yes")));
+        assert!(gpu_next_hdr.contains(&("allow-delayed-peak-detect", "yes")));
+        assert!(gpu_next_hdr.contains(&("hdr-peak-percentile", "99.995")));
+        assert!(gpu_next_hdr.contains(&("dither-depth", "auto")));
+
+        let gpu_legacy_hdr = hdr_to_sdr_options_for_vo("gpu");
+        assert!(gpu_legacy_hdr.contains(&("tone-mapping", "bt.2446a")));
+
+        // 2. Audio 5.1 -> 2.0 downmix contract (ad-lavc-downmix=no MUST pair with audio-normalize-downmix=yes)
+        assert!(MPV_AUDIO_FIDELITY_OPTIONS.contains(&("audio-channels", "auto-safe")));
+        assert!(MPV_AUDIO_FIDELITY_OPTIONS.contains(&("ad-lavc-downmix", "no")));
+        assert!(MPV_AUDIO_FIDELITY_OPTIONS.contains(&("audio-normalize-downmix", "yes")));
+        assert!(MPV_AUDIO_FIDELITY_OPTIONS.contains(&("audio-pitch-correction", "yes")));
+
+        // 3. Pure HTTP header extraction always resets missing/blank User-Agent to "libmpv"
+        let (ua_none, ref_none, fields_none) = extract_stream_http_headers(None);
+        assert_eq!(ua_none, DEFAULT_MPV_USER_AGENT);
+        assert_eq!(ref_none, "");
+        assert_eq!(fields_none, "");
+
+        let mut custom = BTreeMap::new();
+        custom.insert("User-Agent".to_string(), "CustomAddon/1.0".to_string());
+        custom.insert("Referer".to_string(), "https://addon.example/".to_string());
+        custom.insert("X-Token".to_string(), "abc123".to_string());
+        let (ua_custom, ref_custom, fields_custom) = extract_stream_http_headers(Some(&custom));
+        assert_eq!(ua_custom, "CustomAddon/1.0");
+        assert_eq!(ref_custom, "https://addon.example/");
+        assert_eq!(fields_custom, "X-Token: abc123");
+
+        let mut blank_ua = BTreeMap::new();
+        blank_ua.insert("User-Agent".to_string(), "   ".to_string());
+        let (ua_blank, _, _) = extract_stream_http_headers(Some(&blank_ua));
+        assert_eq!(ua_blank, DEFAULT_MPV_USER_AGENT);
+
+        // 4. Live libmpv verification (audio options, HDR preservation across all 5 shader profiles,
+        //    user-agent reset across streams, and on-demand LivePlaybackTelemetry!)
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        let ctrl = MpvController::with_config(MpvInitConfig::headless());
+        // Before session init, query_live_telemetry returns zeroed Default with 0 cost
+        assert_eq!(ctrl.query_live_telemetry(), LivePlaybackTelemetry::default());
+
+        ctrl.ensure_session().expect("headless init");
+        let raw = ctrl.current_raw().expect("active raw");
+
+        assert_eq!(
+            raw.get_property_string("audio-channels")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("auto-safe")
+        );
+        assert_eq!(
+            raw.get_property_flag("ad-lavc-downmix").ok(),
+            Some(false)
+        );
+        assert_eq!(
+            raw.get_property_flag("audio-normalize-downmix").ok(),
+            Some(true)
+        );
+        assert_eq!(
+            raw.get_property_flag("audio-pitch-correction").ok(),
+            Some(true)
+        );
+
+        // Switching across ALL 5 shader profiles MUST keep hdr-compute-peak=true and spline/bt.2446a!
+        for &profile in ShaderProfile::all() {
+            ctrl.apply_shader_profile(profile)
+                .expect("apply_shader_profile");
+            assert_eq!(
+                raw.get_property_flag("hdr-compute-peak").ok(),
+                Some(true),
+                "hdr-compute-peak must NEVER be disabled for {profile:?}"
+            );
+            let tm = raw
+                .get_property_string("tone-mapping")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            assert!(
+                tm == "spline" || tm == "bt.2446a",
+                "tone-mapping must stay spline or bt.2446a for {profile:?}, got '{tm}'"
+            );
+        }
+
+        // Setting a custom User-Agent then omitting it on the next stream resets user-agent -> "libmpv"
+        apply_stream_http_headers(&raw, Some(&custom));
+        assert_eq!(
+            raw.get_property_string("user-agent")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("CustomAddon/1.0")
+        );
+        apply_stream_http_headers(&raw, None);
+        assert_eq!(
+            raw.get_property_string("user-agent")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some(DEFAULT_MPV_USER_AGENT)
+        );
+        assert_eq!(
+            raw.get_property_string("referrer")
+                .ok()
+                .flatten()
+                .as_deref()
+                .unwrap_or(""),
+            ""
+        );
+
+        // query_live_telemetry succeeds cleanly on a live session without crashing
+        let telem = ctrl.query_live_telemetry();
+        assert!(telem.demuxer_cache_duration >= 0.0);
+        assert!(telem.cache_speed_bps >= 0.0);
+        assert!(telem.display_fps >= 0.0);
+        assert!(telem.video_bitrate_bps >= 0.0);
+
+        ctrl.shutdown();
     }
 
     #[cfg(target_os = "windows")]

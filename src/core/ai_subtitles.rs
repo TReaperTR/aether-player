@@ -1879,6 +1879,22 @@ async fn call_gemini_generate(
     }
 }
 
+/// Normalizes an OpenAI-compatible base URL into a `/v1/chat/completions` endpoint:
+/// - `.../chat/completions` -> unchanged
+/// - `.../v1` -> `.../v1/chat/completions`
+/// - root host (`http://127.0.0.1:1234`, `https://api.deepseek.com`) -> `<base>/v1/chat/completions`
+pub fn normalize_openai_chat_completions_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let low = base.to_ascii_lowercase();
+    if low.ends_with("/chat/completions") {
+        base.to_string()
+    } else if low.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
 async fn call_openai_compatible_chat(
     http: &reqwest::Client,
     backend: &ResolvedAiBackend,
@@ -1886,16 +1902,7 @@ async fn call_openai_compatible_chat(
     user_prompt: &str,
     include_response_format: bool,
 ) -> Result<String, AiSubtitleError> {
-    let base = backend.base_url.trim_end_matches('/');
-    let url = if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
-    } else if backend.provider == AiSubtitleProvider::BuiltinLocal {
-        format!("{base}/v1/chat/completions")
-    } else {
-        format!("{base}/chat/completions")
-    };
+    let url = normalize_openai_chat_completions_url(&backend.base_url);
 
     let temperature = if backend.provider == AiSubtitleProvider::BuiltinLocal {
         BUILTIN_LOCAL_TEMPERATURE
@@ -1988,6 +1995,108 @@ fn prepare_reverso_single_line(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn line_starts_with_speaker_dash(trimmed_line: &str) -> bool {
+    let mut s = trimmed_line;
+    while let Some(rest) = s.strip_prefix('<') {
+        if let Some(close) = rest.find('>') {
+            s = rest[close + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    s.starts_with('-') || s.starts_with('—') || s.starts_with('–')
+}
+
+/// Splits a subtitle cue into speaker turns for line-aligned translation engines (Reverso / Google GTX):
+/// - Single-speaker wrapped cues (`"Line one\nline two"`) collapse into 1 line (`["Line one line two"]`).
+/// - Multi-speaker dialogue breaks (`"- Hello\n- Hi"`, `"Wait.\n- Who?"`, `"— Yes\n— No"`) keep each
+///   speaker turn as a separate line so `\n- ` breaks are preserved after translation.
+pub(crate) fn split_cue_speaker_turns(raw: &str) -> Vec<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_lines: Vec<&str> = normalized
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if raw_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let has_subsequent_speaker_dash = raw_lines
+        .iter()
+        .skip(1)
+        .any(|line| line_starts_with_speaker_dash(line));
+
+    if !has_subsequent_speaker_dash {
+        let single = prepare_reverso_single_line(&normalized);
+        return if single.is_empty() {
+            Vec::new()
+        } else {
+            vec![single]
+        };
+    }
+
+    let mut turns: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        let compact = prepare_reverso_single_line(line);
+        if compact.is_empty() {
+            continue;
+        }
+        if turns.is_empty() || line_starts_with_speaker_dash(&compact) {
+            turns.push(compact);
+        } else if let Some(last) = turns.last_mut() {
+            last.push(' ');
+            last.push_str(&compact);
+        }
+    }
+    turns
+}
+
+fn ensure_speaker_dash_preserved(original_turn: &str, translated_turn: &str) -> String {
+    let tr = translated_turn.trim();
+    if tr.is_empty() {
+        return String::new();
+    }
+    if line_starts_with_speaker_dash(original_turn.trim()) && !line_starts_with_speaker_dash(tr) {
+        format!("- {tr}")
+    } else {
+        tr.to_string()
+    }
+}
+
+fn reassemble_speaker_turns(
+    slots: HashMap<usize, Vec<(String, Option<String>)>>,
+    out: &mut HashMap<usize, String>,
+) {
+    for (cue_id, pairs) in slots {
+        if pairs.len() == 1 {
+            if let Some(tr) = pairs.into_iter().next().and_then(|(_, tr)| tr) {
+                if !tr.is_empty() {
+                    out.insert(cue_id, tr);
+                }
+            }
+            continue;
+        }
+
+        let mut merged_lines = Vec::with_capacity(pairs.len());
+        let mut any_translated = false;
+        for (orig, tr_opt) in pairs {
+            if let Some(tr) = tr_opt {
+                let restored = ensure_speaker_dash_preserved(&orig, &tr);
+                if !restored.is_empty() {
+                    any_translated = true;
+                    merged_lines.push(restored);
+                    continue;
+                }
+            }
+            merged_lines.push(orig);
+        }
+        if any_translated && !merged_lines.is_empty() {
+            out.insert(cue_id, merged_lines.join("\n"));
+        }
+    }
 }
 
 /// Parses a Reverso Neural Context JSON response (`{"translation": ["..."]}`) into normalized text.
@@ -2143,21 +2252,28 @@ async fn translate_batch_free_cloud_reverso_with_cap(
     };
 
     let mut out = HashMap::with_capacity(batch.len());
-    let mut non_empty: Vec<(usize, String)> = Vec::with_capacity(batch.len());
+    let mut slots: HashMap<usize, Vec<(String, Option<String>)>> =
+        HashMap::with_capacity(batch.len());
+    let mut flat_items: Vec<(usize, usize, String)> = Vec::with_capacity(batch.len());
     for cue in batch {
-        let single_line = prepare_reverso_single_line(&cue.text);
-        if single_line.is_empty() {
+        let turns = split_cue_speaker_turns(&cue.text);
+        if turns.is_empty() {
             out.insert(cue.id, cue.text.clone());
         } else {
-            non_empty.push((cue.id, single_line));
+            let mut turn_slots = Vec::with_capacity(turns.len());
+            for (turn_idx, turn_text) in turns.into_iter().enumerate() {
+                turn_slots.push((turn_text.clone(), None));
+                flat_items.push((cue.id, turn_idx, turn_text));
+            }
+            slots.insert(cue.id, turn_slots);
         }
     }
 
-    if non_empty.is_empty() {
+    if flat_items.is_empty() {
         return Ok(out);
     }
 
-    let mut work_stack: Vec<&[(usize, String)]> = vec![&non_empty[..]];
+    let mut work_stack: Vec<&[(usize, usize, String)]> = vec![&flat_items[..]];
     while let Some(slice) = work_stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(AiSubtitleError::Cancelled);
@@ -2168,7 +2284,7 @@ async fn translate_batch_free_cloud_reverso_with_cap(
 
         let joined = slice
             .iter()
-            .map(|(_, line)| line.as_str())
+            .map(|(_, _, line)| line.as_str())
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -2185,17 +2301,25 @@ async fn translate_batch_free_cloud_reverso_with_cap(
         if slice.len() == 1 {
             let clean = normalize_translated_line(&translated);
             if !clean.is_empty() {
-                out.insert(slice[0].0, clean);
+                if let Some(cue_slots) = slots.get_mut(&slice[0].0) {
+                    if let Some(slot) = cue_slots.get_mut(slice[0].1) {
+                        slot.1 = Some(clean);
+                    }
+                }
             }
             continue;
         }
 
         if let Some(aligned) = split_reverso_aligned_lines(&translated, slice.len()) {
-            for ((id, _), tr) in slice.iter().zip(aligned) {
-                out.insert(*id, tr);
+            for ((cue_id, turn_idx, _), tr) in slice.iter().zip(aligned) {
+                if let Some(cue_slots) = slots.get_mut(cue_id) {
+                    if let Some(slot) = cue_slots.get_mut(*turn_idx) {
+                        slot.1 = Some(tr);
+                    }
+                }
             }
         } else {
-            // Line-count mismatch -> bisect cleanly into left & right halves (down to 1 cue)
+            // Line-count mismatch -> bisect cleanly into left & right halves (down to 1 line)
             let mid = slice.len() / 2;
             let (left, right) = slice.split_at(mid);
             work_stack.push(right);
@@ -2204,6 +2328,7 @@ async fn translate_batch_free_cloud_reverso_with_cap(
         }
     }
 
+    reassemble_speaker_turns(slots, &mut out);
     Ok(out)
 }
 
@@ -2436,21 +2561,28 @@ async fn translate_batch_google_translate_with_cap(
         .unwrap_or(GOOGLE_TRANSLATE_GTX_URL);
 
     let mut out = HashMap::with_capacity(cues.len());
-    let mut non_empty: Vec<(usize, String)> = Vec::with_capacity(cues.len());
+    let mut slots: HashMap<usize, Vec<(String, Option<String>)>> =
+        HashMap::with_capacity(cues.len());
+    let mut flat_items: Vec<(usize, usize, String)> = Vec::with_capacity(cues.len());
     for cue in cues {
-        let single_line = prepare_reverso_single_line(&cue.text);
-        if single_line.is_empty() {
+        let turns = split_cue_speaker_turns(&cue.text);
+        if turns.is_empty() {
             out.insert(cue.id, cue.text.clone());
         } else {
-            non_empty.push((cue.id, single_line));
+            let mut turn_slots = Vec::with_capacity(turns.len());
+            for (turn_idx, turn_text) in turns.into_iter().enumerate() {
+                turn_slots.push((turn_text.clone(), None));
+                flat_items.push((cue.id, turn_idx, turn_text));
+            }
+            slots.insert(cue.id, turn_slots);
         }
     }
 
-    if non_empty.is_empty() {
+    if flat_items.is_empty() {
         return Ok(out);
     }
 
-    let mut work_stack: Vec<&[(usize, String)]> = vec![&non_empty[..]];
+    let mut work_stack: Vec<&[(usize, usize, String)]> = vec![&flat_items[..]];
     while let Some(slice) = work_stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(AiSubtitleError::Cancelled);
@@ -2461,7 +2593,7 @@ async fn translate_batch_google_translate_with_cap(
 
         let joined = slice
             .iter()
-            .map(|(_, line)| line.as_str())
+            .map(|(_, _, line)| line.as_str())
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -2478,14 +2610,22 @@ async fn translate_batch_google_translate_with_cap(
         if slice.len() == 1 {
             let clean = normalize_translated_line(&translated);
             if !clean.is_empty() {
-                out.insert(slice[0].0, clean);
+                if let Some(cue_slots) = slots.get_mut(&slice[0].0) {
+                    if let Some(slot) = cue_slots.get_mut(slice[0].1) {
+                        slot.1 = Some(clean);
+                    }
+                }
             }
             continue;
         }
 
         if let Some(aligned) = split_reverso_aligned_lines(&translated, slice.len()) {
-            for ((id, _), tr) in slice.iter().zip(aligned) {
-                out.insert(*id, tr);
+            for ((cue_id, turn_idx, _), tr) in slice.iter().zip(aligned) {
+                if let Some(cue_slots) = slots.get_mut(cue_id) {
+                    if let Some(slot) = cue_slots.get_mut(*turn_idx) {
+                        slot.1 = Some(tr);
+                    }
+                }
             }
         } else {
             let mid = slice.len() / 2;
@@ -2496,6 +2636,7 @@ async fn translate_batch_google_translate_with_cap(
         }
     }
 
+    reassemble_speaker_turns(slots, &mut out);
     Ok(out)
 }
 
@@ -7363,5 +7504,180 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn openai_compatible_base_url_normalizes_root_v1_and_full_endpoints() {
+        assert_eq!(
+            normalize_openai_chat_completions_url("http://127.0.0.1:1234"),
+            "http://127.0.0.1:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_completions_url("http://127.0.0.1:1234/"),
+            "http://127.0.0.1:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_completions_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_completions_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_completions_url("https://api.groq.com/openai/v1/"),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_completions_url("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+
+        // Live mock verification: root URL without /v1 hits /v1/chat/completions
+        crate::tokio_runtime().block_on(async {
+            let seen_path = Arc::new(std::sync::Mutex::new(String::new()));
+            let seen_srv = Arc::clone(&seen_path);
+            let (base_url, srv) = spawn_mock_http_server(move |path, _hdrs, _body| {
+                *seen_srv.lock().unwrap() = path;
+                (
+                    200,
+                    json!({
+                        "choices": [{ "message": { "content": "1|Merhaba" } }]
+                    })
+                    .to_string(),
+                )
+            })
+            .await;
+
+            let backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::OpenAiCompatible,
+                base_url,
+                api_key: None,
+                model: "local-qwen".into(),
+                provider_label: "Yerel OpenAI Sunucusu".into(),
+            };
+            let res = call_openai_compatible_chat(
+                ai_subtitle_pooled_client(),
+                &backend,
+                "sys",
+                "1|Hello",
+                false,
+            )
+            .await
+            .expect("root base_url must succeed via /v1/chat/completions");
+            assert_eq!(res, "1|Merhaba");
+            assert_eq!(seen_path.lock().unwrap().as_str(), "/v1/chat/completions");
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn reverso_and_google_preserve_two_speaker_dialogue_line_breaks() {
+        assert_eq!(
+            split_cue_speaker_turns("We need to leave\nbefore dark."),
+            vec!["We need to leave before dark.".to_string()]
+        );
+        assert_eq!(
+            split_cue_speaker_turns("- Hello\n- Hi"),
+            vec!["- Hello".to_string(), "- Hi".to_string()]
+        );
+        assert_eq!(
+            split_cue_speaker_turns("- We need to\nleave now.\n- Okay!"),
+            vec!["- We need to leave now.".to_string(), "- Okay!".to_string()]
+        );
+
+        crate::tokio_runtime().block_on(async {
+            // Mock Reverso server: translates "- Hello" -> "- Merhaba" and strips dash on "- Hi" -> "Selam"
+            // to prove both dash preservation AND dash restoration on multi-speaker turns.
+            let (reverso_url, rev_srv) = spawn_mock_http_server(move |_path, _hdrs, body| {
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let input = req["input"].as_str().unwrap_or("");
+                let lines: Vec<String> = input
+                    .lines()
+                    .map(|l| match l {
+                        "- Hello" => "- Merhaba".to_string(),
+                        "- Hi" => "Selam".to_string(),
+                        "Single wrapped sentence." => "Tek sarılmış cümle.".to_string(),
+                        other => format!("TR {other}"),
+                    })
+                    .collect();
+                (200, json!({ "translation": [lines.join("\n")] }).to_string())
+            })
+            .await;
+
+            // Mock Google GTX server returning separate lines cleanly
+            let (google_url, goo_srv) = spawn_mock_http_server(move |_path, _hdrs, body| {
+                let q_raw = body.strip_prefix("q=").unwrap_or(&body);
+                let decoded = urlencoding::decode(q_raw).unwrap_or_default();
+                let lines: Vec<String> = decoded
+                    .lines()
+                    .map(|l| match l {
+                        "- Hello" => "- Merhaba".to_string(),
+                        "- Hi" => "- Selam".to_string(),
+                        "Single wrapped sentence." => "Tek sarılmış cümle.".to_string(),
+                        other => format!("GTR {other}"),
+                    })
+                    .collect();
+                (
+                    200,
+                    json!([[[lines.join("\n"), decoded, null, null, 10]], null, "en"]).to_string(),
+                )
+            })
+            .await;
+
+            let cues = vec![
+                IndexedCue {
+                    id: 1,
+                    start_sec: 1.0,
+                    end_sec: 3.0,
+                    text: "- Hello\n- Hi".to_string(),
+                },
+                IndexedCue {
+                    id: 2,
+                    start_sec: 4.0,
+                    end_sec: 6.0,
+                    text: "Single wrapped\nsentence.".to_string(),
+                },
+            ];
+
+            let http = ai_subtitle_pooled_client();
+            let rev_backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::FreeCloud,
+                base_url: reverso_url,
+                api_key: None,
+                model: FREE_CLOUD_MODEL_ID.to_string(),
+                provider_label: "Ücretsiz Bulut".to_string(),
+            };
+            let rev_map = translate_batch_free_cloud_reverso(
+                http,
+                &rev_backend,
+                &cues,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("Reverso multi-speaker translation must succeed");
+            assert_eq!(rev_map.get(&1).map(String::as_str), Some("- Merhaba\n- Selam"));
+            assert_eq!(
+                rev_map.get(&2).map(String::as_str),
+                Some("Tek sarılmış cümle.")
+            );
+
+            let goo_map = translate_batch_google_translate(
+                http,
+                &cues,
+                Some(&google_url),
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("Google multi-speaker translation must succeed");
+            assert_eq!(goo_map.get(&1).map(String::as_str), Some("- Merhaba\n- Selam"));
+            assert_eq!(
+                goo_map.get(&2).map(String::as_str),
+                Some("Tek sarılmış cümle.")
+            );
+
+            rev_srv.abort();
+            goo_srv.abort();
+        });
     }
 }

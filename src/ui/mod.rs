@@ -4,6 +4,7 @@ pub mod cinema_player;
 pub mod command_palette;
 pub mod detail;
 pub mod discover;
+pub mod downloads;
 pub mod home;
 pub mod hover_stage;
 pub mod image_cache;
@@ -987,17 +988,18 @@ pub fn render_cinema_poster_card_with_actions(
         .poster
         .clone()
         .or_else(|| metahub_poster_url(&item.id));
-    let id = item.id.clone();
-    let hover_enter_item = item.clone();
-    let hover_leave_id = item.id.clone();
-    let instant_stage_item = item.clone();
-    let list_toggle_item = item.clone();
-    let dismiss_id = item.id.clone();
-    let dismiss_title = item.name.clone();
-    let media_type = item.media_type.clone();
+    // Single Arc-shared MetaSummary replaces 3 full per-card MetaSummary clones + 6 String clones!
+    let item_arc = Arc::new(item.clone());
+    let hover_item = Arc::clone(&item_arc);
+    let click_item = Arc::clone(&item_arc);
+    let list_item = Arc::clone(&item_arc);
+    let stage_item = Arc::clone(&item_arc);
+    let dismiss_item = Arc::clone(&item_arc);
+
     let fallback_bg = t.bg_elevated;
-    let fallback_title = item.name.clone();
     let fallback_fg = t.text_muted;
+    let title_shared = SharedString::from(item.name.clone());
+    let fallback_title = title_shared.clone();
 
     let active_progress = progress_ratio.filter(|&r| r > 0.02 && r < 0.96);
     let micro_bottom = if active_progress.is_some() {
@@ -1009,34 +1011,32 @@ pub fn render_cinema_poster_card_with_actions(
     let list_btn_id = SharedString::from(format!("{element_id}-quick-list"));
     let dismiss_btn_id = SharedString::from(format!("{element_id}-quick-dismiss"));
 
-    let facts_line = subtitle_override.unwrap_or_else(|| {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(year) = item
+    let facts_line: SharedString = if let Some(sub) = subtitle_override {
+        SharedString::from(sub)
+    } else {
+        let year = item
             .release_info
             .as_deref()
-            .map(|y| y.chars().take(4).collect::<String>())
-            .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()))
-        {
-            parts.push(year);
-        }
-        if let Some(rating) = item
+            .and_then(|y| y.get(..4))
+            .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()));
+        let rating = item
             .imdb_rating
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && parse_meta_imdb(Some(s)).is_some())
-        {
-            parts.push(format!("IMDb {rating}"));
-        }
-        if parts.is_empty() {
-            if item.media_type.eq_ignore_ascii_case("series") {
-                "Dizi".to_string()
-            } else {
-                "Film".to_string()
+            .filter(|s| !s.is_empty() && parse_meta_imdb(Some(s)).is_some());
+        match (year, rating) {
+            (Some(y), Some(r)) => SharedString::from(format!("{y} · IMDb {r}")),
+            (Some(y), None) => SharedString::from(y.to_string()),
+            (None, Some(r)) => SharedString::from(format!("IMDb {r}")),
+            (None, None) => {
+                if item.media_type.eq_ignore_ascii_case("series") {
+                    SharedString::from("Dizi")
+                } else {
+                    SharedString::from("Film")
+                }
             }
-        } else {
-            parts.join(" · ")
         }
-    });
+    };
 
     div()
         .id(SharedString::from(element_id.to_string()))
@@ -1050,10 +1050,10 @@ pub fn render_cinema_poster_card_with_actions(
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
                 if !this.is_rail_dragging() {
-                    this.on_poster_card_hover_enter(hover_enter_item.clone(), cx);
+                    this.on_poster_card_hover_enter((*hover_item).clone(), cx);
                 }
             } else {
-                this.on_poster_card_hover_leave(hover_leave_id.clone(), cx);
+                this.on_poster_card_hover_leave(hover_item.id.clone(), cx);
             }
         }))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1061,7 +1061,7 @@ pub fn render_cinema_poster_card_with_actions(
                 return;
             }
             this.close_hover_stage(cx);
-            this.open_detail(media_type.clone(), id.clone(), cx);
+            this.open_detail(click_item.media_type.clone(), click_item.id.clone(), cx);
         }))
         // Full-bleed 2:3 poster artwork — quiet at rest, luminous hairline on hover
         .child(
@@ -1101,6 +1101,7 @@ pub fn render_cinema_poster_card_with_actions(
                 })
                 // Hover-only top-left 28x28 dismiss ("Ilgilenmiyorum") micro-button for recommendation rails
                 .when(show_dismiss, |el| {
+                    let dismiss_item = Arc::clone(&dismiss_item);
                     el.child(
                         div()
                             .id(dismiss_btn_id)
@@ -1131,7 +1132,11 @@ pub fn render_cinema_poster_card_with_actions(
                                 if this.should_suppress_rail_click() {
                                     return;
                                 }
-                                this.dismiss_recommendation(&dismiss_id, &dismiss_title, cx);
+                                this.dismiss_recommendation(
+                                    &dismiss_item.id,
+                                    &dismiss_item.name,
+                                    cx,
+                                );
                             }))
                             .child(icon_eye_off(t.s(13.0), rgba(0xf5f5f7e0))),
                     )
@@ -1175,7 +1180,7 @@ pub fn render_cinema_poster_card_with_actions(
                             if this.should_suppress_rail_click() {
                                 return;
                             }
-                            this.toggle_item_in_library(&list_toggle_item, cx);
+                            this.toggle_item_in_library(&list_item, cx);
                         }))
                         .child(if in_library {
                             icon_check(t.s(12.5), t.cta_text)
@@ -1212,7 +1217,7 @@ pub fn render_cinema_poster_card_with_actions(
                             if this.should_suppress_rail_click() {
                                 return;
                             }
-                            this.open_hover_stage_immediate(instant_stage_item.clone(), cx);
+                            this.open_hover_stage_immediate((*stage_item).clone(), cx);
                         }))
                         .child(icon_film_reel(t.s(12.5), rgba(0xf5f5f7a8))),
                 )
@@ -1243,7 +1248,7 @@ pub fn render_cinema_poster_card_with_actions(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .truncate()
-                        .child(item.name.clone()),
+                        .child(title_shared),
                 )
                 .child(
                     div()
@@ -1254,6 +1259,114 @@ pub fn render_cinema_poster_card_with_actions(
                 ),
         )
         .into_any_element()
+}
+
+/// Computes the inclusive-start / exclusive-end `(start, end)` card slice to mount for a
+/// virtualized horizontal scroll rail, including `2` overscan cards on each side so rapid
+/// panning and arrow glides stay 120Hz smooth without uploading off-screen textures.
+///
+/// Accepts either GPUI's native negative `offset.x` (`<= 0.0`) or positive scrolled distance (`>= 0.0`).
+pub fn compute_horizontal_card_window(
+    scroll_x: f32,
+    viewport_w: f32,
+    card_stride: f32,
+    total_cards: usize,
+) -> (usize, usize) {
+    if total_cards == 0 {
+        return (0, 0);
+    }
+    if !card_stride.is_finite() || card_stride <= 1.0 {
+        return (0, total_cards);
+    }
+    const OVERSCAN: usize = 2;
+    let scrolled_px = if scroll_x.is_finite() {
+        scroll_x.abs()
+    } else {
+        0.0
+    };
+    let effective_vp = if viewport_w.is_finite() && viewport_w > 1.0 {
+        viewport_w
+    } else {
+        1440.0
+    };
+    let first_visible = (scrolled_px / card_stride).floor().max(0.0) as usize;
+    let visible_count = (effective_vp / card_stride).ceil().max(1.0) as usize;
+    let start = first_visible.saturating_sub(OVERSCAN).min(total_cards);
+    let end = (first_visible
+        .saturating_add(visible_count)
+        .saturating_add(OVERSCAN))
+    .min(total_cards);
+    (start, end)
+}
+
+/// Virtualized variant of [`render_horizontal_scroll_rail`] that mounts ONLY visible cards
+/// plus 2 overscan cards per side, preserving pixel-exact left/right scroll spacers and
+/// `<` / `>` smooth glide arrows.
+#[allow(clippy::too_many_arguments)]
+pub fn render_virtualized_horizontal_scroll_rail(
+    rail_id: &'static str,
+    total_cards: usize,
+    min_overflow_items: usize,
+    card_w: Pixels,
+    gap: Pixels,
+    arrow_top: Pixels,
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+    render_card: impl Fn(usize, &mut Context<AetherApp>) -> AnyElement,
+) -> AnyElement {
+    let gap_f = gap.as_f32();
+    let stride = (card_w.as_f32() + gap_f).max(1.0);
+    let scroll_x = app
+        .rail_scroll(rail_id)
+        .map(|s| s.offset().x.as_f32())
+        .unwrap_or(0.0);
+    let sidebar_w = (204.0 * t.factor).round();
+    let horiz_pad = 2.0 * (28.0 * t.factor).round();
+    let rail_vp = (app.viewport_width_px - sidebar_w - horiz_pad).max(320.0);
+    let (start, end) = compute_horizontal_card_window(scroll_x, rail_vp, stride, total_cards);
+
+    let mut children: Vec<AnyElement> = Vec::with_capacity(end.saturating_sub(start) + 2);
+    if start > 0 {
+        let left_spacer_w = ((start as f32) * stride - gap_f).max(0.0);
+        if left_spacer_w > 0.5 {
+            children.push(
+                div()
+                    .flex_shrink_0()
+                    .w(px(left_spacer_w))
+                    .h(px(1.0))
+                    .into_any_element(),
+            );
+        }
+    }
+    for idx in start..end {
+        children.push(render_card(idx, cx));
+    }
+    if end < total_cards {
+        let trailing = total_cards - end;
+        let right_spacer_w = ((trailing as f32) * stride - gap_f).max(0.0);
+        if right_spacer_w > 0.5 {
+            children.push(
+                div()
+                    .flex_shrink_0()
+                    .w(px(right_spacer_w))
+                    .h(px(1.0))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    render_horizontal_scroll_rail(
+        rail_id,
+        total_cards,
+        min_overflow_items,
+        gap,
+        arrow_top,
+        children,
+        app,
+        t,
+        cx,
+    )
 }
 
 /// Luxury 120fps mouse-scrollable horizontal rail container (Apple TV+ x Netflix craft):
@@ -2102,11 +2215,180 @@ pub fn icon_eye_off(sz: Pixels, color: Rgba) -> AnyElement {
     .into_any_element()
 }
 
+/// Monochrome sidebar Downloads icon (downward arrow into tray).
+pub fn icon_nav_downloads(sz: Pixels, color: Rgba) -> AnyElement {
+    icon_download(sz, color)
+}
+
+/// Crisp monochrome download icon (downward arrow into tray) rendered via GPUI `PathBuilder`.
+pub fn icon_download(sz: Pixels, color: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+
+            let mut shaft = PathBuilder::stroke(px(1.65));
+            shaft.move_to(pt(0.50, 0.16));
+            shaft.line_to(pt(0.50, 0.64));
+            if let Ok(path) = shaft.build() {
+                window.paint_path(path, color);
+            }
+
+            let mut head = PathBuilder::stroke(px(1.65));
+            head.move_to(pt(0.30, 0.46));
+            head.line_to(pt(0.50, 0.66));
+            head.line_to(pt(0.70, 0.46));
+            if let Ok(path) = head.build() {
+                window.paint_path(path, color);
+            }
+
+            let mut tray = PathBuilder::stroke(px(1.6));
+            tray.move_to(pt(0.18, 0.68));
+            tray.line_to(pt(0.18, 0.82));
+            tray.line_to(pt(0.82, 0.82));
+            tray.line_to(pt(0.82, 0.68));
+            if let Ok(path) = tray.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(sz)
+    .h(sz)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Crisp monochrome pause icon (two vertical bars) rendered via GPUI `PathBuilder`.
+pub fn icon_pause(sz: Pixels, color: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+
+            for (x0, x1) in [(0.26, 0.43), (0.57, 0.74)] {
+                let mut bar = PathBuilder::fill();
+                bar.move_to(pt(x0, 0.18));
+                bar.line_to(pt(x1, 0.18));
+                bar.line_to(pt(x1, 0.82));
+                bar.line_to(pt(x0, 0.82));
+                bar.close();
+                if let Ok(path) = bar.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .w(sz)
+    .h(sz)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Crisp monochrome folder icon rendered via GPUI `PathBuilder`.
+pub fn icon_folder(sz: Pixels, color: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+
+            let mut pb = PathBuilder::stroke(px(1.55));
+            pb.move_to(pt(0.14, 0.24));
+            pb.line_to(pt(0.42, 0.24));
+            pb.line_to(pt(0.50, 0.34));
+            pb.line_to(pt(0.86, 0.34));
+            pb.line_to(pt(0.86, 0.78));
+            pb.line_to(pt(0.14, 0.78));
+            pb.line_to(pt(0.14, 0.24));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(sz)
+    .h(sz)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Crisp monochrome trash bin icon rendered via GPUI `PathBuilder`.
+pub fn icon_trash(sz: Pixels, color: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+
+            // Top lid bar
+            let mut lid = PathBuilder::stroke(px(1.55));
+            lid.move_to(pt(0.18, 0.26));
+            lid.line_to(pt(0.82, 0.26));
+            if let Ok(path) = lid.build() {
+                window.paint_path(path, color);
+            }
+
+            // Lid handle
+            let mut handle = PathBuilder::stroke(px(1.5));
+            handle.move_to(pt(0.38, 0.26));
+            handle.line_to(pt(0.38, 0.16));
+            handle.line_to(pt(0.62, 0.16));
+            handle.line_to(pt(0.62, 0.26));
+            if let Ok(path) = handle.build() {
+                window.paint_path(path, color);
+            }
+
+            // Can body
+            let mut body = PathBuilder::stroke(px(1.5));
+            body.move_to(pt(0.26, 0.26));
+            body.line_to(pt(0.30, 0.84));
+            body.line_to(pt(0.70, 0.84));
+            body.line_to(pt(0.74, 0.26));
+            if let Ok(path) = body.build() {
+                window.paint_path(path, color);
+            }
+
+            // Inner vertical ribs
+            for rx in [0.43, 0.57] {
+                let mut rib = PathBuilder::stroke(px(1.35));
+                rib.move_to(pt(rx, 0.40));
+                rib.line_to(pt(rx, 0.72));
+                if let Ok(path) = rib.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .w(sz)
+    .h(sz)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Crisp monochrome scene bookmark ribbon icon rendered via GPUI `PathBuilder`.
+pub fn icon_bookmark(sz: Pixels, color: Rgba) -> AnyElement {
+    icon_nav_library(sz, color)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_responsive_grid_columns, compute_responsive_poster_card_size, format_runtime_tr,
-        format_tr_number, localize_genre_tr, sanitize_synopsis_source, truncate_words,
+        compute_horizontal_card_window, compute_responsive_grid_columns,
+        compute_responsive_poster_card_size, format_runtime_tr, format_tr_number,
+        localize_genre_tr, sanitize_synopsis_source, truncate_words,
     };
     use crate::core::config::{ThemeId, UiScale};
     use crate::ui::theme::ThemeTokens;
@@ -2183,5 +2465,36 @@ mod tests {
         assert_eq!(format_tr_number(999), "999");
         assert_eq!(format_tr_number(1240), "1.240");
         assert_eq!(format_tr_number(1_234_567), "1.234.567");
+    }
+
+    #[test]
+    fn horizontal_card_window_virtualizes_with_overscan_and_sign_agnostics() {
+        assert_eq!(compute_horizontal_card_window(0.0, 1200.0, 200.0, 0), (0, 0));
+        // At start: visible 0..6, +2 overscan right -> (0, 8)
+        assert_eq!(
+            compute_horizontal_card_window(0.0, 1200.0, 200.0, 24),
+            (0, 8)
+        );
+        // Mid-scroll (GPUI negative offset -1000px = 5 cards scrolled):
+        // first_visible=5, visible=6 -> overscan 2 on each side => (3, 13)
+        assert_eq!(
+            compute_horizontal_card_window(-1000.0, 1200.0, 200.0, 24),
+            (3, 13)
+        );
+        // Positive scroll_x produces identical window
+        assert_eq!(
+            compute_horizontal_card_window(1000.0, 1200.0, 200.0, 24),
+            (3, 13)
+        );
+        // Near end: clamped cleanly to total_cards
+        assert_eq!(
+            compute_horizontal_card_window(-4000.0, 1200.0, 200.0, 24),
+            (18, 24)
+        );
+        // Fewer cards than viewport -> mounts all
+        assert_eq!(
+            compute_horizontal_card_window(0.0, 1200.0, 200.0, 4),
+            (0, 4)
+        );
     }
 }

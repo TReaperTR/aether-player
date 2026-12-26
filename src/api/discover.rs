@@ -1,14 +1,13 @@
 use anyhow::{anyhow, Result};
 use chrono::{NaiveDate, Utc};
-use futures::future::select_ok;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use super::imdb_http::post_imdb_graphql;
 use super::stremio::{
     extract_imdb_id, metahub_background_url, metahub_poster_url, DiscoverSort, DiscoverYearRange,
     InstalledAddon, MetaSummary, StremioClient,
@@ -20,10 +19,6 @@ pub const IMDB_DISCOVER_TIMEOUT_SECS: u64 = 6;
 pub const IMDB_DISCOVER_CACHE_TTL_SECS: u64 = 30 * 60;
 pub const IMDB_DISCOVER_DEFAULT_LIMIT: usize = 48;
 const IMDB_DISCOVER_CACHE_MAX_ENTRIES: usize = 128;
-
-/// Browser User-Agent paired with mandatory `x-imdb-client-name: imdb-web-next` header
-/// (omitting `x-imdb-client-name` triggers CloudFront HTTP 403).
-const IMDB_DISCOVER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const IMDB_ADVANCED_TITLE_SEARCH_QUERY: &str = r#"query AdvSearch($first: Int!, $after: String, $constraints: AdvancedTitleSearchConstraints, $sort: AdvancedTitleSearchSort) {
   advancedTitleSearch(first: $first, after: $after, constraints: $constraints, sort: $sort) {
@@ -1233,65 +1228,17 @@ fn put_cached_discover_page(key: String, page: AdvancedDiscoverPage) {
 }
 
 // ============================================================================
-// POOLED HTTP/2 + IPv4 IMDB GRAPHQL CLIENT (SIMULTANEOUS MIRROR RACE)
+// SHARED POOLED HTTP/2 IMDB GRAPHQL DISPATCH
 // ============================================================================
 
-fn discover_pooled_http2_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(IMDB_DISCOVER_TIMEOUT_SECS))
-            .user_agent(IMDB_DISCOVER_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-fn discover_pooled_http1_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .http1_only()
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(IMDB_DISCOVER_TIMEOUT_SECS))
-            .user_agent(IMDB_DISCOVER_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-async fn post_single_discover_graphql(
-    client: &'static reqwest::Client,
-    url: &'static str,
-    body_bytes: Vec<u8>,
-) -> Result<Value> {
-    let resp = client
-        .post(url)
-        .timeout(Duration::from_secs(IMDB_DISCOVER_TIMEOUT_SECS))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header("x-imdb-client-name", "imdb-web-next")
-        .body(body_bytes)
-        .send()
-        .await
-        .map_err(|e| anyhow!("IMDb advancedTitleSearch POST {url} failed: {e:#}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!(
-            "HTTP {} from IMDb advancedTitleSearch {url}",
-            status.as_u16()
-        ));
-    }
-    let val: Value = resp.json().await?;
+async fn post_imdb_advanced_search_fast(variables: Value) -> Result<Value> {
+    let val = post_imdb_graphql(
+        IMDB_ADVANCED_TITLE_SEARCH_QUERY,
+        variables,
+        Some("AdvSearch"),
+        IMDB_DISCOVER_TIMEOUT_SECS,
+    )
+    .await?;
     if val
         .get("data")
         .and_then(|d| d.get("advancedTitleSearch"))
@@ -1307,71 +1254,10 @@ async fn post_single_discover_graphql(
             return Err(anyhow!("IMDb GraphQL error: {msg}"));
         }
         return Err(anyhow!(
-            "missing data.advancedTitleSearch in response from {url}"
+            "missing data.advancedTitleSearch in IMDb GraphQL response"
         ));
     }
     Ok(val)
-}
-
-async fn post_imdb_advanced_search_fast(variables: Value) -> Result<Value> {
-    let payload = json!({
-        "operationName": "AdvSearch",
-        "query": IMDB_ADVANCED_TITLE_SEARCH_QUERY,
-        "variables": variables,
-    });
-    let body_bytes = serde_json::to_vec(&payload)?;
-
-    let plan: [(&'static str, &'static reqwest::Client, u64); 4] = [
-        (
-            IMDB_DISCOVER_GRAPHQL_PRIMARY_URL,
-            discover_pooled_http2_client(),
-            0,
-        ),
-        (
-            IMDB_DISCOVER_GRAPHQL_FALLBACK_URL,
-            discover_pooled_http2_client(),
-            0,
-        ),
-        (
-            IMDB_DISCOVER_GRAPHQL_PRIMARY_URL,
-            discover_pooled_http1_client(),
-            950,
-        ),
-        (
-            IMDB_DISCOVER_GRAPHQL_FALLBACK_URL,
-            discover_pooled_http1_client(),
-            1000,
-        ),
-    ];
-
-    let probes: Vec<_> = plan
-        .into_iter()
-        .map(|(url, client, delay_ms)| {
-            let bytes = body_bytes.clone();
-            Box::pin(async move {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                post_single_discover_graphql(client, url, bytes).await
-            })
-        })
-        .collect();
-
-    tokio::time::timeout(
-        Duration::from_secs(IMDB_DISCOVER_TIMEOUT_SECS),
-        async move {
-            match select_ok(probes).await {
-                Ok((val, _remaining)) => Ok(val),
-                Err(last_err) => Err(anyhow!(
-                    "all IMDb advancedTitleSearch mirrors failed: {last_err}"
-                )),
-            }
-        },
-    )
-    .await
-    .map_err(|_| {
-        anyhow!("IMDb advancedTitleSearch timed out after {IMDB_DISCOVER_TIMEOUT_SECS}s")
-    })?
 }
 
 // ============================================================================
@@ -1681,12 +1567,13 @@ pub fn build_advanced_discover_variables_as_of(
     Value::Object(vars)
 }
 
-/// Rewrites raw 500KB–3MB IMDb `primaryImage.url` (`._V1_.jpg`) into crisp ~22KB
-/// `._V1_QL75_UX380_.jpg` thumbnails (22× bandwidth savings verified live!).
+/// Rewrites raw 500KB-3MB IMDb `primaryImage.url` (`._V1_.jpg`) into crisp ~18KB
+/// `._V1_QL75_UX340_.jpg` thumbnails (fits under GPUI D3D11's 512px dedicated texture cliff
+/// so posters pack cleanly into shared 1024x1024 sprite atlases).
 pub fn resize_imdb_poster_url(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.contains("._V1_.") && !trimmed.contains("_UX") {
-        trimmed.replacen("._V1_.", "._V1_QL75_UX380_.", 1)
+        trimmed.replacen("._V1_.", "._V1_QL75_UX340_.", 1)
     } else {
         trimmed.to_string()
     }
@@ -2468,11 +2355,11 @@ mod tests {
         assert_eq!(fallout.name, "Fallout");
         assert_eq!(
             fallout.poster.as_deref(),
-            Some("https://m.media-amazon.com/images/M/MV5BTest._V1_QL75_UX380_.jpg")
+            Some("https://m.media-amazon.com/images/M/MV5BTest._V1_QL75_UX340_.jpg")
         );
         assert_eq!(
             fallout.background.as_deref(),
-            Some("https://live.metahub.space/background/medium/tt12637874/img")
+            Some("https://images.metahub.space/background/medium/tt12637874/img")
         );
         assert_eq!(fallout.imdb_rating.as_deref(), Some("8.3"));
         assert_eq!(fallout.release_info.as_deref(), Some("2024–"));
@@ -2489,7 +2376,7 @@ mod tests {
         assert_eq!(mad_max.media_type, "movie");
         assert_eq!(
             mad_max.poster.as_deref(),
-            Some("https://live.metahub.space/poster/medium/tt1392190/img")
+            Some("https://images.metahub.space/poster/medium/tt1392190/img")
         );
         assert_eq!(mad_max.release_info.as_deref(), Some("2015"));
         assert_eq!(mad_max.runtime.as_deref(), Some("120 min"));

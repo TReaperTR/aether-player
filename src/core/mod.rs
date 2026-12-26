@@ -1,6 +1,7 @@
 pub mod ai_subtitles;
 pub mod calendar;
 pub mod config;
+pub mod downloads;
 pub mod library;
 pub mod local_ai;
 pub mod runtime_bootstrap;

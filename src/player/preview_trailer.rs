@@ -55,6 +55,19 @@ pub const PREVIEW_RENDER_HEIGHT: u32 = 480;
 /// Empirically verified frame throttle interval (`28ms` -> ~35fps ceiling):
 /// keeps 24/25/30fps trailers completely jitter-free while halving 60fps sources via `SKIP_RENDERING`.
 pub const PREVIEW_FRAME_MIN_INTERVAL_MS: u64 = 28;
+/// Minimum interval (`60ms`) between dark-intro visible-frame BGRA probes while
+/// `waiting_for_visible` is true (prevents ~98 MB/s 60fps BGRA churn on black fade-ins).
+pub const PREVIEW_VISIBLE_PROBE_INTERVAL_MS: u64 = 60;
+/// Fast-open & reconnect `libmpv` options applied to the inline preview player.
+pub const PREVIEW_MPV_FAST_OPEN_OPTIONS: &[(&str, &str)] = &[
+    ("load-scripts", "no"),
+    ("load-stats-overlay", "no"),
+    ("load-osd-console", "no"),
+    ("load-auto-profiles", "no"),
+    ("demuxer-lavf-probesize", "1000000"),
+    ("demuxer-lavf-analyzeduration", "1.0"),
+    ("stream-lavf-o", super::mpv_ffi::MPV_STREAM_LAVF_O_BASE),
+];
 /// Minimum sampled center-frame luminance (`0..=255`) required before publishing the first
 /// decoded frame of a new hover trailer generation (skips pitch-black rating/fade-in intros).
 pub const PREVIEW_BLACK_FRAME_LUMA_THRESHOLD: u8 = 10;
@@ -452,6 +465,30 @@ pub fn should_hold_black_initial_frame(avg_luma: u8, time_pos: f64, ready_elapse
         && ready_elapsed_secs < PREVIEW_BLACK_SKIP_MAX_SECS
 }
 
+/// Returns `true` when the preview render loop should skip rendering the current callback
+/// via `MPV_RENDER_PARAM_SKIP_RENDERING=1`:
+/// - While waiting for the first non-black visible frame (`waiting_for_visible == true`),
+///   probes the very first frame immediately (`same_gen_probed == false`) and throttles
+///   subsequent dark-intro probes to `>= 60ms` (`PREVIEW_VISIBLE_PROBE_INTERVAL_MS`).
+/// - During normal visible playback, enforces the `28ms` (`PREVIEW_FRAME_MIN_INTERVAL_MS`) cap.
+#[inline]
+pub fn should_skip_preview_frame(
+    waiting_for_visible: bool,
+    same_gen_probed: bool,
+    elapsed_since_probe: Option<Duration>,
+    same_gen_rendered: bool,
+    elapsed_since_render: Option<Duration>,
+) -> bool {
+    if waiting_for_visible {
+        return same_gen_probed
+            && elapsed_since_probe
+                .is_some_and(|e| e < Duration::from_millis(PREVIEW_VISIBLE_PROBE_INTERVAL_MS));
+    }
+    same_gen_rendered
+        && elapsed_since_render
+            .is_some_and(|e| e < Duration::from_millis(PREVIEW_FRAME_MIN_INTERVAL_MS))
+}
+
 fn ensure_opaque_alpha(buf: &mut [u8]) {
     // Guarantees A=255 across the entire 848x480 BGRA frame so 2.39:1 letterbox bars
     // render as solid cinema black (#000000) rather than letting underlying posters bleed through.
@@ -549,8 +586,8 @@ fn preview_render_loop(
 ) {
     let lib = raw.lib();
     let rctx = send_rctx.0;
-    let min_interval = Duration::from_millis(PREVIEW_FRAME_MIN_INTERVAL_MS);
     let mut last_render_at: Option<Instant> = None;
+    let mut last_visible_probe: Option<(u64, Instant)> = None;
     let mut rendered_gen: u64 = 0;
     let mut has_visible_content_gen: u64 = 0;
     let mut gen_ready_since: Option<(u64, Instant)> = None;
@@ -592,12 +629,22 @@ fn preview_render_loop(
         }
 
         let waiting_for_visible = has_visible_content_gen != cur_gen;
-        let is_first_for_gen = rendered_gen != cur_gen || waiting_for_visible;
-        if !is_first_for_gen
-            && last_render_at.is_some_and(|prev| prev.elapsed() < min_interval)
-        {
+        let (same_gen_probed, elapsed_since_probe) = match last_visible_probe {
+            Some((g, at)) if g == cur_gen => (true, Some(at.elapsed())),
+            _ => (false, None),
+        };
+        if should_skip_preview_frame(
+            waiting_for_visible,
+            same_gen_probed,
+            elapsed_since_probe,
+            rendered_gen == cur_gen,
+            last_render_at.map(|prev| prev.elapsed()),
+        ) {
             skip_render_frame(lib, rctx);
             continue;
+        }
+        if waiting_for_visible {
+            last_visible_probe = Some((cur_gen, Instant::now()));
         }
 
         match render_preview_bgra_frame(lib, rctx, PREVIEW_RENDER_WIDTH, PREVIEW_RENDER_HEIGHT) {
@@ -1092,23 +1139,10 @@ impl PreviewTrailerPlayer {
             return Ok(());
         }
 
-        // Apply optional per-stream headers without clobbering mpv's default `libmpv` User-Agent
-        // unless explicitly provided (IMDb CloudFront requires bare `libmpv` User-Agent).
-        let mut custom_referrer: Option<&str> = None;
-        let mut field_pairs = Vec::new();
-        if let Some(hdrs) = headers {
-            for (k, v) in hdrs {
-                if k.eq_ignore_ascii_case("user-agent") {
-                    let _ = raw.set_property_string("user-agent", v);
-                } else if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("referrer") {
-                    custom_referrer = Some(v.as_str());
-                } else {
-                    field_pairs.push(format!("{k}: {v}"));
-                }
-            }
-        }
-        let _ = raw.set_property_string("referrer", custom_referrer.unwrap_or(""));
-        let _ = raw.set_property_string("http-header-fields", &field_pairs.join(","));
+        // Apply optional per-stream HTTP headers and ALWAYS reset user-agent back to "libmpv"
+        // when omitted (IMDb CloudFront requires bare `libmpv` User-Agent).
+        super::mpv_ffi::apply_stream_http_headers(&raw, headers);
+        let _ = raw.set_property_string("stream-lavf-o", super::mpv_ffi::stream_lavf_o_for_url(trimmed));
 
         let _ = raw.set_property_flag("mute", muted);
         let _ = raw.set_property_flag("pause", false);
@@ -1183,6 +1217,9 @@ fn configure_preview_mpv_options(raw: &RawMpv, initial_muted: bool) -> Result<()
     let _ = raw.set_option_string("demuxer-max-back-bytes", "4MiB");
     let _ = raw.set_option_string("demuxer-readahead-secs", "6");
     let _ = raw.set_option_string("network-timeout", "10");
+    for &(name, value) in PREVIEW_MPV_FAST_OPEN_OPTIONS {
+        let _ = raw.set_option_string(name, value);
+    }
 
     Ok(())
 }
@@ -1915,6 +1952,123 @@ mod tests {
 
         player.stop();
         assert!(!player.has_visible_frame());
+        player.shutdown();
+    }
+
+    #[test]
+    fn dark_intro_probe_throttle_fast_open_options_and_user_agent_reset_work() {
+        // 1. Dark-intro visible-frame probe throttle: immediate first probe, >= 60ms thereafter
+        assert!(!should_skip_preview_frame(true, false, None, false, None));
+        assert!(should_skip_preview_frame(
+            true,
+            true,
+            Some(Duration::from_millis(16)),
+            false,
+            None
+        ));
+        assert!(should_skip_preview_frame(
+            true,
+            true,
+            Some(Duration::from_millis(59)),
+            false,
+            None
+        ));
+        assert!(!should_skip_preview_frame(
+            true,
+            true,
+            Some(Duration::from_millis(60)),
+            false,
+            None
+        ));
+        // Normal playback still uses the 28ms ceiling
+        assert!(should_skip_preview_frame(
+            false,
+            true,
+            Some(Duration::from_millis(10)),
+            true,
+            Some(Duration::from_millis(16))
+        ));
+        assert!(!should_skip_preview_frame(
+            false,
+            true,
+            Some(Duration::from_millis(10)),
+            true,
+            Some(Duration::from_millis(28))
+        ));
+
+        // 2. Fast-open & reconnect option table completeness
+        for required in [
+            ("load-scripts", "no"),
+            ("load-stats-overlay", "no"),
+            ("load-osd-console", "no"),
+            ("load-auto-profiles", "no"),
+            ("demuxer-lavf-probesize", "1000000"),
+            ("demuxer-lavf-analyzeduration", "1.0"),
+        ] {
+            assert!(
+                PREVIEW_MPV_FAST_OPEN_OPTIONS.contains(&required),
+                "missing preview fast-open option {required:?}"
+            );
+        }
+        assert!(PREVIEW_MPV_FAST_OPEN_OPTIONS
+            .iter()
+            .any(|&(k, v)| k == "stream-lavf-o" && v.contains("reconnect=1")));
+
+        // 3. Live PreviewTrailerPlayer verifies options applied AND user-agent resets to "libmpv"
+        let player = PreviewTrailerPlayer::new();
+        let mut custom_hdrs = BTreeMap::new();
+        custom_hdrs.insert("User-Agent".to_string(), "PoisonedAgent/9.9".to_string());
+        player
+            .play_url_with_headers(
+                "ua:custom",
+                "av://lavfi:color=c=0x1ED760:s=320x180:r=24:d=4",
+                &custom_hdrs,
+            )
+            .expect("play preview with custom UA");
+
+        {
+            let raw = player.current_raw().expect("initialized preview raw");
+            assert_eq!(
+                raw.get_property_string("user-agent")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("PoisonedAgent/9.9")
+            );
+            assert_eq!(
+                raw.get_property_string("load-scripts")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("no")
+            );
+            assert_eq!(
+                raw.get_property_string("demuxer-lavf-probesize")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("1000000")
+            );
+        }
+
+        // Next preview omits User-Agent -> MUST reset back to bare "libmpv"!
+        player
+            .play_url(
+                "ua:default",
+                "av://lavfi:color=c=0x00A8E1:s=320x180:r=24:d=4",
+            )
+            .expect("play preview with default UA");
+        {
+            let raw = player.current_raw().expect("initialized preview raw");
+            assert_eq!(
+                raw.get_property_string("user-agent")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some(crate::player::mpv_ffi::DEFAULT_MPV_USER_AGENT)
+            );
+        }
+
         player.shutdown();
     }
 

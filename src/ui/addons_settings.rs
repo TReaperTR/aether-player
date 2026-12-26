@@ -6772,7 +6772,7 @@ mod tests {
 
     #[test]
     fn settings_cache_summaries_format_cleanly() {
-        assert_eq!(format_ram_cache_summary(42), "42 / 260 poster");
+        assert_eq!(format_ram_cache_summary(42), "42 / 160 poster");
         assert_eq!(format_disk_cache_summary(None), "Hesaplanıyor...");
         let stats = crate::DiskImageCacheStats {
             file_count: 18,

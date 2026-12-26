@@ -1,17 +1,20 @@
 use anyhow::{anyhow, Context, Result};
-use futures::future::select_ok;
+use chrono::{Datelike, NaiveDate, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::stremio::extract_imdb_id;
+use super::discover::resize_imdb_poster_url;
+use super::imdb_http::post_imdb_graphql;
+use super::stremio::{
+    extract_imdb_id, is_imdb_id, metahub_background_url, metahub_poster_url, MetaSummary,
+};
 use crate::core::config::app_data_dir;
 use crate::core::translate::{
     decode_html_entities, get_cached_turkish, is_likely_turkish,
@@ -24,6 +27,11 @@ pub const REVIEWS_FETCH_TIMEOUT_SECS: u64 = 5;
 /// Persistent disk + RAM reviews TTL: 7 days.
 pub const REVIEWS_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const REVIEWS_CACHE_MAX_ENTRIES: usize = 300;
+pub const TRIVIA_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
+pub const TRIVIA_CACHE_MAX_ENTRIES: usize = 200;
+pub const MORE_LIKE_THIS_CACHE_TTL_SECS: u64 = 30 * 60;
+const MORE_LIKE_THIS_CACHE_MAX_ENTRIES: usize = 128;
+pub const MORE_LIKE_THIS_MIN_VOTES: u64 = 500;
 pub const REVIEWS_DEFAULT_LIMIT: usize = 6;
 /// Compact body cap used during phase-1 priority translation (`<= 520` chars, safely within
 /// both Google GTX single-batch limits and MyMemory 500-char fallback); phase-2 upgrades
@@ -37,10 +45,16 @@ pub fn reviews_cache_path() -> PathBuf {
     app_data_dir().join("reviews_cache.json")
 }
 
+/// Returns `%APPDATA%\aether-gpui\trivia_cache.json`.
+pub fn trivia_cache_path() -> PathBuf {
+    app_data_dir().join("trivia_cache.json")
+}
+
 const IMDB_TITLE_REVIEWS_QUERY: &str = r#"query TitleReviews($id: ID!, $first: Int!) {
   title(id: $id) {
     id
     titleText { text }
+    certificate { rating }
     ratingsSummary { aggregateRating voteCount }
     reviews(first: $first, sort: { by: HELPFULNESS_SCORE, order: DESC }) {
       total
@@ -54,6 +68,56 @@ const IMDB_TITLE_REVIEWS_QUERY: &str = r#"query TitleReviews($id: ID!, $first: I
           submissionDate
           spoiler
           helpfulness { upVotes downVotes }
+        }
+      }
+    }
+  }
+}"#;
+
+const IMDB_TITLE_TRIVIA_QUERY: &str = r#"query TitleTrivia($id: ID!) {
+  title(id: $id) {
+    id
+    trivia(first: 6, filter: { spoilers: EXCLUDE_SPOILERS }) {
+      total
+      edges {
+        node {
+          id
+          displayableArticle { body { plainText } }
+          interestScore { usersInterested usersVoted }
+          isSpoiler
+        }
+      }
+    }
+    goofs(first: 3, filter: { spoilers: EXCLUDE_SPOILERS }) {
+      total
+      edges {
+        node {
+          id
+          category { text }
+          displayableArticle { body { plainText } }
+          isSpoiler
+        }
+      }
+    }
+  }
+}"#;
+
+const IMDB_MORE_LIKE_THIS_QUERY: &str = r#"query TitleMoreLikeThis($id: ID!) {
+  title(id: $id) {
+    id
+    moreLikeThisTitles(first: 12) {
+      edges {
+        node {
+          id
+          titleText { text }
+          titleType { id }
+          releaseYear { year endYear }
+          releaseDate { year month day }
+          primaryImage { url }
+          ratingsSummary { aggregateRating voteCount }
+          plot { plotText { plainText } }
+          titleGenres { genres { genre { text } } }
+          runtime { seconds }
         }
       }
     }
@@ -107,7 +171,44 @@ pub struct TitleReviewsBundle {
     pub imdb_id: String,
     pub aggregate_rating: Option<f32>,
     pub vote_count: Option<u64>,
+    #[serde(default)]
+    pub certificate: Option<String>,
     pub reviews: Vec<UserReview>,
+}
+
+/// Alias matching v0.7.0 blueprint terminology while keeping `TitleReviewsBundle` primary.
+pub type ReviewsBundle = TitleReviewsBundle;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImdbTriviaItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub translated_text: Option<String>,
+    #[serde(default)]
+    pub helpful_votes: u32,
+}
+
+impl ImdbTriviaItem {
+    /// Returns the Turkish translation when available and `show_original == false`, else original.
+    pub fn display_text(&self, show_original: bool) -> &str {
+        if !show_original {
+            if let Some(ref tr) = self.translated_text {
+                if !tr.trim().is_empty() {
+                    return tr.as_str();
+                }
+            }
+        }
+        self.text.as_str()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImdbTriviaBundle {
+    #[serde(default)]
+    pub trivia: Vec<ImdbTriviaItem>,
+    #[serde(default)]
+    pub goofs: Vec<ImdbTriviaItem>,
 }
 
 /// Formats IMDb vote counts in concise Turkish notation:
@@ -414,110 +515,23 @@ pub fn save_reviews_to_cache(bundle: &TitleReviewsBundle) {
 }
 
 // ============================================================================
-// POOLED HTTP/2 + IPv4 IMDB GRAPHQL CLIENT (0ms SIMULTANEOUS MIRROR RACE)
+// SHARED POOLED HTTP/2 IMDB GRAPHQL DISPATCH
 // ============================================================================
 
-fn reviews_pooled_http2_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(REVIEWS_FETCH_TIMEOUT_SECS))
-            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-fn reviews_pooled_http1_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .http1_only()
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(REVIEWS_FETCH_TIMEOUT_SECS))
-            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-async fn post_single_imdb_graphql(
-    client: &'static reqwest::Client,
-    url: &'static str,
-    body_bytes: Vec<u8>,
-) -> Result<Value> {
-    let resp = client
-        .post(url)
-        .timeout(Duration::from_secs(REVIEWS_FETCH_TIMEOUT_SECS))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header("x-imdb-client-name", "imdb-web-next")
-        .body(body_bytes)
-        .send()
-        .await
-        .map_err(|e| anyhow!("IMDb GraphQL POST {url} failed: {e:#}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("HTTP {} from IMDb GraphQL {url}", status.as_u16()));
-    }
-    let val: Value = resp.json().await?;
-    Ok(val)
-}
-
-/// Races `caching.graphql.imdb.com` and `api.graphql.imdb.com` simultaneously (`0ms` stagger)
-/// on persistent HTTP/2+IPv4 pooled clients with staggered HTTP/1.1 backup probes (`900ms`),
-/// strictly bounded by `REVIEWS_FETCH_TIMEOUT_SECS` (5s).
+/// Fetches `TitleReviews` (including `certificate { rating }`) via the shared pooled HTTP/2
+/// IMDb GraphQL client (`caching.graphql.imdb.com` at `0ms`, staggered `+380ms` fallback to
+/// `api.graphql.imdb.com`), strictly bounded by `REVIEWS_FETCH_TIMEOUT_SECS` (5s).
 async fn post_imdb_reviews_graphql_fast(clean_imdb: &str, limit: usize) -> Result<Value> {
-    let payload = json!({
-        "operationName": "TitleReviews",
-        "query": IMDB_TITLE_REVIEWS_QUERY,
-        "variables": {
+    post_imdb_graphql(
+        IMDB_TITLE_REVIEWS_QUERY,
+        json!({
             "id": clean_imdb,
             "first": limit as i64,
-        },
-    });
-    let body_bytes = serde_json::to_vec(&payload)?;
-
-    let plan: [(&'static str, &'static reqwest::Client, u64); 4] = [
-        (REVIEWS_GRAPHQL_PRIMARY_URL, reviews_pooled_http2_client(), 0),
-        (REVIEWS_GRAPHQL_FALLBACK_URL, reviews_pooled_http2_client(), 0),
-        (REVIEWS_GRAPHQL_PRIMARY_URL, reviews_pooled_http1_client(), 900),
-        (REVIEWS_GRAPHQL_FALLBACK_URL, reviews_pooled_http1_client(), 950),
-    ];
-
-    let probes: Vec<_> = plan
-        .into_iter()
-        .map(|(url, client, delay_ms)| {
-            let bytes = body_bytes.clone();
-            Box::pin(async move {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                post_single_imdb_graphql(client, url, bytes).await
-            })
-        })
-        .collect();
-
-    tokio::time::timeout(
-        Duration::from_secs(REVIEWS_FETCH_TIMEOUT_SECS),
-        async move {
-            match select_ok(probes).await {
-                Ok((val, _remaining)) => Ok(val),
-                Err(last_err) => Err(anyhow!("all IMDb GraphQL mirrors failed: {last_err}")),
-            }
-        },
+        }),
+        Some("TitleReviews"),
+        REVIEWS_FETCH_TIMEOUT_SECS,
     )
     .await
-    .map_err(|_| anyhow!("IMDb reviews timed out after {REVIEWS_FETCH_TIMEOUT_SECS}s"))?
 }
 
 // ============================================================================
@@ -561,6 +575,11 @@ pub fn parse_imdb_reviews_response(
         .and_then(trimmed_str)
         .or_else(|| extract_imdb_id(imdb_id))
         .unwrap_or_else(|| imdb_id.trim().to_string());
+
+    let certificate = title
+        .get("certificate")
+        .and_then(|c| c.get("rating"))
+        .and_then(trimmed_str);
 
     let ratings = title.get("ratingsSummary");
     let aggregate_rating = ratings
@@ -666,6 +685,7 @@ pub fn parse_imdb_reviews_response(
         imdb_id: resolved_id,
         aggregate_rating,
         vote_count,
+        certificate,
         reviews,
     })
 }
@@ -1030,6 +1050,694 @@ pub async fn fetch_title_reviews(
     Ok(bundle)
 }
 
+// ============================================================================
+// LIVE IMDB TRIVIA & GOOFS (7-DAY PERSISTENT DISK/RAM CACHE + TURKISH TRANSLATION)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTrivia {
+    bundle: ImdbTriviaBundle,
+    #[serde(default)]
+    cached_at_unix: u64,
+    #[serde(default)]
+    last_accessed_unix: u64,
+}
+
+impl CachedTrivia {
+    fn is_fresh(&self, now_unix: u64) -> bool {
+        now_unix.saturating_sub(self.cached_at_unix) < TRIVIA_CACHE_TTL_SECS
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TriviaCacheStore {
+    #[serde(default)]
+    entries: HashMap<String, CachedTrivia>,
+    #[serde(skip)]
+    seq: u64,
+}
+
+impl TriviaCacheStore {
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let now = unix_now_secs();
+        store.prune_and_enforce_cap(now, TRIVIA_CACHE_MAX_ENTRIES);
+        store
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create trivia cache dir {}", parent.display())
+            })?;
+        }
+        let json = serde_json::to_string(self)?;
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, json)
+            .with_context(|| format!("failed to write trivia cache {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.seq = 0;
+    }
+
+    pub fn get(&self, imdb_id: &str) -> Option<ImdbTriviaBundle> {
+        let key = reviews_cache_key(imdb_id)?;
+        let now = unix_now_secs();
+        let entry = self.entries.get(&key)?;
+        if entry.is_fresh(now) {
+            Some(entry.bundle.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, imdb_id: &str, bundle: ImdbTriviaBundle) -> bool {
+        let Some(key) = reviews_cache_key(imdb_id) else {
+            return false;
+        };
+        let now = unix_now_secs();
+        self.seq = self.seq.saturating_add(1);
+        let access_stamp = now
+            .saturating_mul(1_000_000)
+            .saturating_add(self.seq % 1_000_000);
+        self.entries.insert(
+            key,
+            CachedTrivia {
+                bundle,
+                cached_at_unix: now,
+                last_accessed_unix: access_stamp,
+            },
+        );
+        self.prune_and_enforce_cap(now, TRIVIA_CACHE_MAX_ENTRIES);
+        true
+    }
+
+    fn prune_and_enforce_cap(&mut self, now_unix: u64, max_entries: usize) {
+        self.entries.retain(|_, v| v.is_fresh(now_unix));
+        if self.entries.len() <= max_entries {
+            return;
+        }
+        let remove_count = self.entries.len() - max_entries;
+        let mut by_lru: Vec<(u64, u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (v.last_accessed_unix, v.cached_at_unix, k.clone()))
+            .collect();
+        by_lru.sort_unstable_by_key(|(acc, cat, _)| (*acc, *cat));
+        for (_, _, key) in by_lru.into_iter().take(remove_count) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+fn trivia_cache() -> &'static RwLock<TriviaCacheStore> {
+    static CACHE: OnceLock<RwLock<TriviaCacheStore>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(TriviaCacheStore::load_from(&trivia_cache_path())))
+}
+
+static TRIVIA_CACHE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+static TRIVIA_CACHE_WRITER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn schedule_trivia_cache_disk_save() {
+    TRIVIA_CACHE_WRITE_GEN.fetch_add(1, Ordering::SeqCst);
+    if TRIVIA_CACHE_WRITER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    spawn_reviews_bg_blocking(|| loop {
+        std::thread::sleep(Duration::from_millis(REVIEWS_CACHE_DISK_DEBOUNCE_MS));
+        let observed_gen = TRIVIA_CACHE_WRITE_GEN.load(Ordering::Acquire);
+        let snapshot = trivia_cache().read().clone();
+        let _ = snapshot.save_to(&trivia_cache_path());
+
+        if TRIVIA_CACHE_WRITE_GEN.load(Ordering::Acquire) == observed_gen {
+            TRIVIA_CACHE_WRITER_ACTIVE.store(false, Ordering::Release);
+            if TRIVIA_CACHE_WRITE_GEN.load(Ordering::Acquire) == observed_gen
+                || TRIVIA_CACHE_WRITER_ACTIVE
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+/// Clears the thread-safe in-memory IMDb trivia cache (primarily for unit tests).
+pub fn clear_trivia_cache() {
+    trivia_cache().write().clear();
+}
+
+/// Returns a fresh cached [`ImdbTriviaBundle`] synchronously (`0ms`) within the 7-day TTL.
+pub fn get_cached_imdb_trivia(imdb_id: &str) -> Option<ImdbTriviaBundle> {
+    trivia_cache().read().get(imdb_id)
+}
+
+fn put_cached_imdb_trivia(imdb_id: &str, bundle: ImdbTriviaBundle, persist_disk: bool) {
+    let changed = trivia_cache().write().insert(imdb_id, bundle);
+    if changed && persist_disk {
+        schedule_trivia_cache_disk_save();
+    }
+}
+
+/// Pure offline parser for IMDb `TitleTrivia` GraphQL responses.
+///
+/// Gracefully tolerates `trivia: null`, `goofs: null`, and soft `extensions.entitlements`
+/// warnings while strictly excluding any item flagged `isSpoiler: true`.
+pub fn parse_imdb_trivia_response(json: &Value, imdb_id: &str) -> Result<ImdbTriviaBundle> {
+    let title = json
+        .get("data")
+        .and_then(|d| d.get("title"))
+        .filter(|t| t.is_object())
+        .ok_or_else(|| {
+            if let Some(msg) = json
+                .get("errors")
+                .and_then(|e| e.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|err| err.get("message"))
+                .and_then(|m| m.as_str())
+            {
+                anyhow!("IMDb trivia GraphQL error: {msg}")
+            } else {
+                anyhow!("missing data.title in IMDb trivia response for {imdb_id}")
+            }
+        })?;
+
+    let mut trivia = Vec::new();
+    if let Some(edges) = title
+        .get("trivia")
+        .and_then(|t| t.get("edges"))
+        .and_then(|e| e.as_array())
+    {
+        for (idx, edge) in edges.iter().enumerate() {
+            let node = edge.get("node").unwrap_or(edge);
+            if node
+                .get("isSpoiler")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(raw_text) = node
+                .get("displayableArticle")
+                .and_then(|a| a.get("body"))
+                .and_then(|b| b.get("plainText"))
+                .and_then(trimmed_str)
+            else {
+                continue;
+            };
+            let clean_text =
+                truncate_word_boundary(&normalize_text_preserving_paragraphs(&decode_html_entities(&raw_text)), 520);
+            if clean_text.is_empty() {
+                continue;
+            }
+            let id = node
+                .get("id")
+                .and_then(trimmed_str)
+                .unwrap_or_else(|| format!("{imdb_id}-trv-{idx}"));
+            let helpful_votes = node
+                .get("interestScore")
+                .and_then(|s| {
+                    s.get("usersInterested")
+                        .or_else(|| s.get("usersVoted"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+
+            trivia.push(ImdbTriviaItem {
+                id,
+                text: clean_text,
+                translated_text: None,
+                helpful_votes,
+            });
+        }
+    }
+    trivia.sort_by(|a, b| b.helpful_votes.cmp(&a.helpful_votes));
+
+    let mut goofs = Vec::new();
+    if let Some(edges) = title
+        .get("goofs")
+        .and_then(|g| g.get("edges"))
+        .and_then(|e| e.as_array())
+    {
+        for (idx, edge) in edges.iter().enumerate() {
+            let node = edge.get("node").unwrap_or(edge);
+            if node
+                .get("isSpoiler")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(raw_text) = node
+                .get("displayableArticle")
+                .and_then(|a| a.get("body"))
+                .and_then(|b| b.get("plainText"))
+                .and_then(trimmed_str)
+            else {
+                continue;
+            };
+            let clean_body =
+                truncate_word_boundary(&normalize_text_preserving_paragraphs(&decode_html_entities(&raw_text)), 420);
+            if clean_body.is_empty() {
+                continue;
+            }
+            let category = node
+                .get("category")
+                .and_then(|c| c.get("text"))
+                .and_then(trimmed_str)
+                .map(|s| decode_html_entities(&s));
+            let text = match category {
+                Some(cat) if !cat.is_empty() => format!("{cat}: {clean_body}"),
+                _ => clean_body,
+            };
+            let id = node
+                .get("id")
+                .and_then(trimmed_str)
+                .unwrap_or_else(|| format!("{imdb_id}-goof-{idx}"));
+            goofs.push(ImdbTriviaItem {
+                id,
+                text,
+                translated_text: None,
+                helpful_votes: 0,
+            });
+        }
+    }
+
+    Ok(ImdbTriviaBundle { trivia, goofs })
+}
+
+/// Batch-translates spoiler-free IMDb trivia and goofs into Turkish using the shared
+/// translator + cache (`translate_batch_to_turkish`), leaving already-Turkish entries untouched.
+pub async fn translate_imdb_trivia_bundle(bundle: &mut ImdbTriviaBundle) {
+    let mut inputs: Vec<String> = Vec::new();
+    // (is_goof, index)
+    let mut slots: Vec<(bool, usize)> = Vec::new();
+
+    for (idx, item) in bundle.trivia.iter_mut().enumerate() {
+        if item.translated_text.is_some() || item.text.is_empty() || is_likely_turkish(&item.text) {
+            continue;
+        }
+        if let Some(hit) = get_cached_turkish(&item.text) {
+            item.translated_text = Some(hit);
+        } else {
+            slots.push((false, idx));
+            inputs.push(item.text.clone());
+        }
+    }
+    for (idx, item) in bundle.goofs.iter_mut().enumerate() {
+        if item.translated_text.is_some() || item.text.is_empty() || is_likely_turkish(&item.text) {
+            continue;
+        }
+        if let Some(hit) = get_cached_turkish(&item.text) {
+            item.translated_text = Some(hit);
+        } else {
+            slots.push((true, idx));
+            inputs.push(item.text.clone());
+        }
+    }
+
+    if inputs.is_empty() {
+        return;
+    }
+
+    let translated = translate_batch_to_turkish(&inputs).await;
+    for ((is_goof, idx), maybe_tr) in slots.into_iter().zip(translated.into_iter()) {
+        if let Some(tr) = maybe_tr {
+            let clean = tr.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let target = if is_goof {
+                bundle.goofs.get_mut(idx)
+            } else {
+                bundle.trivia.get_mut(idx)
+            };
+            if let Some(item) = target {
+                item.translated_text = Some(clean.to_string());
+            }
+        }
+    }
+}
+
+/// Fetches live spoiler-free IMDb Trivia & Goofs for `imdb_id` using the shared pooled HTTP/2
+/// IMDb GraphQL client, translates into Turkish, and persists to the 7-day RAM + disk cache.
+pub async fn fetch_imdb_trivia(imdb_id: &str) -> Result<ImdbTriviaBundle> {
+    let clean_imdb = extract_imdb_id(imdb_id)
+        .ok_or_else(|| anyhow!("No valid IMDb ID found in '{imdb_id}' for trivia"))?;
+
+    if let Some(cached) = get_cached_imdb_trivia(&clean_imdb) {
+        return Ok(cached);
+    }
+
+    let body = post_imdb_graphql(
+        IMDB_TITLE_TRIVIA_QUERY,
+        json!({ "id": clean_imdb }),
+        Some("TitleTrivia"),
+        6,
+    )
+    .await
+    .map_err(|e| anyhow!("IMDb trivia fetch failed for {clean_imdb}: {e}"))?;
+
+    let mut bundle = parse_imdb_trivia_response(&body, &clean_imdb)?;
+    translate_imdb_trivia_bundle(&mut bundle).await;
+    put_cached_imdb_trivia(&clean_imdb, bundle.clone(), true);
+    Ok(bundle)
+}
+
+// ============================================================================
+// LIVE IMDB `moreLikeThisTitles` (PER-TITLE RECOMMENDATIONS, RELEASED-ONLY)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CachedMoreLikeThis {
+    items: Vec<MetaSummary>,
+    cached_at: Instant,
+}
+
+fn more_like_this_cache() -> &'static RwLock<HashMap<String, CachedMoreLikeThis>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedMoreLikeThis>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Clears the 30-minute in-memory IMDb `moreLikeThisTitles` cache (primarily for unit tests).
+pub fn clear_more_like_this_cache() {
+    more_like_this_cache().write().clear();
+}
+
+/// Returns fresh cached IMDb `moreLikeThisTitles` synchronously (`0ms`) within 30 minutes.
+pub fn get_cached_imdb_more_like_this(imdb_id: &str) -> Option<Vec<MetaSummary>> {
+    let key = reviews_cache_key(imdb_id)?;
+    let ttl = Duration::from_secs(MORE_LIKE_THIS_CACHE_TTL_SECS);
+    let guard = more_like_this_cache().read();
+    let entry = guard.get(&key)?;
+    if entry.cached_at.elapsed() < ttl {
+        Some(entry.items.clone())
+    } else {
+        None
+    }
+}
+
+fn put_cached_imdb_more_like_this(imdb_id: &str, items: Vec<MetaSummary>) {
+    let Some(key) = reviews_cache_key(imdb_id) else {
+        return;
+    };
+    let ttl = Duration::from_secs(MORE_LIKE_THIS_CACHE_TTL_SECS);
+    let mut guard = more_like_this_cache().write();
+    guard.retain(|_, v| v.cached_at.elapsed() < ttl);
+    if guard.len() >= MORE_LIKE_THIS_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.cached_at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(
+        key,
+        CachedMoreLikeThis {
+            items,
+            cached_at: Instant::now(),
+        },
+    );
+}
+
+fn is_more_like_this_released_on_or_before(node: &Value, today: NaiveDate) -> bool {
+    if let Some(rd) = node.get("releaseDate").filter(|v| v.is_object()) {
+        if let Some(y) = rd.get("year").and_then(|v| v.as_i64()) {
+            let y = y as i32;
+            if y > today.year() {
+                return false;
+            }
+            if y < today.year() {
+                return true;
+            }
+            if let Some(m) = rd
+                .get("month")
+                .and_then(|v| v.as_u64())
+                .filter(|&m| (1..=12).contains(&m))
+            {
+                let m = m as u32;
+                if m > today.month() {
+                    return false;
+                }
+                if m < today.month() {
+                    return true;
+                }
+                if let Some(d) = rd
+                    .get("day")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&d| (1..=31).contains(&d))
+                {
+                    return (d as u32) <= today.day();
+                }
+                return true;
+            }
+            // Same year with missing month: allow only if year <= today.year() (voteCount >= 500
+            // already filters unscreened upcoming films).
+            return true;
+        }
+    }
+
+    if let Some(y) = node
+        .get("releaseYear")
+        .and_then(|ry| ry.get("year"))
+        .and_then(|v| v.as_i64())
+    {
+        return (y as i32) <= today.year();
+    }
+
+    false
+}
+
+/// Pure offline date-parameterized parser for IMDb `moreLikeThisTitles`.
+///
+/// Keeps only released movies/series (`releaseDate <= today && voteCount >= 500`), skips the
+/// source title itself, resizes posters to `UX340` (`images.metahub.space` fallback), and
+/// cleanly tolerates `moreLikeThisTitles: null`.
+pub fn parse_imdb_more_like_this_response_as_of(
+    json: &Value,
+    source_imdb_id: &str,
+    today: NaiveDate,
+) -> Result<Vec<MetaSummary>> {
+    let title = json
+        .get("data")
+        .and_then(|d| d.get("title"))
+        .filter(|t| t.is_object())
+        .ok_or_else(|| {
+            if let Some(msg) = json
+                .get("errors")
+                .and_then(|e| e.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|err| err.get("message"))
+                .and_then(|m| m.as_str())
+            {
+                anyhow!("IMDb moreLikeThisTitles GraphQL error: {msg}")
+            } else {
+                anyhow!("missing data.title in IMDb moreLikeThisTitles response")
+            }
+        })?;
+
+    let self_id = extract_imdb_id(source_imdb_id).map(|s| s.to_ascii_lowercase());
+    let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let Some(edges) = title
+        .get("moreLikeThisTitles")
+        .and_then(|mlt| mlt.get("edges"))
+        .and_then(|e| e.as_array())
+    else {
+        return Ok(items);
+    };
+
+    for edge in edges {
+        let node = edge.get("node").unwrap_or(edge);
+        let Some(id) = node
+            .get("id")
+            .and_then(trimmed_str)
+            .filter(|s| is_imdb_id(s))
+        else {
+            continue;
+        };
+        let id_lower = id.to_ascii_lowercase();
+        if self_id.as_deref() == Some(id_lower.as_str()) || !seen_ids.insert(id_lower) {
+            continue;
+        }
+
+        let raw_type = node
+            .get("titleType")
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str());
+        let media_type = match raw_type.map(str::trim) {
+            Some("movie" | "tvMovie") => "movie".to_string(),
+            Some("tvSeries" | "tvMiniSeries") => "series".to_string(),
+            _ => continue,
+        };
+
+        let ratings = node.get("ratingsSummary");
+        let vote_count = ratings
+            .and_then(|r| r.get("voteCount"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if vote_count < MORE_LIKE_THIS_MIN_VOTES {
+            continue;
+        }
+
+        if !is_more_like_this_released_on_or_before(node, today) {
+            continue;
+        }
+
+        let Some(name) = node
+            .get("titleText")
+            .and_then(|t| t.get("text"))
+            .and_then(trimmed_str)
+            .map(|s| decode_html_entities(&s))
+        else {
+            continue;
+        };
+
+        let poster = node
+            .get("primaryImage")
+            .and_then(|p| p.get("url"))
+            .and_then(trimmed_str)
+            .map(|u| resize_imdb_poster_url(&u))
+            .or_else(|| metahub_poster_url(&id));
+        let background = metahub_background_url(&id);
+
+        let description = node
+            .get("plot")
+            .and_then(|p| p.get("plotText"))
+            .and_then(|pt| pt.get("plainText"))
+            .and_then(trimmed_str)
+            .map(|s| decode_html_entities(&s));
+
+        let release_year_obj = node.get("releaseYear");
+        let year_opt = release_year_obj
+            .and_then(|ry| ry.get("year"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                node.get("releaseDate")
+                    .and_then(|rd| rd.get("year"))
+                    .and_then(|v| v.as_u64())
+            });
+        let end_year_opt = release_year_obj
+            .and_then(|ry| ry.get("endYear"))
+            .and_then(|v| v.as_u64());
+        let release_info = match (year_opt, end_year_opt) {
+            (Some(y), Some(ey)) if ey > y => Some(format!("{y}–{ey}")),
+            (Some(y), _) if media_type == "series" => Some(format!("{y}–")),
+            (Some(y), _) => Some(y.to_string()),
+            _ => None,
+        };
+
+        let imdb_rating = ratings
+            .and_then(|r| r.get("aggregateRating"))
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| format!("{f:.1}"));
+
+        let mut genres = Vec::new();
+        if let Some(arr) = node
+            .get("titleGenres")
+            .and_then(|tg| tg.get("genres"))
+            .and_then(|g| g.as_array())
+        {
+            for entry in arr {
+                if let Some(g_text) = entry
+                    .get("genre")
+                    .and_then(|g| g.get("text"))
+                    .and_then(trimmed_str)
+                {
+                    if !genres.iter().any(|existing: &String| existing == &g_text) {
+                        genres.push(g_text);
+                        if genres.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let runtime = node
+            .get("runtime")
+            .and_then(|r| r.get("seconds"))
+            .and_then(|v| v.as_u64())
+            .filter(|&s| s >= 60)
+            .map(|s| format!("{} min", (s + 30) / 60));
+
+        items.push(MetaSummary {
+            id,
+            media_type,
+            name,
+            poster,
+            background,
+            logo: None,
+            description,
+            release_info,
+            imdb_rating,
+            genres,
+            runtime,
+        });
+    }
+
+    Ok(items)
+}
+
+/// Parses an IMDb `moreLikeThisTitles` response using `Utc::now().date_naive()`.
+pub fn parse_imdb_more_like_this_response(
+    json: &Value,
+    source_imdb_id: &str,
+) -> Result<Vec<MetaSummary>> {
+    parse_imdb_more_like_this_response_as_of(json, source_imdb_id, Utc::now().date_naive())
+}
+
+/// Fetches real per-title IMDb `moreLikeThisTitles` recommendations for `imdb_id`
+/// (filtering `releaseDate <= today && voteCount >= 500`), cached 30 minutes in RAM.
+pub async fn fetch_imdb_more_like_this(imdb_id: &str) -> Result<Vec<MetaSummary>> {
+    let clean_imdb = extract_imdb_id(imdb_id)
+        .ok_or_else(|| anyhow!("No valid IMDb ID found in '{imdb_id}' for moreLikeThisTitles"))?;
+
+    if let Some(cached) = get_cached_imdb_more_like_this(&clean_imdb) {
+        return Ok(cached);
+    }
+
+    let body = post_imdb_graphql(
+        IMDB_MORE_LIKE_THIS_QUERY,
+        json!({ "id": clean_imdb }),
+        Some("TitleMoreLikeThis"),
+        6,
+    )
+    .await
+    .map_err(|e| anyhow!("IMDb moreLikeThisTitles fetch failed for {clean_imdb}: {e}"))?;
+
+    let items = parse_imdb_more_like_this_response(&body, &clean_imdb)?;
+    put_cached_imdb_more_like_this(&clean_imdb, items.clone());
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,6 +1765,7 @@ mod tests {
                 "title": {
                     "id": "tt15239678",
                     "titleText": { "text": "Dune: Part Two" },
+                    "certificate": { "rating": "PG-13" },
                     "ratingsSummary": {
                         "aggregateRating": 8.4,
                         "voteCount": 832981
@@ -1099,6 +1808,7 @@ mod tests {
         assert_eq!(bundle.imdb_id, "tt15239678");
         assert!((bundle.aggregate_rating.unwrap() - 8.4).abs() < 0.01);
         assert_eq!(bundle.vote_count, Some(832_981));
+        assert_eq!(bundle.certificate.as_deref(), Some("PG-13"));
         assert_eq!(bundle.reviews.len(), 2);
 
         let r0 = &bundle.reviews[0];
@@ -1183,6 +1893,7 @@ mod tests {
             imdb_id: format!("tt{:07}", 1_000_000 + num),
             aggregate_rating: Some(8.4),
             vote_count: Some(120_000),
+            certificate: Some("TV-MA".to_string()),
             reviews: vec![UserReview {
                 id: format!("rw-{num}"),
                 author: "viewer".to_string(),
@@ -1273,6 +1984,7 @@ mod tests {
             imdb_id: "tt15239678".to_string(),
             aggregate_rating: Some(8.4),
             vote_count: Some(832_981),
+            certificate: None,
             reviews: vec![UserReview {
                 id: "rw-tr-1".to_string(),
                 author: "sinema_sever".to_string(),
@@ -1298,6 +2010,229 @@ mod tests {
             bundle.reviews[0].display_title(false),
             "Harika bir bilim kurgu başyapıtı"
         );
+    }
+
+    #[test]
+    fn reviews_certificate_backwards_compat_and_imdb_trivia_goofs_parser() {
+        // Legacy cached TitleReviewsBundle JSON without `certificate` deserializes cleanly.
+        let legacy = json!({
+            "imdb_id": "tt0903747",
+            "aggregate_rating": 9.5,
+            "vote_count": 2100000,
+            "reviews": []
+        });
+        let deserialized: TitleReviewsBundle =
+            serde_json::from_value(legacy).expect("legacy bundle deser");
+        assert_eq!(deserialized.certificate, None);
+
+        // Trivia + Goofs parsing: filters spoilers, sorts by helpful votes, decodes entities,
+        // and tolerates soft `extensions.entitlements` DENY warnings.
+        let payload = json!({
+            "data": {
+                "title": {
+                    "id": "tt15239678",
+                    "trivia": {
+                        "total": 89,
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": "tr1",
+                                    "displayableArticle": { "body": { "plainText": "Filmed in Jordan &amp; Abu Dhabi." } },
+                                    "interestScore": { "usersInterested": 42, "usersVoted": 50 },
+                                    "isSpoiler": false
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tr2",
+                                    "displayableArticle": { "body": { "plainText": "Secret ending spoiler!" } },
+                                    "interestScore": { "usersInterested": 999, "usersVoted": 1000 },
+                                    "isSpoiler": true
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tr3",
+                                    "displayableArticle": { "body": { "plainText": "Hans Zimmer composed a new score." } },
+                                    "interestScore": { "usersInterested": 180, "usersVoted": 200 },
+                                    "isSpoiler": false
+                                }
+                            }
+                        ]
+                    },
+                    "goofs": {
+                        "total": 12,
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": "gf1",
+                                    "category": { "text": "Continuity" },
+                                    "displayableArticle": { "body": { "plainText": "Sand shifts between cuts." } },
+                                    "isSpoiler": false
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "gf2",
+                                    "category": { "text": "Plot holes" },
+                                    "displayableArticle": { "body": { "plainText": "Spoiler goof" } },
+                                    "isSpoiler": true
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+            "extensions": { "entitlements": { "fields": { "Title.trivia": "DENY" } } }
+        });
+
+        let parsed = parse_imdb_trivia_response(&payload, "tt15239678").expect("parse trivia");
+        assert_eq!(parsed.trivia.len(), 2);
+        // Sorted by helpful_votes descending
+        assert_eq!(parsed.trivia[0].id, "tr3");
+        assert_eq!(parsed.trivia[0].helpful_votes, 180);
+        assert_eq!(parsed.trivia[1].id, "tr1");
+        assert_eq!(parsed.trivia[1].text, "Filmed in Jordan & Abu Dhabi.");
+        assert_eq!(parsed.goofs.len(), 1);
+        assert_eq!(parsed.goofs[0].text, "Continuity: Sand shifts between cuts.");
+
+        // Graceful tolerance for `trivia: null` and `goofs: null` (policy resilience).
+        let null_payload = json!({
+            "data": {
+                "title": {
+                    "id": "tt15239678",
+                    "trivia": null,
+                    "goofs": null
+                }
+            }
+        });
+        let empty =
+            parse_imdb_trivia_response(&null_payload, "tt15239678").expect("null trivia ok");
+        assert!(empty.trivia.is_empty());
+        assert!(empty.goofs.is_empty());
+
+        // 7-day disk cache roundtrip in temp dir
+        let dir = std::env::temp_dir().join(format!(
+            "aether-gpui-trivia-cache-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("trivia_cache.json");
+        let mut store = TriviaCacheStore::default();
+        assert!(store.insert("tt15239678", parsed.clone()));
+        store.save_to(&path).expect("save trivia_cache.json");
+        let loaded = TriviaCacheStore::load_from(&path);
+        let hit = loaded.get("movie:tt15239678").expect("disk trivia hit");
+        assert_eq!(hit.trivia.len(), 2);
+        assert_eq!(hit.goofs.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imdb_more_like_this_parser_filters_unreleased_low_vote_and_self() {
+        let today = NaiveDate::from_ymd_opt(2026, 4, 20).unwrap();
+        let payload = json!({
+            "data": {
+                "title": {
+                    "id": "tt15239678",
+                    "moreLikeThisTitles": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": "tt1160419",
+                                    "titleText": { "text": "Dune" },
+                                    "titleType": { "id": "movie" },
+                                    "releaseYear": { "year": 2021, "endYear": null },
+                                    "releaseDate": { "year": 2021, "month": 10, "day": 22 },
+                                    "primaryImage": { "url": "https://m.media-amazon.com/images/M/MV5BDune._V1_.jpg" },
+                                    "ratingsSummary": { "aggregateRating": 8.0, "voteCount": 900000 },
+                                    "plot": { "plotText": { "plainText": "A mythic hero's journey." } },
+                                    "titleGenres": { "genres": [ { "genre": { "text": "Sci-Fi" } } ] },
+                                    "runtime": { "seconds": 9300 }
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tt29623480",
+                                    "titleText": { "text": "Dune: Part Three" },
+                                    "titleType": { "id": "movie" },
+                                    "releaseYear": { "year": 2026, "endYear": null },
+                                    "releaseDate": { "year": 2026, "month": 12, "day": 18 },
+                                    "primaryImage": null,
+                                    "ratingsSummary": { "aggregateRating": 9.1, "voteCount": 5000 },
+                                    "plot": null,
+                                    "titleGenres": { "genres": [] },
+                                    "runtime": null
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tt9990123",
+                                    "titleText": { "text": "Obscure Low Vote Indie" },
+                                    "titleType": { "id": "movie" },
+                                    "releaseYear": { "year": 2024, "endYear": null },
+                                    "releaseDate": { "year": 2024, "month": 2, "day": 1 },
+                                    "primaryImage": null,
+                                    "ratingsSummary": { "aggregateRating": 7.4, "voteCount": 120 },
+                                    "plot": null,
+                                    "titleGenres": { "genres": [] },
+                                    "runtime": null
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tt15239678",
+                                    "titleText": { "text": "Dune: Part Two" },
+                                    "titleType": { "id": "movie" },
+                                    "releaseYear": { "year": 2024, "endYear": null },
+                                    "releaseDate": { "year": 2024, "month": 3, "day": 1 },
+                                    "primaryImage": null,
+                                    "ratingsSummary": { "aggregateRating": 8.5, "voteCount": 800000 }
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tt0816692",
+                                    "titleText": { "text": "Interstellar" },
+                                    "titleType": { "id": "movie" },
+                                    "releaseYear": { "year": 2014, "endYear": null },
+                                    "releaseDate": { "year": 2014, "month": 11, "day": 7 },
+                                    "primaryImage": null,
+                                    "ratingsSummary": { "aggregateRating": 8.7, "voteCount": 2200000 },
+                                    "plot": null,
+                                    "titleGenres": { "genres": [ { "genre": { "text": "Adventure" } } ] },
+                                    "runtime": { "seconds": 10140 }
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "tt7777777",
+                                    "titleText": { "text": "Dune Video Game" },
+                                    "titleType": { "id": "videoGame" },
+                                    "releaseYear": { "year": 2023, "endYear": null },
+                                    "releaseDate": { "year": 2023, "month": 5, "day": 1 },
+                                    "primaryImage": null,
+                                    "ratingsSummary": { "aggregateRating": 8.0, "voteCount": 15000 }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let recs =
+            parse_imdb_more_like_this_response_as_of(&payload, "tt15239678", today).expect("parse");
+        let ids: Vec<&str> = recs.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["tt1160419", "tt0816692"]);
+        assert_eq!(
+            recs[0].poster.as_deref(),
+            Some("https://m.media-amazon.com/images/M/MV5BDune._V1_QL75_UX340_.jpg")
+        );
+        assert_eq!(
+            recs[1].poster.as_deref(),
+            Some("https://images.metahub.space/poster/medium/tt0816692/img")
+        );
+        assert_eq!(recs[0].runtime.as_deref(), Some("155 min"));
     }
 
     #[test]

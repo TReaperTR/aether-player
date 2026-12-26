@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -10,10 +11,10 @@ use chrono::Utc;
 use futures::StreamExt;
 use gpui::{
     div, image_cache, prelude::*, px, size, App, Application, Bounds, ClipboardItem, Context,
-    Entity, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, Point, Render, RenderImage, ScrollEvent,
-    ScrollHandle, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions,
+    Entity, ExternalPaths, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Render, RenderImage,
+    ScrollEvent, ScrollHandle, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions,
 };
 
 use crate::api::discover::{
@@ -25,9 +26,10 @@ use crate::api::person::{
     fetch_person_filmography, get_cached_person_filmography, PersonCredit, PersonProfile,
 };
 use crate::api::reviews::{
-    fetch_title_reviews_raw, get_cached_reviews, has_pending_review_translations,
-    translate_reviews_priority, translate_reviews_remaining, TitleReviewsBundle,
-    REVIEWS_DEFAULT_LIMIT,
+    fetch_imdb_more_like_this, fetch_imdb_trivia, fetch_title_reviews_raw,
+    get_cached_imdb_trivia, get_cached_reviews, has_pending_review_translations,
+    translate_imdb_trivia_bundle, translate_reviews_priority, translate_reviews_remaining,
+    ImdbTriviaBundle, TitleReviewsBundle, REVIEWS_DEFAULT_LIMIT,
 };
 use crate::api::stremio::{
     cached_stage1_search, curated_featured_addons, extract_imdb_id, fetch_imdb_suggestions,
@@ -61,19 +63,26 @@ use crate::core::local_ai::{
     inspect_local_ai_status, install_builtin_local_ai, stop_builtin_local_ai,
     LocalAiDownloadProgress, LocalAiInstallStatus, BUILTIN_LOCAL_AI_ENDPOINT,
 };
+use crate::core::downloads::{
+    default_download_media_dir, execute_download_item, extract_offline_embedded_subtitles_fallback,
+    prepare_offline_poster_and_subtitles, DownloadCandidateSpec, DownloadItem, DownloadLiveMetrics,
+    DownloadStatus, DownloadStore, DownloadSubtitleStatus, DownloadVideoOutcome,
+    MAX_CONCURRENT_DOWNLOADS,
+};
 use crate::core::library::{
     count_portable_snapshots, export_library_csv_to_file, import_backup_from_file,
     mirror_portable_backup, portable_backup_dir, portable_csv_export_path,
     portable_latest_backup_path, LibraryCounts, LibraryEntry, LibraryFilter, LibraryFilterTab,
-    LibrarySort, LibraryStore, WatchStatus,
+    LibrarySort, LibraryStore, RemovedContinueSnapshot, SceneBookmark, WatchStatus,
 };
 use crate::core::runtime_bootstrap::{
     bootstrap_component, probe_runtime_health, BootstrapProgress, RuntimeComponent,
     RuntimeHealthSnapshot,
 };
 use crate::core::stream_ranker::{
-    filter_and_sort_streams, rank_streams_with_context, stream_blacklist_key, RankContext,
-    RankedStream, Resolution, StreamFilter, StreamFilterOptions, StreamRankResult,
+    filter_and_sort_streams, rank_streams_with_context, select_offline_download_candidates,
+    stream_blacklist_key, RankContext, RankedStream, Resolution, StreamFilter, StreamFilterOptions,
+    StreamRankResult,
 };
 use crate::core::subtitles::{
     active_skip_segment, apply_affine_sync, check_duration_mismatch, compute_anchor_alignment,
@@ -100,14 +109,14 @@ use crate::core::updater::{
     UpdateCheckOutcome, UpdateProgress, APP_VERSION, GITHUB_RELEASES_URL,
 };
 use crate::core::win_integration::{
-    bring_hwnd_to_foreground, create_desktop_and_start_menu_shortcuts, inspect_shortcuts_status,
-    inspect_stremio_protocol, parse_stremio_deep_link, register_stremio_protocol,
-    release_single_instance_mutex, unregister_stremio_protocol, DeepLinkTarget, IpcCommand,
-    ProtocolHandlerStatus, ShortcutStatus,
+    bring_hwnd_to_foreground, create_desktop_and_start_menu_shortcuts, disk_free_space_bytes,
+    inspect_shortcuts_status, inspect_stremio_protocol, parse_stremio_deep_link,
+    pick_folder_dialog_async, register_stremio_protocol, release_single_instance_mutex,
+    unregister_stremio_protocol, DeepLinkTarget, IpcCommand, ProtocolHandlerStatus, ShortcutStatus,
 };
 use crate::player::mpv_ffi::{
-    build_screenshot_path, chapter_at_time, MpvPlaybackEvent, ScreenshotMode,
-    FAILOVER_MAX_CANDIDATES, SUB_DELAY_MAX_SECS,
+    build_screenshot_path, chapter_at_time, LivePlaybackTelemetry, MpvPlaybackEvent,
+    ScreenshotMode, FAILOVER_MAX_CANDIDATES, SUB_DELAY_MAX_SECS,
 };
 use crate::player::video_host::{
     begin_pip_window_drag, enter_pip_mode, exit_pip_mode, open_subtitle_file_dialog_async,
@@ -172,7 +181,54 @@ pub const HOVER_STAGE_FADE_IN_MS: f32 = 160.0;
 /// Brief delay (ms) before spinning up `libmpv` preview decoding after an auto-opened Hover Stage.
 pub const HOVER_TRAILER_DECODE_DELAY_MS: u64 = 150;
 
-/// Returns `true` when the pointer moved farther than `HOVER_STILLNESS_MOVE_THRESHOLD_PX` (`10px`)
+/// Canvas press-and-hold drag cancellation threshold (12px) for Netflix-style Hold-for-2x Speed.
+pub const CANVAS_HOLD_DRAG_CANCEL_PX: f32 = 12.0;
+
+/// Returns `true` when pointer drift during a canvas press exceeds `12px`, cancelling 2x hold.
+pub(crate) fn exceeds_canvas_hold_drag_threshold(start: (f32, f32), current: (f32, f32)) -> bool {
+    let dx = current.0 - start.0;
+    let dy = current.1 - start.1;
+    (dx * dx + dy * dy) > (CANVAS_HOLD_DRAG_CANCEL_PX * CANVAS_HOLD_DRAG_CANCEL_PX)
+}
+
+/// Returns enabled Starter Pack addon transport URLs that declare `"catalog"` in `resources`
+/// yet still have `catalogs.is_empty()` (v0.6.0 guest starter pack self-heal detector).
+pub(crate) fn starter_addons_needing_manifest_refresh(
+    addons: &[crate::api::stremio::InstalledAddon],
+) -> Vec<String> {
+    let norm = |raw: &str| -> String {
+        crate::api::stremio::normalize_manifest_url(raw)
+            .unwrap_or_else(|| raw.trim().to_string())
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let starter_urls: HashSet<String> = curated_featured_addons()
+        .into_iter()
+        .filter(|e| e.starter_pack)
+        .map(|e| norm(&e.transport_url))
+        .collect();
+
+    addons
+        .iter()
+        .filter(|a| {
+            a.enabled
+                && a.catalogs.is_empty()
+                && a.resources
+                    .iter()
+                    .any(|r| r.trim().eq_ignore_ascii_case("catalog"))
+                && starter_urls.contains(&norm(&a.transport_url))
+        })
+        .map(|a| a.transport_url.clone())
+        .collect()
+}
+
+/// Pure helper deciding whether releasing Space in `Route::Player` should pause playback:
+/// pauses ONLY when Space was pressed while playing, released in `< 280ms`, and 2x hold did not activate.
+pub(crate) fn should_pause_on_space_release(elapsed: Duration, hold_speed_active: bool) -> bool {
+    !hold_speed_active && elapsed < Duration::from_millis(280)
+}
+
+/// Returns `true` when pointer movement exceeds `HOVER_STILLNESS_MOVE_THRESHOLD_PX` (`10px`)
 /// from the dwell anchor, resetting the stillness-dwell timer so cursor sweeps never pop previews.
 pub fn exceeds_hover_stillness_threshold(anchor: (f32, f32), current: (f32, f32)) -> bool {
     let dx = current.0 - anchor.0;
@@ -203,6 +259,35 @@ pub fn hover_fade_opacity_for_elapsed(elapsed: Duration, pinned: bool) -> f32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct LibraryFilterCacheSig {
+    library_version: u64,
+    tab: LibraryFilterTab,
+    collection_id: Option<String>,
+    media_type: Option<String>,
+    query: String,
+    sort: LibrarySort,
+}
+
+impl LibraryFilterCacheSig {
+    fn matches(&self, library_version: u64, filter: &LibraryFilter) -> bool {
+        self.library_version == library_version
+            && self.tab == filter.tab
+            && self.collection_id.as_deref() == filter.collection_id.as_deref()
+            && self.media_type.as_deref() == filter.media_type.as_deref()
+            && self.query == filter.query
+            && self.sort == filter.sort
+    }
+
+    fn criteria_changed(&self, filter: &LibraryFilter) -> bool {
+        self.tab != filter.tab
+            || self.collection_id.as_deref() != filter.collection_id.as_deref()
+            || self.media_type.as_deref() != filter.media_type.as_deref()
+            || self.query != filter.query
+            || self.sort != filter.sort
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DiscoverCacheSig {
     discover_data_version: u64,
     home_data_version: u64,
@@ -221,14 +306,67 @@ struct DiscoverCacheSig {
     items_empty: bool,
 }
 
+impl DiscoverCacheSig {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        discover_data_version: u64,
+        home_data_version: u64,
+        library_version: u64,
+        discover_type: &str,
+        discover_genre: &str,
+        discover_theme: Option<DiscoverTheme>,
+        discover_custom_topic: &str,
+        filter: &DiscoverFilter,
+        server_filtered: bool,
+        discover_loading: bool,
+        items_empty: bool,
+    ) -> bool {
+        self.discover_data_version == discover_data_version
+            && self.home_data_version == home_data_version
+            && self.library_version == library_version
+            && self.discover_type == discover_type
+            && self.discover_genre == discover_genre
+            && self.discover_theme == discover_theme
+            && self.discover_custom_topic == discover_custom_topic
+            && self.year_range == filter.year_range
+            && self.min_imdb_bits == filter.min_imdb.map(f32::to_bits)
+            && self.hide_completed == filter.hide_completed
+            && self.sort == filter.sort
+            && self.query == filter.query
+            && self.server_filtered == server_filtered
+            && self.discover_loading == discover_loading
+            && self.items_empty == items_empty
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SearchCacheSig {
     search_data_version: u64,
     library_version: u64,
     query: String,
-    media_type: Option<String>,
+    type_filter: SearchTypeFilter,
     min_imdb_bits: Option<u32>,
     sort: DiscoverSort,
+}
+
+impl SearchCacheSig {
+    fn matches(
+        &self,
+        search_data_version: u64,
+        library_version: u64,
+        trimmed_q: &str,
+        type_filter: SearchTypeFilter,
+        min_imdb: Option<f32>,
+        sort: DiscoverSort,
+    ) -> bool {
+        self.search_data_version == search_data_version
+            && self.library_version == library_version
+            && self.query == trimmed_q
+            && self.type_filter == type_filter
+            && self.min_imdb_bits == min_imdb.map(f32::to_bits)
+            && self.sort == sort
+    }
 }
 
 /// Official SourceForge Windows `libmpv-2.dll` download directory for fresh-PC onboarding.
@@ -268,6 +406,11 @@ struct PreloadedStartupData {
     library: LibraryStore,
     catalog_cache: CatalogCache,
     sub_prefs: SubPrefsStore,
+    downloads: DownloadStore,
+    initial_calendar_schedule: Option<CalendarSchedule>,
+    backfilled_meta_count: usize,
+    libmpv_path: Option<PathBuf>,
+    download_free_bytes: Option<u64>,
     demo_showcase: bool,
 }
 
@@ -287,6 +430,11 @@ impl PreloadedStartupData {
             },
             catalog_cache: CatalogCache::load(),
             sub_prefs: SubPrefsStore::default(),
+            downloads: DownloadStore::default(),
+            initial_calendar_schedule: None,
+            backfilled_meta_count: 0,
+            libmpv_path: discover_libmpv_path(),
+            download_free_bytes: None,
             demo_showcase: true,
         }
     }
@@ -874,6 +1022,41 @@ fn library_entry_to_meta_summary(entry: &LibraryEntry) -> MetaSummary {
     }
 }
 
+fn format_continue_watching_summary_subtitle(entry: &LibraryEntry) -> Option<String> {
+    let ep_part = match (entry.last_season, entry.last_episode_num) {
+        (Some(s), Some(e)) if s > 0 && e > 0 => Some(format!("S{s} · B{e}")),
+        _ => None,
+    };
+    let rem_part = if entry.duration_sec > 60.0 && entry.resume_position_sec > 0.0 {
+        let rem_secs = (entry.duration_sec - entry.resume_position_sec).max(0.0);
+        let rem_mins = (rem_secs / 60.0).ceil() as u64;
+        if rem_mins >= 60 {
+            let h = rem_mins / 60;
+            let m = rem_mins % 60;
+            if m == 0 {
+                Some(format!("{h} sa kaldı"))
+            } else {
+                Some(format!("{h} sa {m} dk kaldı"))
+            }
+        } else if rem_mins > 0 {
+            Some(format!("{rem_mins} dk kaldı"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match (ep_part, rem_part) {
+        (Some(ep), Some(rem)) => Some(format!("{ep} · {rem}")),
+        (Some(ep), None) => Some(ep),
+        (None, Some(rem)) => Some(rem),
+        (None, None) => {
+            let pct = (entry.progress_ratio() * 100.0).round() as u32;
+            (pct > 0).then(|| format!("%{pct}"))
+        }
+    }
+}
+
 /// Pure gate determining when the single-flight next-episode prefetcher should fire.
 pub(crate) fn should_trigger_next_ep_prefetch(
     playing_trailer: bool,
@@ -934,6 +1117,7 @@ pub enum Route {
     Detail { media_type: String, id: String },
     Player,
     Library,
+    Downloads,
     Addons,
     Settings,
 }
@@ -948,8 +1132,98 @@ impl Route {
             Self::Detail { .. } => "Detay",
             Self::Player => "Oynatıcı",
             Self::Library => "Kütüphane",
+            Self::Downloads => "İndirmeler",
             Self::Addons => "Eklentiler",
             Self::Settings => "Ayarlar",
+        }
+    }
+}
+
+/// Filter tabs for the dedicated Offline Downloads manager (`Route::Downloads`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadsFilterTab {
+    #[default]
+    All,
+    Movies,
+    Series,
+}
+
+impl DownloadsFilterTab {
+    pub const ALL: &'static [DownloadsFilterTab] = &[
+        DownloadsFilterTab::All,
+        DownloadsFilterTab::Movies,
+        DownloadsFilterTab::Series,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::All => "Tümü",
+            Self::Movies => "Filmler",
+            Self::Series => "Diziler",
+        }
+    }
+}
+
+/// Search Hub type tabs (`Tümü | Filmler | Diziler | Kişiler`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTypeFilter {
+    #[default]
+    All,
+    Movies,
+    Series,
+    People,
+}
+
+impl SearchTypeFilter {
+    pub const ALL: &'static [SearchTypeFilter] = &[
+        SearchTypeFilter::All,
+        SearchTypeFilter::Movies,
+        SearchTypeFilter::Series,
+        SearchTypeFilter::People,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::All => "Tümü",
+            Self::Movies => "Filmler",
+            Self::Series => "Diziler",
+            Self::People => "Kişiler",
+        }
+    }
+
+    pub fn as_media_type(self) -> Option<&'static str> {
+        match self {
+            Self::Movies => Some("movie"),
+            Self::Series => Some("series"),
+            Self::All | Self::People => None,
+        }
+    }
+
+    pub fn from_media_type(mt: Option<&str>) -> Self {
+        match mt.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("movie") | Some("movies") => Self::Movies,
+            Some("series") | Some("tv") => Self::Series,
+            Some("people") | Some("person") => Self::People,
+            _ => Self::All,
+        }
+    }
+}
+
+/// Two-tab Prime Video X-Ray panel switcher (`Sahne & Trivia` + `Akış Bilgisi`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XrayTab {
+    #[default]
+    SceneTrivia,
+    StreamInfo,
+}
+
+impl XrayTab {
+    pub const ALL: &'static [XrayTab] = &[XrayTab::SceneTrivia, XrayTab::StreamInfo];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::SceneTrivia => "Sahne & Trivia",
+            Self::StreamInfo => "Akış Bilgisi",
         }
     }
 }
@@ -1209,31 +1483,36 @@ pub(crate) fn step_route_forward(
 }
 
 /// Computes the exact OS titlebar string for the current route and playback state.
+/// Returns `Cow::Borrowed("AetherPlayer")` on all browse routes for zero per-frame allocations!
 pub(crate) fn compute_window_title(
     route: &Route,
     now_playing_meta: Option<&MetaDetail>,
     now_playing_episode: Option<&EpisodeInfo>,
     media_title: Option<&str>,
-) -> String {
+) -> Cow<'static, str> {
     if !matches!(route, Route::Player) {
-        return "AetherPlayer".to_string();
+        return Cow::Borrowed("AetherPlayer");
     }
     if let Some(meta) = now_playing_meta {
         if let Some(ep) = now_playing_episode {
-            return format!("{} · S{} E{} — AetherPlayer", meta.name, ep.season, ep.episode);
+            return Cow::Owned(format!(
+                "{} · S{} E{} — AetherPlayer",
+                meta.name, ep.season, ep.episode
+            ));
         }
-        return format!("{} — AetherPlayer", meta.name);
+        return Cow::Owned(format!("{} — AetherPlayer", meta.name));
     }
     if let Some(title) = media_title.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("{title} — AetherPlayer");
+        return Cow::Owned(format!("{title} — AetherPlayer"));
     }
-    "AetherPlayer".to_string()
+    Cow::Borrowed("AetherPlayer")
 }
 
 /// Pure gate determining whether an `on_mpv_state_update` snapshot requires a GPUI redraw.
-/// Returns `false` during idle fullscreen D3D11 playback with HUD hidden and no overlay/state changes,
-/// gating Up-Next and Sleep countdown updates to whole-second changes only and avoiding 6Hz wakeups
-/// solely for `sub_translating` (AI progress pushes call `cx.notify()` directly).
+/// - On non-player browse routes (`!in_player_route`): notifies ONLY on state transitions,
+///   integer-second updates (passed via `countdown_whole_sec_changed`), OSD/translation changes —
+///   eliminating wasteful 6Hz background Home/Library re-renders!
+/// - During idle fullscreen D3D11 playback with HUD hidden and no overlay/state changes: returns `false`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_notify_mpv_update(
     in_player_route: bool,
@@ -1247,7 +1526,13 @@ pub(crate) fn should_notify_mpv_update(
     osd_active_or_changed: bool,
     sub_translating_changed: bool,
 ) -> bool {
-    if !in_player_route || !gpu_direct_active {
+    if !in_player_route {
+        return state_changed
+            || countdown_whole_sec_changed
+            || osd_active_or_changed
+            || sub_translating_changed;
+    }
+    if !gpu_direct_active {
         return true;
     }
     hud_visible_before_or_after
@@ -1596,6 +1881,7 @@ pub enum PendingPlaybackAction {
         use_failover: bool,
         resume_pos: Option<f64>,
     },
+    PlayOfflineDownload(String),
 }
 
 pub(crate) fn is_smoke_test_process() -> bool {
@@ -1738,6 +2024,7 @@ pub struct AetherApp {
     pub calendar_scroll: SmoothScrollState,
     pub search_scroll: SmoothScrollState,
     pub library_scroll: SmoothScrollState,
+    pub downloads_scroll: SmoothScrollState,
     pub detail_scroll: SmoothScrollState,
     pub detail_sources_scroll: SmoothScrollState,
     pub detail_similar_scroll: SmoothScrollState,
@@ -1757,20 +2044,27 @@ pub struct AetherApp {
     cached_library_counts: LibraryCounts,
     cached_watch_stats: LibraryWatchStats,
     cached_continue_watching: Vec<LibraryEntry>,
+    pub cached_continue_watching_summaries: Vec<(MetaSummary, f32, Option<String>)>,
     cached_stremio_shelf: Vec<LibraryEntry>,
+    pub cached_stremio_shelf_summaries: Vec<MetaSummary>,
     cached_completed_ids: HashSet<String>,
     cached_in_library_ids: Arc<HashSet<String>>,
-    cached_filtered_library_sig: Option<(
-        u64,
-        LibraryFilterTab,
-        Option<String>,
-        Option<String>,
-        String,
-        LibrarySort,
-    )>,
+    cached_filtered_library_sig: Option<LibraryFilterCacheSig>,
     cached_filtered_library: Vec<LibraryEntry>,
     cached_filtered_library_summaries: Vec<MetaSummary>,
     pub library_visible_limit: usize,
+
+    // True Offline Downloads Manager & 0ms Offline Playback (v0.7.0)
+    pub downloads: DownloadStore,
+    pub download_metrics: HashMap<String, Arc<DownloadLiveMetrics>>,
+    download_semaphore: Arc<tokio::sync::Semaphore>,
+    download_ticker_active: bool,
+    pub download_free_bytes: Option<u64>,
+    pub downloads_filter: DownloadsFilterTab,
+    pub now_playing_offline_id: Option<String>,
+    pending_offline_subs: Option<(Option<PathBuf>, Option<PathBuf>, Option<String>)>,
+    downloads_save_gen: Arc<AtomicU64>,
+    downloads_save_lock: Arc<Mutex<()>>,
 
     home_data_version: u64,
     cached_home_version: u64,
@@ -1882,13 +2176,13 @@ pub struct AetherApp {
     pub search_people: Vec<SearchPersonHit>,
     pub search_concept_label: Option<String>,
     pub search_concept_theme: Option<DiscoverTheme>,
-    search_last_auto_type: Option<String>,
+    search_last_auto_type: Option<SearchTypeFilter>,
     pub search_loading: bool,
     pub search_stage2_loading: bool,
     pub search_selected_idx: Option<usize>,
     search_gen_atomic: Arc<AtomicU64>,
     search_task: Option<gpui::Task<()>>,
-    pub search_type_filter: Option<String>,
+    pub search_type_filter: SearchTypeFilter,
     pub search_min_imdb: Option<f32>,
     pub search_sort: DiscoverSort,
 
@@ -1932,6 +2226,14 @@ pub struct AetherApp {
     pub sub_studio_tab: SubStudioTab,
     pub audio_popover_open: bool,
     pub xray_open: bool,
+    pub xray_tab: XrayTab,
+    pub telemetry_hud_open: bool,
+    pub live_telemetry: LivePlaybackTelemetry,
+    pub active_imdb_trivia: Option<ImdbTriviaBundle>,
+    pub active_imdb_trivia_loading: bool,
+    active_imdb_trivia_for_id: Option<String>,
+    imdb_trivia_gen: u64,
+    telemetry_ticker_active: bool,
     pub shader_popover_open: bool,
     pub player_settings_open: bool,
     pub player_settings_page: PlayerSettingsPage,
@@ -1968,15 +2270,28 @@ pub struct AetherApp {
     pub dragging_seek: bool,
     pub seek_preview_ratio: Option<f64>,
     pub seek_hover_ratio: Option<f64>,
+    last_seek_hover_px: Option<i32>,
     pub dragging_volume: bool,
     last_drag_seek_dispatch: Instant,
     pub player_osd: Option<String>,
     player_osd_gen: u64,
     pub up_next_dismissed: bool,
+    pub movie_post_play_dismissed: bool,
+    pub movie_post_play_index: usize,
     pub demo_player_mode: Option<DemoPlayerMode>,
     pending_autoplay_streams: bool,
     play_gen: u64,
     canvas_first_click_toggled_pause: bool,
+
+    // Hold-for-2x Speed (Mouse Press-and-Hold + Hold Space) & BG Notify Gate (v0.7.0)
+    pub hold_speed_active: bool,
+    hold_speed_prev: Option<f64>,
+    canvas_hold_gen: u64,
+    pending_single_click_gen: u64,
+    canvas_press_pos: Option<Point<Pixels>>,
+    space_hold_gen: u64,
+    space_down_at: Option<Instant>,
+    last_bg_mpv_notify_sec: Option<i64>,
 
     pub sub_prefs: SubPrefsStore,
     pub active_sub_raw_cues: Vec<SubtitleCue>,
@@ -2091,13 +2406,15 @@ pub struct AetherApp {
     pub person_drawer_bio_expanded: bool,
     person_drawer_gen: u64,
 
-    // Local "Senin Zevkine Göre" Taste Engine & Dismiss Undo
+    // Local "Senin Zevkine Göre" Taste Engine, Dismiss Undo & Remove-Continue Undo
     pub taste_profile: Option<TasteProfile>,
     pub taste_recs: Vec<MetaSummary>,
     pub taste_recs_loading: bool,
     pub taste_recs_sig: Option<u64>,
     pub last_dismissed_title: Option<(String, String)>,
+    pub last_removed_continue: Option<(String, String, RemovedContinueSnapshot)>,
     taste_gen: u64,
+    starter_manifest_self_heal_ran: bool,
 
     // Single-Flight Next-Episode Background Stream Prefetcher (0 UI wakeups, 15m TTL)
     prefetched_next_episode: Option<PrefetchedEpisodeStreams>,
@@ -2156,17 +2473,34 @@ impl AetherApp {
         let PreloadedStartupData {
             config: preloaded_config,
             session,
-            mut library,
+            library,
             catalog_cache,
             sub_prefs,
+            downloads,
+            initial_calendar_schedule,
+            backfilled_meta_count,
+            libmpv_path: preloaded_libmpv_path,
+            download_free_bytes,
             demo_showcase,
-        } = preloaded.unwrap_or_else(|| PreloadedStartupData {
-            config: None,
-            session: StremioSession::load(),
-            library: LibraryStore::load(),
-            catalog_cache: CatalogCache::load(),
-            sub_prefs: SubPrefsStore::load(),
-            demo_showcase: false,
+        } = preloaded.unwrap_or_else(|| {
+            let mut library = LibraryStore::load();
+            let catalog_cache = CatalogCache::load();
+            let backfilled_meta_count = library.backfill_metadata_from_catalog_cache(&catalog_cache);
+            let initial_calendar_schedule = load_cached_calendar_schedule(&library);
+            let dl_dir = default_download_media_dir(config.download_dir.as_deref());
+            PreloadedStartupData {
+                config: None,
+                session: StremioSession::load(),
+                library,
+                catalog_cache,
+                sub_prefs: SubPrefsStore::load(),
+                downloads: DownloadStore::load_and_reconcile(),
+                initial_calendar_schedule,
+                backfilled_meta_count,
+                libmpv_path: discover_libmpv_path(),
+                download_free_bytes: disk_free_space_bytes(&dl_dir),
+                demo_showcase: false,
+            }
         });
         let mut config = if demo_showcase {
             preloaded_config.unwrap_or(config)
@@ -2176,8 +2510,11 @@ impl AetherApp {
         if demo_showcase {
             config.ai_sub.api_key.clear();
         }
-        // Seed global CatalogCache from PreloadedStartupData (zero double disk read!)
-        seed_global_catalog_cache(catalog_cache.clone());
+        // Extract Home bundle & MOVE CatalogCache into global seed (0 duplicate CatalogCache clone!)
+        let cached_home = catalog_cache.home_bundle.clone().unwrap_or_default();
+        let has_cached_home = !cached_home.trending_movies.is_empty()
+            || !cached_home.popular_series.is_empty();
+        seed_global_catalog_cache(catalog_cache);
         // Initialize local AI status cleanly without blocking UI thread; refresh asynchronously via spawn_blocking
         let local_ai_status = Self::clean_demo_local_ai_status(config.ai_sub_local_preset);
         let ai_advanced_expanded = if demo_showcase {
@@ -2193,16 +2530,6 @@ impl AetherApp {
                         | AiSubtitleProvider::OpenAiCompatible
                 )
         };
-        let backfilled_meta_count = library.backfill_metadata_from_catalog_cache(&catalog_cache);
-        let initial_calendar_schedule = if demo_showcase {
-            None
-        } else {
-            load_cached_calendar_schedule(&library)
-        };
-        let initial_watch_stats = compute_watch_stats(&library);
-        let cached_home = catalog_cache.home_bundle.unwrap_or_default();
-        let has_cached_home = !cached_home.trending_movies.is_empty()
-            || !cached_home.popular_series.is_empty();
         let client = StremioClient::new();
         let mpv = MpvController::new();
         // Attach behind-GPUI D3D11 VideoHost HWND on UI thread for 60fps+ GPU shaders
@@ -2218,12 +2545,14 @@ impl AetherApp {
         let mpv_state = mpv.state();
         let preview_trailer = PreviewTrailerPlayer::new();
         let preview_trailer_state = preview_trailer.state();
-        // Reuse MpvController::new()'s discovered DLL path (avoids duplicate synchronous PATH scan!)
-        let libmpv_path = mpv_state.dll_path.clone();
+        // Reuse preloaded or MpvController::new() discovered DLL path (0 extra PATH scan on UI thread!)
+        let libmpv_path = preloaded_libmpv_path
+            .map(|p| p.display().to_string())
+            .or_else(|| mpv_state.dll_path.clone());
         let libmpv_available = libmpv_path.is_some();
         let ffmpeg_available = false;
 
-        let default_lib_tab = if library.counts().stremio_library > 0 {
+        let default_lib_tab = if library.entries.values().any(|e| e.in_stremio_library) {
             LibraryFilterTab::StremioLibrary
         } else {
             LibraryFilterTab::All
@@ -2306,6 +2635,7 @@ impl AetherApp {
             calendar_scroll: SmoothScrollState::new(),
             search_scroll: SmoothScrollState::new(),
             library_scroll: SmoothScrollState::new(),
+            downloads_scroll: SmoothScrollState::new(),
             detail_scroll: SmoothScrollState::new(),
             detail_sources_scroll: SmoothScrollState::new(),
             detail_similar_scroll: SmoothScrollState::new(),
@@ -2321,15 +2651,43 @@ impl AetherApp {
             library_version: 1,
             cached_library_version: 0,
             cached_library_counts: LibraryCounts::default(),
-            cached_watch_stats: initial_watch_stats,
+            cached_watch_stats: LibraryWatchStats {
+                total_watch_minutes: 0,
+                watch_time_primary_tr: String::new(),
+                watch_time_secondary_tr: String::new(),
+                total_items: 0,
+                movies_count: 0,
+                series_count: 0,
+                completed_count: 0,
+                watching_count: 0,
+                planned_count: 0,
+                dropped_count: 0,
+                favorites_count: 0,
+                rated_count: 0,
+                avg_rating: None,
+                top_genres: Vec::new(),
+                rating_histogram: [0; 10],
+            },
             cached_continue_watching: Vec::new(),
+            cached_continue_watching_summaries: Vec::new(),
             cached_stremio_shelf: Vec::new(),
+            cached_stremio_shelf_summaries: Vec::new(),
             cached_completed_ids: HashSet::new(),
             cached_in_library_ids: Arc::new(HashSet::new()),
             cached_filtered_library_sig: None,
             cached_filtered_library: Vec::new(),
             cached_filtered_library_summaries: Vec::new(),
             library_visible_limit: 60,
+            downloads,
+            download_metrics: HashMap::new(),
+            download_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+            download_ticker_active: false,
+            download_free_bytes,
+            downloads_filter: DownloadsFilterTab::All,
+            now_playing_offline_id: None,
+            pending_offline_subs: None,
+            downloads_save_gen: Arc::new(AtomicU64::new(0)),
+            downloads_save_lock: Arc::new(Mutex::new(())),
             home_data_version: 1,
             cached_home_version: 0,
             cached_home_hero_slides: Vec::new(),
@@ -2433,7 +2791,7 @@ impl AetherApp {
             search_selected_idx: None,
             search_gen_atomic: Arc::new(AtomicU64::new(0)),
             search_task: None,
-            search_type_filter: None,
+            search_type_filter: SearchTypeFilter::All,
             search_min_imdb: None,
             search_sort: DiscoverSort::Recommended,
             detail_meta: None,
@@ -2472,6 +2830,14 @@ impl AetherApp {
             sub_studio_tab: SubStudioTab::Subtitles,
             audio_popover_open: false,
             xray_open: false,
+            xray_tab: XrayTab::SceneTrivia,
+            telemetry_hud_open: false,
+            live_telemetry: LivePlaybackTelemetry::default(),
+            active_imdb_trivia: None,
+            active_imdb_trivia_loading: false,
+            active_imdb_trivia_for_id: None,
+            imdb_trivia_gen: 0,
+            telemetry_ticker_active: false,
             shader_popover_open: false,
             player_settings_open: false,
             player_settings_page: PlayerSettingsPage::Root,
@@ -2506,15 +2872,26 @@ impl AetherApp {
             dragging_seek: false,
             seek_preview_ratio: None,
             seek_hover_ratio: None,
+            last_seek_hover_px: None,
             dragging_volume: false,
             last_drag_seek_dispatch: Instant::now(),
             player_osd: None,
             player_osd_gen: 0,
             up_next_dismissed: false,
+            movie_post_play_dismissed: false,
+            movie_post_play_index: 0,
             demo_player_mode: None,
             pending_autoplay_streams: false,
             play_gen: 0,
             canvas_first_click_toggled_pause: false,
+            hold_speed_active: false,
+            hold_speed_prev: None,
+            canvas_hold_gen: 0,
+            pending_single_click_gen: 0,
+            canvas_press_pos: None,
+            space_hold_gen: 0,
+            space_down_at: None,
+            last_bg_mpv_notify_sec: None,
             sub_prefs,
             active_sub_raw_cues: Vec::new(),
             active_sub_vtt_path: None,
@@ -2624,7 +3001,9 @@ impl AetherApp {
             taste_recs_loading: false,
             taste_recs_sig: None,
             last_dismissed_title: None,
+            last_removed_continue: None,
             taste_gen: 0,
+            starter_manifest_self_heal_ran: false,
             prefetched_next_episode: None,
             prefetch_in_flight_key: None,
             prefetch_attempted_key: None,
@@ -2713,26 +3092,48 @@ impl AetherApp {
         app.probe_ffmpeg_async(cx);
         if !app.demo_showcase {
             app.refresh_local_ai_status_async(cx);
+            // v0.6.0 Guest Starter Pack self-heal at T=0 whenever any catalog starter addon has 0 catalogs!
+            app.maybe_self_heal_starter_addon_manifests(cx);
         }
-        app.load_home_catalog(cx);
-        if has_cached_home {
-            app.queue_home_hero_translations(cx);
-            app.prewarm_home_turkish(cx);
-            app.prewarm_home_hero_reviews(cx);
-            app.prefetch_adjacent_hero_backdrops();
-        }
-        app.refresh_taste_recommendations(cx);
-        app.ensure_streaming_server_ready(cx);
         app.start_mpv_state_observer(cx);
         app.start_mpv_event_observer(cx);
         app.start_mpv_frame_observer(cx);
         app.start_preview_trailer_observer(cx);
 
-        // Auto-sync Stremio Cloud Library + Addons on startup if authenticated, then lazily enrich metadata
-        if app.session.is_authenticated() && app.config.auto_sync_stremio {
-            app.sync_stremio_account(cx);
-        } else if !app.library.entries_needing_enrichment(12).is_empty() {
-            app.enrich_missing_library_metadata(cx);
+        if has_cached_home {
+            app.queue_home_hero_translations(cx);
+            app.prewarm_home_turkish(cx);
+            app.prewarm_home_hero_reviews(cx);
+            app.prefetch_adjacent_hero_backdrops();
+            // Defer non-critical network syncs by 800ms when Home cache is warm so Frame-1 renders
+            // and visible poster images load with zero network/CPU contention!
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.load_home_catalog(cx);
+                    app.refresh_taste_recommendations(cx);
+                    app.ensure_streaming_server_ready(cx);
+                    if app.session.is_authenticated() && app.config.auto_sync_stremio {
+                        app.sync_stremio_account(cx);
+                    } else if !app.library.entries_needing_enrichment(12).is_empty() {
+                        app.enrich_missing_library_metadata(cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            app.load_home_catalog(cx);
+            app.refresh_taste_recommendations(cx);
+            app.ensure_streaming_server_ready(cx);
+            if app.session.is_authenticated() && app.config.auto_sync_stremio {
+                app.sync_stremio_account(cx);
+            } else if !app.library.entries_needing_enrichment(12).is_empty() {
+                app.enrich_missing_library_metadata(cx);
+            }
         }
 
         // Post-update welcome toast, pre-staged update detection, silent runtime provisioning,
@@ -2821,7 +3222,21 @@ impl AetherApp {
             self.cached_library_counts = self.library.counts();
             self.cached_watch_stats = compute_watch_stats(&self.library);
             self.cached_continue_watching = self.library.continue_watching(12);
+            self.cached_continue_watching_summaries = self
+                .cached_continue_watching
+                .iter()
+                .map(|entry| {
+                    let ratio = entry.progress_ratio().max(0.06);
+                    let subtitle = format_continue_watching_summary_subtitle(entry);
+                    (library_entry_to_meta_summary(entry), ratio, subtitle)
+                })
+                .collect();
             self.cached_stremio_shelf = self.library.stremio_library_items(18);
+            self.cached_stremio_shelf_summaries = self
+                .cached_stremio_shelf
+                .iter()
+                .map(library_entry_to_meta_summary)
+                .collect();
             self.cached_completed_ids = self.library.completed_id_set();
             self.cached_in_library_ids = Arc::new(
                 self.library
@@ -2834,38 +3249,39 @@ impl AetherApp {
             self.cached_library_version = self.library_version;
         }
 
-        let sig = (
-            self.library_version,
-            self.library_filter.tab,
-            self.library_filter.collection_id.clone(),
-            self.library_filter.media_type.clone(),
-            self.library_filter.query.clone(),
-            self.library_filter.sort,
-        );
+        self.ensure_filtered_library_cache();
+    }
 
-        if self.cached_filtered_library_sig.as_ref() != Some(&sig) {
-            let filter_criteria_changed = self
-                .cached_filtered_library_sig
-                .as_ref()
-                .map(|prev| {
-                    prev.1 != sig.1
-                        || prev.2 != sig.2
-                        || prev.3 != sig.3
-                        || prev.4 != sig.4
-                        || prev.5 != sig.5
-                })
-                .unwrap_or(false);
-            self.cached_filtered_library = self.library.list(&self.library_filter);
-            self.cached_filtered_library_summaries = self
-                .cached_filtered_library
-                .iter()
-                .map(library_entry_to_meta_summary)
-                .collect();
-            self.cached_filtered_library_sig = Some(sig);
-            if filter_criteria_changed {
-                self.library_visible_limit = 60;
-                self.library_scroll.reset();
-            }
+    fn ensure_filtered_library_cache(&mut self) {
+        let up_to_date = self
+            .cached_filtered_library_sig
+            .as_ref()
+            .is_some_and(|sig| sig.matches(self.library_version, &self.library_filter));
+        if up_to_date {
+            return;
+        }
+
+        let filter_criteria_changed = self
+            .cached_filtered_library_sig
+            .as_ref()
+            .is_some_and(|prev| prev.criteria_changed(&self.library_filter));
+        self.cached_filtered_library = self.library.list(&self.library_filter);
+        self.cached_filtered_library_summaries = self
+            .cached_filtered_library
+            .iter()
+            .map(library_entry_to_meta_summary)
+            .collect();
+        self.cached_filtered_library_sig = Some(LibraryFilterCacheSig {
+            library_version: self.library_version,
+            tab: self.library_filter.tab,
+            collection_id: self.library_filter.collection_id.clone(),
+            media_type: self.library_filter.media_type.clone(),
+            query: self.library_filter.query.clone(),
+            sort: self.library_filter.sort,
+        });
+        if filter_criteria_changed {
+            self.library_visible_limit = 60;
+            self.library_scroll.reset();
         }
     }
 
@@ -3007,7 +3423,7 @@ impl AetherApp {
     }
 
     /// Rebuilds ALL O(1) memoized Home / Discover / Search / Detail / Library view caches ONLY
-    /// when underlying data version or filter criteria change (0 per-frame allocations at 120fps!).
+    /// when underlying data version or filter criteria change (ZERO per-frame String allocations at 120Hz!).
     fn ensure_view_caches(&mut self) {
         self.ensure_library_caches();
 
@@ -3016,172 +3432,202 @@ impl AetherApp {
             self.rebuild_home_caches();
         }
 
-        // 2. Discover filtered & sorted cache
-        let disc_sig = DiscoverCacheSig {
-            discover_data_version: self.discover_data_version,
-            home_data_version: self.home_data_version,
-            library_version: self.library_version,
-            discover_type: self.discover_type.clone(),
-            discover_genre: self.discover_genre.clone(),
-            discover_theme: self.discover_theme,
-            discover_custom_topic: self.discover_custom_topic.clone(),
-            year_range: self.discover_filter.year_range,
-            min_imdb_bits: self.discover_filter.min_imdb.map(f32::to_bits),
-            hide_completed: self.discover_filter.hide_completed,
-            sort: self.discover_filter.sort,
-            query: self.discover_filter.query.clone(),
-            server_filtered: self.discover_server_filtered,
-            discover_loading: self.discover_loading,
-            items_empty: self.discover_items.is_empty(),
-        };
-        if self.cached_discover_sig.as_ref() != Some(&disc_sig) {
-            let has_topic_or_smart = self.discover_theme.is_some()
-                || !self.discover_custom_topic.trim().is_empty()
-                || self.discover_filter.year_range != DiscoverYearRange::All
-                || self.discover_filter.min_imdb.is_some();
+        // 2. Discover filtered & sorted cache (route-gated & zero-alloc borrowed signature check!)
+        if matches!(self.route, Route::Discover) {
+            let discover_fresh = self.cached_discover_sig.as_ref().is_some_and(|sig| {
+                sig.matches(
+                    self.discover_data_version,
+                    self.home_data_version,
+                    self.library_version,
+                    &self.discover_type,
+                    &self.discover_genre,
+                    self.discover_theme,
+                    &self.discover_custom_topic,
+                    &self.discover_filter,
+                    self.discover_server_filtered,
+                    self.discover_loading,
+                    self.discover_items.is_empty(),
+                )
+            });
+            if !discover_fresh {
+                let has_topic_or_smart = self.discover_theme.is_some()
+                    || !self.discover_custom_topic.trim().is_empty()
+                    || self.discover_filter.year_range != DiscoverYearRange::All
+                    || self.discover_filter.min_imdb.is_some();
 
-            if !self.discover_items.is_empty() {
-                if self.discover_server_filtered {
-                    let hide_done = self.discover_filter.hide_completed;
-                    let mt_req = if self.discover_type == "all" {
-                        None
-                    } else {
-                        Some(self.discover_type.as_str())
-                    };
-                    self.cached_discover_filtered = self
-                        .discover_items
-                        .iter()
-                        .filter(|item| {
-                            if let Some(mt) = mt_req {
-                                if !item.media_type.eq_ignore_ascii_case(mt) {
+                if !self.discover_items.is_empty() {
+                    if self.discover_server_filtered {
+                        let hide_done = self.discover_filter.hide_completed;
+                        let mt_req = if self.discover_type == "all" {
+                            None
+                        } else {
+                            Some(self.discover_type.as_str())
+                        };
+                        self.cached_discover_filtered = self
+                            .discover_items
+                            .iter()
+                            .filter(|item| {
+                                if let Some(mt) = mt_req {
+                                    if !item.media_type.eq_ignore_ascii_case(mt) {
+                                        return false;
+                                    }
+                                }
+                                if hide_done && self.cached_completed_ids.contains(&item.id) {
                                     return false;
                                 }
-                            }
-                            if hide_done && self.cached_completed_ids.contains(&item.id) {
-                                return false;
-                            }
-                            true
-                        })
-                        .cloned()
-                        .collect();
+                                true
+                            })
+                            .cloned()
+                            .collect();
+                    } else {
+                        let mut effective_filter = self.discover_filter.clone();
+                        effective_filter.media_type = if self.discover_type == "all" {
+                            None
+                        } else {
+                            Some(self.discover_type.clone())
+                        };
+                        effective_filter.genre = None;
+                        self.cached_discover_filtered = filter_and_sort_metas(
+                            &self.discover_items,
+                            &effective_filter,
+                            Some(&self.cached_completed_ids),
+                        );
+                    }
+                } else if has_topic_or_smart || self.discover_loading {
+                    self.cached_discover_filtered.clear();
                 } else {
+                    let fallback_all: Vec<MetaSummary>;
+                    let raw_slice: &[MetaSummary] = if self.discover_type == "all" {
+                        fallback_all = interleave_metas_dedup(
+                            &self.home_bundle.trending_movies,
+                            &self.home_bundle.popular_series,
+                            40,
+                        );
+                        &fallback_all
+                    } else if self.discover_type == "series" {
+                        &self.home_bundle.popular_series
+                    } else {
+                        &self.home_bundle.trending_movies
+                    };
                     let mut effective_filter = self.discover_filter.clone();
                     effective_filter.media_type = if self.discover_type == "all" {
                         None
                     } else {
                         Some(self.discover_type.clone())
                     };
-                    effective_filter.genre = None;
+                    effective_filter.genre = if !self.discover_genre.is_empty() {
+                        Some(self.discover_genre.clone())
+                    } else {
+                        None
+                    };
                     self.cached_discover_filtered = filter_and_sort_metas(
-                        &self.discover_items,
+                        raw_slice,
                         &effective_filter,
                         Some(&self.cached_completed_ids),
                     );
                 }
-            } else if has_topic_or_smart || self.discover_loading {
-                self.cached_discover_filtered.clear();
-            } else {
-                let fallback_all: Vec<MetaSummary>;
-                let raw_slice: &[MetaSummary] = if self.discover_type == "all" {
-                    fallback_all = interleave_metas_dedup(
-                        &self.home_bundle.trending_movies,
-                        &self.home_bundle.popular_series,
-                        40,
-                    );
-                    &fallback_all
-                } else if self.discover_type == "series" {
-                    &self.home_bundle.popular_series
-                } else {
-                    &self.home_bundle.trending_movies
-                };
-                let mut effective_filter = self.discover_filter.clone();
-                effective_filter.media_type = if self.discover_type == "all" {
-                    None
-                } else {
-                    Some(self.discover_type.clone())
-                };
-                effective_filter.genre = if !self.discover_genre.is_empty() {
-                    Some(self.discover_genre.clone())
-                } else {
-                    None
-                };
-                self.cached_discover_filtered = filter_and_sort_metas(
-                    raw_slice,
-                    &effective_filter,
-                    Some(&self.cached_completed_ids),
-                );
+                self.cached_discover_sig = Some(DiscoverCacheSig {
+                    discover_data_version: self.discover_data_version,
+                    home_data_version: self.home_data_version,
+                    library_version: self.library_version,
+                    discover_type: self.discover_type.clone(),
+                    discover_genre: self.discover_genre.clone(),
+                    discover_theme: self.discover_theme,
+                    discover_custom_topic: self.discover_custom_topic.clone(),
+                    year_range: self.discover_filter.year_range,
+                    min_imdb_bits: self.discover_filter.min_imdb.map(f32::to_bits),
+                    hide_completed: self.discover_filter.hide_completed,
+                    sort: self.discover_filter.sort,
+                    query: self.discover_filter.query.clone(),
+                    server_filtered: self.discover_server_filtered,
+                    discover_loading: self.discover_loading,
+                    items_empty: self.discover_items.is_empty(),
+                });
             }
-            self.cached_discover_sig = Some(disc_sig);
         }
 
-        // 3. Search filtered, movie/series split & local library matches cache
-        let trimmed_q = self.search_query.trim().to_string();
-        let search_sig = SearchCacheSig {
-            search_data_version: self.search_data_version,
-            library_version: self.library_version,
-            query: trimmed_q.clone(),
-            media_type: self.search_type_filter.clone(),
-            min_imdb_bits: self.search_min_imdb.map(f32::to_bits),
-            sort: self.search_sort,
-        };
-        if self.cached_search_sig.as_ref() != Some(&search_sig) {
-            if trimmed_q.is_empty() {
-                self.cached_search_filtered.clear();
-                self.cached_search_movies.clear();
-                self.cached_search_series.clear();
-                self.cached_search_local.clear();
-            } else {
-                let filter = DiscoverFilter {
-                    media_type: self.search_type_filter.clone(),
-                    genre: None,
-                    year_range: DiscoverYearRange::All,
-                    min_imdb: self.search_min_imdb,
-                    hide_completed: false,
-                    sort: self.search_sort,
-                    query: String::new(),
-                };
-                let filtered = filter_and_sort_metas(&self.search_results, &filter, None);
-                let spotlight_id = filtered.first().map(|s| s.id.clone());
-                let keep_spotlight_in_grid = filtered.len() <= 2;
+        // 3. Search filtered, movie/series split & local library matches cache (route-gated & zero-alloc!)
+        if matches!(self.route, Route::Search) {
+            let trimmed_q = self.search_query.trim();
+            let search_fresh = self.cached_search_sig.as_ref().is_some_and(|sig| {
+                sig.matches(
+                    self.search_data_version,
+                    self.library_version,
+                    trimmed_q,
+                    self.search_type_filter,
+                    self.search_min_imdb,
+                    self.search_sort,
+                )
+            });
+            if !search_fresh {
+                if trimmed_q.is_empty() || self.search_type_filter == SearchTypeFilter::People {
+                    self.cached_search_filtered.clear();
+                    self.cached_search_movies.clear();
+                    self.cached_search_series.clear();
+                    self.cached_search_local.clear();
+                } else {
+                    let filter = DiscoverFilter {
+                        media_type: self.search_type_filter.as_media_type().map(str::to_string),
+                        genre: None,
+                        year_range: DiscoverYearRange::All,
+                        min_imdb: self.search_min_imdb,
+                        hide_completed: false,
+                        sort: self.search_sort,
+                        query: String::new(),
+                    };
+                    let filtered = filter_and_sort_metas(&self.search_results, &filter, None);
+                    let spotlight_id = filtered.first().map(|s| s.id.clone());
+                    let keep_spotlight_in_grid = filtered.len() <= 2;
 
-                self.cached_search_movies = filtered
-                    .iter()
-                    .filter(|m| !m.media_type.eq_ignore_ascii_case("series"))
-                    .filter(|m| {
-                        keep_spotlight_in_grid
-                            || spotlight_id.as_deref() != Some(m.id.as_str())
-                    })
-                    .cloned()
-                    .collect();
-                self.cached_search_series = filtered
-                    .iter()
-                    .filter(|m| m.media_type.eq_ignore_ascii_case("series"))
-                    .filter(|m| {
-                        keep_spotlight_in_grid
-                            || spotlight_id.as_deref() != Some(m.id.as_str())
-                    })
-                    .cloned()
-                    .collect();
-                self.cached_search_filtered = filtered;
-                self.cached_search_local = self.library.search_local(&trimmed_q, 10);
+                    self.cached_search_movies = filtered
+                        .iter()
+                        .filter(|m| !m.media_type.eq_ignore_ascii_case("series"))
+                        .filter(|m| {
+                            keep_spotlight_in_grid
+                                || spotlight_id.as_deref() != Some(m.id.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    self.cached_search_series = filtered
+                        .iter()
+                        .filter(|m| m.media_type.eq_ignore_ascii_case("series"))
+                        .filter(|m| {
+                            keep_spotlight_in_grid
+                                || spotlight_id.as_deref() != Some(m.id.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    self.cached_search_filtered = filtered;
+                    self.cached_search_local = self.library.search_local(trimmed_q, 10);
+                }
+                self.cached_search_sig = Some(SearchCacheSig {
+                    search_data_version: self.search_data_version,
+                    library_version: self.library_version,
+                    query: trimmed_q.to_string(),
+                    type_filter: self.search_type_filter,
+                    min_imdb_bits: self.search_min_imdb.map(f32::to_bits),
+                    sort: self.search_sort,
+                });
             }
-            self.cached_search_sig = Some(search_sig);
         }
 
         // 4. Detail ranked stream filter cache
-        let streams_sig = (
-            self.stream_data_version,
-            self.stream_filter.filter,
-            self.stream_filter.clean_only,
-            self.config.has_debrid,
-        );
-        if self.cached_streams_sig.as_ref() != Some(&streams_sig) {
-            let mut effective = self.stream_filter.clone();
-            if !self.config.has_debrid && effective.filter == StreamFilter::CachedInstant {
-                effective.filter = StreamFilter::All;
+        if matches!(self.route, Route::Detail { .. } | Route::Player) {
+            let streams_sig = (
+                self.stream_data_version,
+                self.stream_filter.filter,
+                self.stream_filter.clean_only,
+                self.config.has_debrid,
+            );
+            if self.cached_streams_sig.as_ref() != Some(&streams_sig) {
+                let mut effective = self.stream_filter.clone();
+                if !self.config.has_debrid && effective.filter == StreamFilter::CachedInstant {
+                    effective.filter = StreamFilter::All;
+                }
+                self.cached_filtered_streams =
+                    filter_and_sort_streams(&self.stream_rank, &effective);
+                self.cached_streams_sig = Some(streams_sig);
             }
-            self.cached_filtered_streams = filter_and_sort_streams(&self.stream_rank, &effective);
-            self.cached_streams_sig = Some(streams_sig);
         }
     }
 
@@ -3274,10 +3720,30 @@ impl AetherApp {
                 );
             }
         }
+        // Gracefully pause all active offline downloads & flush downloads.json synchronously
+        for metrics in self.download_metrics.values() {
+            metrics.request_pause();
+        }
+        for item in &mut self.downloads.items {
+            if item.status.is_active() {
+                if let Some(metrics) = self.download_metrics.get(&item.id) {
+                    item.downloaded_bytes = item.downloaded_bytes.max(metrics.downloaded_bytes());
+                    if let Some(total) = metrics.total_bytes() {
+                        item.total_bytes = Some(total);
+                    }
+                }
+                item.status = DownloadStatus::Paused;
+            }
+        }
+        self.downloads_save_gen.fetch_add(1, Ordering::SeqCst);
         self.library_save_gen.fetch_add(1, Ordering::SeqCst);
         self.config_save_gen.fetch_add(1, Ordering::SeqCst);
         self.session_save_gen.fetch_add(1, Ordering::SeqCst);
         self.sub_prefs_save_gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let _dl_guard = self.downloads_save_lock.lock();
+            let _ = self.downloads.save();
+        }
         {
             let _lib_guard = self.library_save_lock.lock();
             let _ = self.library.save();
@@ -3416,6 +3882,7 @@ impl AetherApp {
             || self.calendar_scroll.is_animating()
             || self.search_scroll.is_animating()
             || self.library_scroll.is_animating()
+            || self.downloads_scroll.is_animating()
             || self.detail_scroll.is_animating()
             || self.detail_sources_scroll.is_animating()
             || self.detail_similar_scroll.is_animating()
@@ -3583,6 +4050,7 @@ impl AetherApp {
         any |= self.calendar_scroll.step(window);
         any |= self.search_scroll.step(window);
         any |= self.library_scroll.step(window);
+        any |= self.downloads_scroll.step(window);
         any |= self.detail_scroll.step(window);
         any |= self.detail_sources_scroll.step(window);
         any |= self.detail_similar_scroll.step(window);
@@ -3594,14 +4062,6 @@ impl AetherApp {
         any |= self.taste_rail_scroll.step(window);
         for rail in self.rail_scrolls.values_mut() {
             any |= rail.step(window);
-        }
-        if matches!(self.route, Route::Library)
-            && self.library_visible_limit < self.cached_filtered_library.len()
-            && self.library_scroll.near_bottom(520.0)
-        {
-            self.library_visible_limit =
-                (self.library_visible_limit + 60).min(self.cached_filtered_library.len());
-            any = true;
         }
         any
     }
@@ -3794,9 +4254,11 @@ impl AetherApp {
                         self.mpv_state.duration,
                     );
                 }
-                if !self.playing_trailer && self.sub_pending_auto_apply && !self.sub_loading {
-                    self.sub_pending_auto_apply = false;
-                    self.run_auto_subtitle_selection(cx);
+                if !self.playing_trailer && !self.apply_pending_offline_subtitles(cx) {
+                    if self.sub_pending_auto_apply && !self.sub_loading {
+                        self.sub_pending_auto_apply = false;
+                        self.run_auto_subtitle_selection(cx);
+                    }
                 }
                 cx.notify();
             }
@@ -5385,6 +5847,8 @@ impl AetherApp {
                     seasons: Vec::new(),
                     trailer_yt_id,
                     trailers: Vec::new(),
+                    awards: None,
+                    country: None,
                 }
             });
 
@@ -5603,6 +6067,8 @@ impl AetherApp {
             .map(|s| s.id.clone());
         let was_up_next_window =
             self.is_in_up_next_window(self.mpv_state.time_pos, self.mpv_state.duration);
+        let was_movie_post_play_window =
+            self.is_in_movie_post_play_window(self.mpv_state.time_pos, self.mpv_state.duration);
         let was_hud_visible = self.is_hud_effectively_visible();
         let was_osd_some = self.player_osd.is_some();
         let was_xray_open = self.xray_open;
@@ -5721,9 +6187,11 @@ impl AetherApp {
                     }
                 }
             }
-            if !self.playing_trailer && self.sub_pending_auto_apply && !self.sub_loading {
-                self.sub_pending_auto_apply = false;
-                self.run_auto_subtitle_selection(cx);
+            if !self.playing_trailer && !self.apply_pending_offline_subtitles(cx) {
+                if self.sub_pending_auto_apply && !self.sub_loading {
+                    self.sub_pending_auto_apply = false;
+                    self.run_auto_subtitle_selection(cx);
+                }
             }
         }
 
@@ -5742,6 +6210,9 @@ impl AetherApp {
 
         // Track playback progress into LibraryStore every 10s ONLY after first_frame_ready & resume seek!
         let reached_new_eof = !was_eof && self.mpv_state.eof_reached;
+        if reached_new_eof && self.hold_speed_active {
+            self.release_hold_speed(cx);
+        }
         if !self.demo_showcase
             && !self.playing_trailer
             && self.mpv_state.first_frame_ready
@@ -5825,6 +6296,8 @@ impl AetherApp {
                             && !app.dragging_seek
                         {
                             app.xray_open = true;
+                            app.ensure_telemetry_ticker_running(cx);
+                            app.fetch_active_imdb_trivia_if_needed(cx);
                             cx.notify();
                         }
                     });
@@ -5869,6 +6342,8 @@ impl AetherApp {
             .map(|s| s.id.clone());
         let now_up_next_window =
             self.is_in_up_next_window(self.mpv_state.time_pos, self.mpv_state.duration);
+        let now_movie_post_play_window =
+            self.is_in_movie_post_play_window(self.mpv_state.time_pos, self.mpv_state.duration);
 
         // Manage 10-second Up-Next auto-countdown when entering Up-Next window
         if now_up_next_window && self.config.auto_play_next_episode && !self.mpv_state.paused {
@@ -5933,14 +6408,27 @@ impl AetherApp {
             || was_xray_open != self.xray_open
             || was_sleep_mode != self.sleep_timer_mode;
 
+        let in_player_route = matches!(self.route, Route::Player);
+        let bg_whole_sec_changed = if !in_player_route && self.has_active_playback_session() {
+            let cur_sec = self.mpv_state.time_pos.max(0.0).floor() as i64;
+            let changed = self.last_bg_mpv_notify_sec != Some(cur_sec);
+            self.last_bg_mpv_notify_sec = Some(cur_sec);
+            changed
+        } else {
+            self.last_bg_mpv_notify_sec = None;
+            false
+        };
+
         let should_notify = should_notify_mpv_update(
-            matches!(self.route, Route::Player),
+            in_player_route,
             self.is_gpu_direct_surface(),
             was_hud_visible || now_hud_visible,
             self.any_player_popover_open()
                 || self.player_recovery_open
                 || self.player_zero_streams
                 || self.xray_open
+                || self.telemetry_hud_open
+                || self.hold_speed_active
                 || self.palette_open
                 || self.person_drawer_open
                 || self.libmpv_guide_open
@@ -5953,8 +6441,9 @@ impl AetherApp {
                 ),
             state_changed,
             was_skip_id != now_skip_id,
-            up_next_sec_changed || sleep_sec_changed,
-            was_up_next_window != now_up_next_window,
+            up_next_sec_changed || sleep_sec_changed || bg_whole_sec_changed,
+            was_up_next_window != now_up_next_window
+                || was_movie_post_play_window != now_movie_post_play_window,
             was_osd_some || self.player_osd.is_some(),
             was_sub_translating != self.sub_translating,
         );
@@ -6207,6 +6696,7 @@ impl AetherApp {
             self.clear_top_search_focus();
         }
         if self.route != route {
+            self.release_hold_speed(cx);
             self.clear_pending_playback_after_bootstrap();
             if matches!(self.route, Route::Detail { .. } | Route::Player) {
                 self.cancel_pending_playback_and_subtitle_tasks();
@@ -6233,6 +6723,9 @@ impl AetherApp {
             if matches!(route, Route::Library) {
                 self.prewarm_library_turkish(cx);
             }
+            if matches!(route, Route::Downloads) {
+                self.refresh_download_free_bytes_async(cx);
+            }
             if matches!(route, Route::Addons) {
                 if self.health_results.is_empty() {
                     self.refresh_server_health(cx);
@@ -6244,6 +6737,7 @@ impl AetherApp {
             if matches!(route, Route::Settings) {
                 self.refresh_local_ai_status_async(cx);
                 self.refresh_portable_backup_stats(cx);
+                self.refresh_download_free_bytes_async(cx);
                 if !self.demo_showcase {
                     self.refresh_runtime_health_async(cx);
                 }
@@ -7155,8 +7649,8 @@ impl AetherApp {
                 if !app.config.first_run_completed {
                     app.config.first_run_completed = true;
                     app.persist_config_async();
-                    app.refresh_starter_addon_manifests_background(cx);
                 }
+                app.maybe_self_heal_starter_addon_manifests(cx);
 
                 if app.config.auto_bootstrap_runtimes {
                     if matches!(app.bootstrap_state, FirstRunBootstrapState::Running { .. }) {
@@ -7181,6 +7675,21 @@ impl AetherApp {
             });
         })
         .detach();
+    }
+
+    /// v0.6.0 Guest Starter Pack Self-Heal (`#405` #6): triggers `refresh_starter_addon_manifests_background`
+    /// at T=0 whenever ANY enabled starter addon declares `"catalog"` in `resources` yet still has
+    /// `catalogs.is_empty()` (deduplicated once per session, regardless of `first_run_completed`).
+    fn maybe_self_heal_starter_addon_manifests(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase || self.starter_manifest_self_heal_ran {
+            return;
+        }
+        let missing = starter_addons_needing_manifest_refresh(&self.session.addons);
+        if missing.is_empty() {
+            return;
+        }
+        self.starter_manifest_self_heal_ran = true;
+        self.refresh_starter_addon_manifests_background(cx);
     }
 
     /// Lazily refreshes installed Starter Pack addon manifests in parallel (`join_all`) on first
@@ -7811,6 +8320,9 @@ impl AetherApp {
                 resume_pos,
             } => {
                 self.play_ranked_stream_internal(ranked, use_failover, resume_pos, cx);
+            }
+            PendingPlaybackAction::PlayOfflineDownload(id) => {
+                self.play_offline_download(id, cx);
             }
         }
     }
@@ -9616,9 +10128,9 @@ impl AetherApp {
             self.search_concept_label = None;
             self.search_concept_theme = None;
             if self.search_last_auto_type.is_some()
-                && self.search_type_filter == self.search_last_auto_type
+                && Some(self.search_type_filter) == self.search_last_auto_type
             {
-                self.search_type_filter = None;
+                self.search_type_filter = SearchTypeFilter::All;
             }
             self.search_last_auto_type = None;
             self.search_data_version = self.search_data_version.wrapping_add(1);
@@ -9645,21 +10157,22 @@ impl AetherApp {
             self.search_concept_label = Some(c.label_tr.clone());
             self.search_concept_theme = c.theme;
             if let Some(ref mt) = c.suggested_media_type {
-                self.search_type_filter = Some(mt.clone());
-                self.search_last_auto_type = Some(mt.clone());
+                let mapped = SearchTypeFilter::from_media_type(Some(mt.as_str()));
+                self.search_type_filter = mapped;
+                self.search_last_auto_type = Some(mapped);
             } else if self.search_last_auto_type.is_some()
-                && self.search_type_filter == self.search_last_auto_type
+                && Some(self.search_type_filter) == self.search_last_auto_type
             {
-                self.search_type_filter = None;
+                self.search_type_filter = SearchTypeFilter::All;
                 self.search_last_auto_type = None;
             }
         } else {
             self.search_concept_label = None;
             self.search_concept_theme = None;
             if self.search_last_auto_type.is_some()
-                && self.search_type_filter == self.search_last_auto_type
+                && Some(self.search_type_filter) == self.search_last_auto_type
             {
-                self.search_type_filter = None;
+                self.search_type_filter = SearchTypeFilter::All;
                 self.search_last_auto_type = None;
             }
         }
@@ -9839,8 +10352,10 @@ impl AetherApp {
                                 app.search_concept_label = Some(concept.label_tr);
                                 app.search_concept_theme = concept.theme;
                                 if let Some(ref suggested_mt) = concept.suggested_media_type {
-                                    app.search_type_filter = Some(suggested_mt.clone());
-                                    app.search_last_auto_type = Some(suggested_mt.clone());
+                                    let mapped =
+                                        SearchTypeFilter::from_media_type(Some(suggested_mt.as_str()));
+                                    app.search_type_filter = mapped;
+                                    app.search_last_auto_type = Some(mapped);
                                 }
                                 // Merge quietly WITHOUT resetting `search_scroll`!
                                 let is_pure_concept = concept.cleaned_query.trim().is_empty()
@@ -9898,6 +10413,15 @@ impl AetherApp {
         self.search_task = Some(task);
     }
 
+    pub fn set_search_type_filter(&mut self, filter: SearchTypeFilter, cx: &mut Context<Self>) {
+        if self.search_type_filter != filter {
+            self.search_type_filter = filter;
+            self.search_last_auto_type = None;
+            self.search_scroll.reset();
+            cx.notify();
+        }
+    }
+
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.search_gen_atomic.fetch_add(1, Ordering::SeqCst);
         self.search_task = None;
@@ -9912,7 +10436,7 @@ impl AetherApp {
         self.search_data_version = self.search_data_version.wrapping_add(1);
         self.search_loading = false;
         self.search_stage2_loading = false;
-        self.search_type_filter = None;
+        self.search_type_filter = SearchTypeFilter::All;
         self.search_min_imdb = None;
         self.search_sort = DiscoverSort::Recommended;
         self.search_scroll.reset();
@@ -10212,10 +10736,20 @@ impl AetherApp {
         };
         let exclude_id = meta.id.clone();
         let exclude_imdb = extract_imdb_id(&meta.id);
+        let mlt_imdb = exclude_imdb.clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let res = crate::tokio_handle()
-                .spawn(async move { fetch_imdb_advanced_discover(&query).await })
+                .spawn(async move {
+                    if let Some(ref imdb) = mlt_imdb {
+                        if let Ok(mlt_items) = fetch_imdb_more_like_this(imdb).await {
+                            if !mlt_items.is_empty() {
+                                return Ok(mlt_items);
+                            }
+                        }
+                    }
+                    fetch_imdb_advanced_discover(&query).await.map(|page| page.items)
+                })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
@@ -10223,14 +10757,14 @@ impl AetherApp {
                     return;
                 }
                 app.detail_similar_loading = false;
-                if let Ok(Ok(page)) = res {
+                if let Ok(Ok(raw_items)) = res {
                     let mut seen = HashSet::new();
                     seen.insert(exclude_id.clone());
                     if let Some(ref imdb) = exclude_imdb {
                         seen.insert(imdb.clone());
                     }
                     let mut similar = Vec::with_capacity(12);
-                    for item in page.items {
+                    for item in raw_items {
                         if similar.len() >= 12 {
                             break;
                         }
@@ -11216,6 +11750,18 @@ impl AetherApp {
             return;
         };
         self.flush_finishing_episode_progress(cx);
+        // 0ms Offline Binge: if the next episode is already downloaded on disk, play locally immediately!
+        if let Some(meta_id) = self.now_playing_meta.as_ref().map(|m| m.id.clone()) {
+            if let Some(offline_id) = self
+                .downloads
+                .find_completed(&meta_id, Some(ep.season), Some(ep.episode))
+                .filter(|it| it.video_path().is_file())
+                .map(|it| it.id.clone())
+            {
+                self.play_offline_download(offline_id, cx);
+                return;
+            }
+        }
         if let Some(meta) = self.now_playing_meta.clone() {
             self.detail_meta = Some(meta);
         }
@@ -11821,8 +12367,11 @@ impl AetherApp {
             }
         }
 
+        self.release_hold_speed(cx);
+        self.pending_single_click_gen = self.pending_single_click_gen.wrapping_add(1);
         self.cancel_pending_playback_and_subtitle_tasks();
         self.pending_resume_pos = None;
+        self.pending_offline_subs = None;
 
         let mut window_opt = window;
         self.exit_pip_mode_if_active(window_opt.as_deref_mut(), cx);
@@ -11832,10 +12381,12 @@ impl AetherApp {
             }
         }
         self.close_player_popovers(cx);
+        self.telemetry_hud_open = false;
         self.dragging_seek = false;
         self.dragging_volume = false;
         self.seek_preview_ratio = None;
         self.seek_hover_ratio = None;
+        self.last_seek_hover_px = None;
         self.demo_player_mode = None;
         self.demo_chapters_override = None;
         self.hud_pinned_for_demo = false;
@@ -11843,6 +12394,8 @@ impl AetherApp {
         self.trailer_source_label = None;
         self.player_osd = None;
         self.up_next_countdown_started_at = None;
+        self.movie_post_play_dismissed = false;
+        self.movie_post_play_index = 0;
         self.pause_xray_gen = self.pause_xray_gen.wrapping_add(1);
         self.sync_video_host_visible(false);
         if let Some(w) = window_opt.as_deref_mut() {
@@ -11853,6 +12406,7 @@ impl AetherApp {
         }
 
         if stop_playback {
+            self.now_playing_offline_id = None;
             self.reset_episode_subtitle_state();
             self.mpv.cancel_failover();
             let _ = self.mpv.stop();
@@ -12017,6 +12571,8 @@ impl AetherApp {
         self.xray_open = opening;
         if opening {
             self.hud_visible = true;
+            self.ensure_telemetry_ticker_running(cx);
+            self.fetch_active_imdb_trivia_if_needed(cx);
         }
         self.wake_player_hud(cx);
         cx.notify();
@@ -12236,22 +12792,49 @@ impl AetherApp {
         window.focus(&self.focus_handle, cx);
         if self.any_player_popover_open() || self.xray_open {
             self.canvas_first_click_toggled_pause = false;
+            self.pending_single_click_gen = self.pending_single_click_gen.wrapping_add(1);
+            self.release_hold_speed(cx);
             self.close_player_popovers(cx);
             return;
         }
         if ev.click_count >= 2 {
-            // Undo click-1's pause toggle so double-clicking fullscreen keeps playback smooth
-            if self.canvas_first_click_toggled_pause {
-                self.canvas_first_click_toggled_pause = false;
-                if let Ok(paused) = self.mpv.toggle_pause() {
-                    self.mpv_state.paused = paused;
-                }
-            }
+            // Cancel click-1's 180ms deferred pause + hold timer so double-click fullscreen has ZERO pause flash!
+            self.pending_single_click_gen = self.pending_single_click_gen.wrapping_add(1);
+            self.canvas_first_click_toggled_pause = false;
+            self.release_hold_speed(cx);
             self.toggle_cinema_fullscreen(window, cx);
-        } else {
-            self.canvas_first_click_toggled_pause = true;
-            self.mpv_toggle_pause(cx);
-            self.wake_player_hud(cx);
+            return;
+        }
+
+        // Single mouse press: arm 260ms Press-and-Hold for 2x speed (cancelled on >12px drag or early release)
+        self.pending_single_click_gen = self.pending_single_click_gen.wrapping_add(1);
+        self.canvas_press_pos = Some(ev.position);
+        self.canvas_hold_gen = self.canvas_hold_gen.wrapping_add(1);
+        let hold_gen = self.canvas_hold_gen;
+
+        if !self.mpv_state.paused && !self.mpv_state.eof_reached {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.canvas_hold_gen == hold_gen
+                        && app.canvas_press_pos.is_some()
+                        && matches!(app.route, Route::Player)
+                        && !app.mpv_state.paused
+                        && !app.mpv_state.eof_reached
+                        && !app.any_player_popover_open()
+                        && !app.xray_open
+                        && !app.dragging_seek
+                        && !app.dragging_volume
+                    {
+                        app.activate_hold_speed_2x(cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -12290,6 +12873,26 @@ impl AetherApp {
     }
 
     pub fn on_player_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // Guard mouse Press-and-Hold 2x speed: cancel pending hold if pointer drags > 12px
+        if let Some(press_pos) = self.canvas_press_pos {
+            if !ev.dragging() {
+                if self.hold_speed_active {
+                    self.release_hold_speed(cx);
+                } else {
+                    self.canvas_press_pos = None;
+                    self.canvas_hold_gen = self.canvas_hold_gen.wrapping_add(1);
+                }
+            } else if !self.hold_speed_active
+                && exceeds_canvas_hold_drag_threshold(
+                    (press_pos.x.as_f32(), press_pos.y.as_f32()),
+                    (ev.position.x.as_f32(), ev.position.y.as_f32()),
+                )
+            {
+                self.canvas_press_pos = None;
+                self.canvas_hold_gen = self.canvas_hold_gen.wrapping_add(1);
+            }
+        }
+
         // Wake HUD cleanly without spawning timers on every single pixel delta
         if !self.hud_visible
             || self.last_mouse_hud_wake.elapsed() >= Duration::from_millis(250)
@@ -12301,7 +12904,7 @@ impl AetherApp {
             }
         }
 
-        // Hover preview tooltip over seekbar
+        // Hover preview tooltip over seekbar — quantized to >= 1px X delta to avoid redundant repaints!
         let mut hover_changed = false;
         if let Some(b) = self.seekbar_bounds.get() {
             let px_x = ev.position.x.as_f32();
@@ -12310,12 +12913,19 @@ impl AetherApp {
             let in_y = px_y >= b.origin.y.as_f32() - 6.0
                 && px_y <= b.origin.y.as_f32() + b.size.height.as_f32() + 6.0;
             if in_x && in_y && self.is_hud_effectively_visible() {
-                if let Some(r) = Self::ratio_from_bounds(&self.seekbar_bounds, ev.position.x) {
-                    self.seek_hover_ratio = Some(r);
-                    hover_changed = true;
+                let quantized_px = (px_x - b.origin.x.as_f32()).round() as i32;
+                if self.last_seek_hover_px != Some(quantized_px) {
+                    if let Some(r) = Self::ratio_from_bounds(&self.seekbar_bounds, ev.position.x) {
+                        self.last_seek_hover_px = Some(quantized_px);
+                        self.seek_hover_ratio = Some(r);
+                        hover_changed = true;
+                    }
                 }
-            } else if self.seek_hover_ratio.is_some() && !self.dragging_seek {
+            } else if (self.seek_hover_ratio.is_some() || self.last_seek_hover_px.is_some())
+                && !self.dragging_seek
+            {
                 self.seek_hover_ratio = None;
+                self.last_seek_hover_px = None;
                 hover_changed = true;
             }
         }
@@ -12367,6 +12977,41 @@ impl AetherApp {
             self.dragging_volume = false;
             self.wake_player_hud(cx);
             cx.notify();
+        }
+        if self.hold_speed_active {
+            // Releasing mouse after 2x Hold restores previous speed cleanly WITHOUT pausing!
+            self.release_hold_speed(cx);
+            return;
+        }
+        if let Some(press_pos) = self.canvas_press_pos.take() {
+            self.canvas_hold_gen = self.canvas_hold_gen.wrapping_add(1);
+            if !exceeds_canvas_hold_drag_threshold(
+                (press_pos.x.as_f32(), press_pos.y.as_f32()),
+                (ev.position.x.as_f32(), ev.position.y.as_f32()),
+            ) {
+                // Defer single-click pause by 180ms so double-click toggles fullscreen with ZERO pause flash!
+                self.pending_single_click_gen = self.pending_single_click_gen.wrapping_add(1);
+                let click_gen = self.pending_single_click_gen;
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    let _ = crate::tokio_handle()
+                        .spawn(async {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.pending_single_click_gen == click_gen
+                            && matches!(app.route, Route::Player)
+                            && !app.any_player_popover_open()
+                            && !app.xray_open
+                            && !app.hold_speed_active
+                        {
+                            app.mpv_toggle_pause(cx);
+                            app.wake_player_hud(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
         }
     }
 
@@ -12436,6 +13081,8 @@ impl AetherApp {
             seasons: vec![1],
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
         self.now_playing_meta = Some(demo_meta);
         self.now_playing_episode = Some(fallout_ep);
@@ -12585,6 +13232,8 @@ impl AetherApp {
                 seasons: Vec::new(),
                 trailer_yt_id: None,
                 trailers: Vec::new(),
+                awards: None,
+                country: None,
             };
             self.now_playing_meta = Some(demo_meta);
             self.now_playing_episode = None;
@@ -12874,6 +13523,8 @@ impl AetherApp {
             seasons: vec![1],
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         let demo_raw_streams = vec![
@@ -13108,6 +13759,8 @@ impl AetherApp {
             seasons: Vec::new(),
             trailer_yt_id,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
         self.start_trailer_resolution(shell_meta, yt_ids, window, cx);
     }
@@ -13463,6 +14116,10 @@ impl AetherApp {
         self.now_playing_meta = Some(meta.clone());
         self.now_playing_episode = ep_info.clone();
         self.now_playing_stream = Some(ranked.clone());
+        self.now_playing_offline_id = None;
+        self.pending_offline_subs = None;
+        self.movie_post_play_dismissed = false;
+        self.movie_post_play_index = 0;
         self.last_failover_osd_idx = None;
         self.player_bar_expanded = true;
         self.demo_player_mode = None;
@@ -13472,6 +14129,9 @@ impl AetherApp {
         self.last_auto_skip_id = None;
         self.skip_segments = consumed_prefetched_skip.clone().unwrap_or_default();
         self.reset_episode_subtitle_state();
+        if !meta.media_type.eq_ignore_ascii_case("series") {
+            self.fetch_detail_similar_titles(&meta, cx);
+        }
         if !consumed_prefetched_subs.is_empty() {
             self.sub_candidates = consumed_prefetched_subs;
         }
@@ -14280,6 +14940,9 @@ impl AetherApp {
     }
 
     pub fn mpv_stop(&mut self, cx: &mut Context<Self>) {
+        self.release_hold_speed(cx);
+        self.now_playing_offline_id = None;
+        self.pending_offline_subs = None;
         self.reset_ai_subtitle_state();
         self.pending_arrow_seek_gen = self.pending_arrow_seek_gen.wrapping_add(1);
         self.pending_arrow_seek_delta = 0.0;
@@ -17092,6 +17755,43 @@ impl AetherApp {
                     .unwrap_or(false);
 
             if tr_already_active {
+                // 0. Offline downloaded EN sidecar (.en.vtt) directly via `add_secondary_subtitle` (0 network!)
+                if let Some(offline_en_path) = self
+                    .now_playing_offline_id
+                    .as_deref()
+                    .and_then(|id| self.downloads.get(id))
+                    .and_then(|item| item.sub_en_path())
+                    .filter(|p| p.is_file())
+                {
+                    let mpv = self.mpv.clone();
+                    let expected_play_gen = self.play_gen;
+                    let path_str = offline_en_path.to_string_lossy().to_string();
+                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let res = crate::tokio_handle()
+                            .spawn_blocking(move || mpv.add_secondary_subtitle(&path_str))
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.play_gen != expected_play_gen || !app.config.dual_sub {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(sec_sid)) => {
+                                    app.sub_dual_secondary_sid = sec_sid;
+                                    app.show_feedback(
+                                        "Çift Altyazı (Çevrimdışı TR + EN) etkinleştirildi",
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                _ => {
+                                    app.show_toast("Çevrimdışı ikincil EN altyazı eklenemedi", true, cx);
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
                 // 1. Embedded non-forced EN track directly via `secondary-sid`
                 if let Some(en_tr) = find_embedded_non_forced_sub_track(
                     &self.mpv_state.tracks,
@@ -18012,6 +18712,8 @@ impl AetherApp {
         self.session.logout_to_guest();
         self.persist_session_async();
         self.invalidate_next_episode_prefetch();
+        self.starter_manifest_self_heal_ran = false;
+        self.maybe_self_heal_starter_addon_manifests(cx);
         self.health_results.clear();
         self.pending_cloud_push_ids.clear();
         self.pending_cloud_push_items.clear();
@@ -18964,6 +19666,1822 @@ impl AetherApp {
         }
     }
 
+    // ========================================================================
+    // TRUE OFFLINE DOWNLOADS LIFECYCLE & 0MS OFFLINE PLAYBACK (v0.7.0)
+    // ========================================================================
+
+    pub fn set_downloads_filter(&mut self, filter: DownloadsFilterTab, cx: &mut Context<Self>) {
+        if self.downloads_filter != filter {
+            self.downloads_filter = filter;
+            self.downloads_scroll.reset();
+            cx.notify();
+        }
+    }
+
+    pub fn download_dir_display(&self) -> String {
+        default_download_media_dir(self.config.download_dir.as_deref())
+            .display()
+            .to_string()
+    }
+
+    pub fn download_item_for_media(
+        &self,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Option<&DownloadItem> {
+        self.downloads.find_by_media(imdb_id, season, episode)
+    }
+
+    pub fn download_metrics_for(&self, id: &str) -> Option<&Arc<DownloadLiveMetrics>> {
+        self.download_metrics.get(id)
+    }
+
+    pub fn refresh_download_free_bytes_async(&mut self, cx: &mut Context<Self>) {
+        let dir = default_download_media_dir(self.config.download_dir.as_deref());
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let free = crate::tokio_handle()
+                .spawn_blocking(move || disk_free_space_bytes(&dir))
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |app, cx| {
+                if app.download_free_bytes != free {
+                    app.download_free_bytes = free;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn persist_downloads_async(&self) {
+        if self.demo_showcase {
+            return;
+        }
+        let gen = self.downloads_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let snapshot = self.downloads.clone();
+        let gen_arc = self.downloads_save_gen.clone();
+        let lock = self.downloads_save_lock.clone();
+        crate::tokio_handle().spawn_blocking(move || {
+            let _guard = lock.lock();
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let _ = snapshot.save();
+        });
+    }
+
+    fn ensure_download_ticker_running(&mut self, cx: &mut Context<Self>) {
+        if self.download_ticker_active || self.downloads.active_count() == 0 {
+            return;
+        }
+        self.download_ticker_active = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            loop {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    })
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.downloads.active_count() == 0 {
+                            app.download_ticker_active = false;
+                            cx.notify();
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn is_info_hash_in_use(&self, info_hash: &str, exclude_download_id: Option<&str>) -> bool {
+        let target = info_hash.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        if self.has_active_playback_session() {
+            if let Some(ref stream) = self.now_playing_stream {
+                if stream
+                    .stream
+                    .info_hash
+                    .as_deref()
+                    .is_some_and(|h| h.trim().eq_ignore_ascii_case(&target))
+                {
+                    return true;
+                }
+            }
+            if self.active_failover_streams.iter().any(|s| {
+                s.stream
+                    .info_hash
+                    .as_deref()
+                    .is_some_and(|h| h.trim().eq_ignore_ascii_case(&target))
+            }) {
+                return true;
+            }
+        }
+        self.downloads.items.iter().any(|item| {
+            exclude_download_id != Some(item.id.as_str())
+                && item.status.is_active()
+                && item
+                    .active_info_hash
+                    .as_deref()
+                    .is_some_and(|h| h.trim().eq_ignore_ascii_case(&target))
+        })
+    }
+
+    fn remove_torrent_if_unused(
+        &self,
+        info_hash: Option<String>,
+        exclude_download_id: Option<&str>,
+    ) {
+        let Some(hash) = info_hash.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.is_info_hash_in_use(&hash, exclude_download_id) {
+            return;
+        }
+        let bridge = self.streaming_bridge.clone();
+        crate::tokio_handle().spawn(async move {
+            bridge.remove_torrent_async(&hash).await;
+        });
+    }
+
+    pub fn active_downloads_badge(&self) -> Option<(String, bool)> {
+        let active_items: Vec<&DownloadItem> = self
+            .downloads
+            .items
+            .iter()
+            .filter(|it| it.status.is_active())
+            .collect();
+        if !active_items.is_empty() {
+            let sum: f32 = active_items
+                .iter()
+                .map(|it| {
+                    it.progress_fraction(self.download_metrics.get(&it.id).map(Arc::as_ref))
+                })
+                .sum();
+            let avg = (sum / active_items.len() as f32).clamp(0.0, 0.99);
+            let pct = (avg * 100.0).round().clamp(0.0, 99.0) as u8;
+            return Some((format!("%{pct}"), true));
+        }
+        let completed = self.downloads.completed_count();
+        if completed > 0 {
+            Some((completed.to_string(), false))
+        } else {
+            None
+        }
+    }
+
+    pub fn start_smart_download_for_detail(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda çevrimdışı indirme devre dışı", false, cx);
+            return;
+        }
+        let Some(meta) = self.detail_meta.clone() else {
+            return;
+        };
+        let is_series = meta.media_type.eq_ignore_ascii_case("series");
+        let ep_info = if is_series {
+            self.selected_episode
+                .and_then(|(s, e)| {
+                    meta.episodes
+                        .iter()
+                        .find(|ep| ep.season == s && ep.episode == e)
+                        .cloned()
+                })
+                .or_else(|| pick_initial_series_episode(&meta, &self.library).cloned())
+        } else {
+            None
+        };
+        let (season, episode, video_id) = match &ep_info {
+            Some(ep) => (Some(ep.season), Some(ep.episode), ep.id.clone()),
+            None => (None, None, meta.id.clone()),
+        };
+
+        let canonical_id = DownloadItem::canonical_id(&meta.id, season, episode);
+        if let Some(existing) = self.downloads.get(&canonical_id) {
+            if existing.status.is_completed() {
+                self.show_toast("Bu içerik zaten indirildi — İndirmeler sekmesinde hazır", false, cx);
+                return;
+            }
+            if existing.status.is_active() {
+                self.show_toast("Bu içerik zaten indiriliyor", false, cx);
+                return;
+            }
+            self.resume_download(&canonical_id, cx);
+            return;
+        }
+
+        let streams_ready_here = self.selected_video_id.as_deref() == Some(video_id.as_str())
+            && (!self.streams_loading || self.stream_report.tier0_complete)
+            && !self.stream_rank.ranked.is_empty();
+        if streams_ready_here {
+            let candidates =
+                select_offline_download_candidates(&self.stream_rank, ep_info.is_some(), None);
+            if !candidates.is_empty() {
+                self.enqueue_download_with_candidates(meta, ep_info, candidates, cx);
+                return;
+            }
+        }
+
+        self.fetch_streams_and_enqueue_download(meta, ep_info, video_id, cx);
+    }
+
+    pub fn start_download_for_episode(
+        &mut self,
+        season: u32,
+        episode: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda çevrimdışı indirme devre dışı", false, cx);
+            return;
+        }
+        let Some(meta) = self
+            .detail_meta
+            .clone()
+            .or_else(|| self.now_playing_meta.clone())
+        else {
+            return;
+        };
+        let ep_info = meta
+            .episodes
+            .iter()
+            .find(|ep| ep.season == season && ep.episode == episode)
+            .cloned()
+            .unwrap_or_else(|| EpisodeInfo {
+                id: format!("{}:{season}:{episode}", meta.id),
+                season,
+                episode,
+                title: format!("Bölüm {episode}"),
+                overview: None,
+                thumbnail: None,
+                released: None,
+            });
+        let video_id = ep_info.id.clone();
+
+        let canonical_id = DownloadItem::canonical_id(&meta.id, Some(season), Some(episode));
+        if let Some(existing) = self.downloads.get(&canonical_id) {
+            if existing.status.is_completed() {
+                self.show_toast(
+                    format!("S{season} E{episode} zaten indirildi — çevrimdışı hazır"),
+                    false,
+                    cx,
+                );
+                return;
+            }
+            if existing.status.is_active() {
+                self.show_toast(format!("S{season} E{episode} zaten indiriliyor"), false, cx);
+                return;
+            }
+            self.resume_download(&canonical_id, cx);
+            return;
+        }
+
+        let streams_ready_here = self.selected_video_id.as_deref() == Some(video_id.as_str())
+            && (!self.streams_loading || self.stream_report.tier0_complete)
+            && !self.stream_rank.ranked.is_empty();
+        if streams_ready_here {
+            let candidates = select_offline_download_candidates(&self.stream_rank, true, None);
+            if !candidates.is_empty() {
+                self.enqueue_download_with_candidates(meta, Some(ep_info), candidates, cx);
+                return;
+            }
+        }
+
+        self.fetch_streams_and_enqueue_download(meta, Some(ep_info), video_id, cx);
+    }
+
+    pub fn start_download_for_ranked_stream(
+        &mut self,
+        ranked: RankedStream,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda çevrimdışı indirme devre dışı", false, cx);
+            return;
+        }
+        let Some(meta) = self
+            .detail_meta
+            .clone()
+            .or_else(|| self.now_playing_meta.clone())
+        else {
+            return;
+        };
+        let ep_info = if meta.media_type.eq_ignore_ascii_case("series") {
+            self.selected_episode
+                .and_then(|(s, e)| {
+                    meta.episodes
+                        .iter()
+                        .find(|ep| ep.season == s && ep.episode == e)
+                        .cloned()
+                })
+                .or_else(|| self.now_playing_episode.clone())
+        } else {
+            None
+        };
+        let candidates = select_offline_download_candidates(
+            &self.stream_rank,
+            ep_info.is_some(),
+            Some(ranked),
+        );
+        if candidates.is_empty() {
+            self.show_toast("Seçilen kaynak indirilemedi", true, cx);
+            return;
+        }
+        self.enqueue_download_with_candidates(meta, ep_info, candidates, cx);
+    }
+
+    fn fetch_streams_and_enqueue_download(
+        &mut self,
+        meta: MetaDetail,
+        ep_info: Option<EpisodeInfo>,
+        video_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let include_debrid = self.config.has_debrid;
+        let profile = self.config.stream_profile;
+        let lang = self.config.preferred_lang;
+        let cache_key = StreamCacheKey {
+            media_type: meta.media_type.clone(),
+            video_id: video_id.clone(),
+            has_debrid: include_debrid,
+            stream_profile: profile,
+            preferred_lang: lang,
+        };
+        let prefer_binge = self.current_preferred_binge_group(&meta.id);
+        let rank_ctx = self.build_rank_context_for(&video_id, prefer_binge);
+
+        if let Some((cached_report, _)) =
+            stream_ram_cache_get(&mut self.stream_ram_cache, &cache_key, Instant::now())
+        {
+            let fresh_rank = rank_streams_with_context(
+                &cached_report.streams,
+                profile,
+                lang,
+                include_debrid,
+                &rank_ctx,
+            );
+            let candidates =
+                select_offline_download_candidates(&fresh_rank, ep_info.is_some(), None);
+            if !candidates.is_empty() {
+                self.enqueue_download_with_candidates(meta, ep_info, candidates, cx);
+                return;
+            }
+        }
+
+        let label = match &ep_info {
+            Some(ep) => format!("{} S{:02}E{:02}", meta.name, ep.season, ep.episode),
+            None => meta.name.clone(),
+        };
+        self.show_toast(
+            format!("{label} — indirme için en iyi kaynak seçiliyor..."),
+            false,
+            cx,
+        );
+
+        let addons = self.session.addons.clone();
+        let client = self.client.clone();
+        let media_type = meta.media_type.clone();
+        let is_episode = ep_info.is_some();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    let report = client
+                        .fetch_streams_progressive_filtered(
+                            &addons,
+                            &media_type,
+                            &video_id,
+                            include_debrid,
+                            |_| {},
+                        )
+                        .await;
+                    let ranked = rank_streams_with_context(
+                        &report.streams,
+                        profile,
+                        lang,
+                        include_debrid,
+                        &rank_ctx,
+                    );
+                    let candidates =
+                        select_offline_download_candidates(&ranked, is_episode, None);
+                    (report, ranked, candidates)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok((report, ranked, candidates)) => {
+                    if !report.streams.is_empty() {
+                        stream_ram_cache_insert(
+                            &mut app.stream_ram_cache,
+                            cache_key,
+                            report,
+                            ranked,
+                            Instant::now(),
+                        );
+                    }
+                    if candidates.is_empty() {
+                        app.show_toast(
+                            format!("{label} için indirilebilir kaynak bulunamadı"),
+                            true,
+                            cx,
+                        );
+                    } else {
+                        app.enqueue_download_with_candidates(meta, ep_info, candidates, cx);
+                    }
+                }
+                Err(err) => {
+                    app.show_toast(format!("İndirme kaynak taraması başarısız: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn enqueue_download_with_candidates(
+        &mut self,
+        meta: MetaDetail,
+        ep_info: Option<EpisodeInfo>,
+        candidates: Vec<RankedStream>,
+        cx: &mut Context<Self>,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let season = ep_info.as_ref().map(|e| e.season);
+        let episode = ep_info.as_ref().map(|e| e.episode);
+        let id = DownloadItem::canonical_id(&meta.id, season, episode);
+
+        let specs: Vec<DownloadCandidateSpec> = candidates
+            .iter()
+            .take(crate::core::downloads::MAX_DOWNLOAD_CANDIDATES)
+            .map(DownloadCandidateSpec::from_ranked)
+            .collect();
+        let first = &specs[0];
+        let ext = DownloadItem::infer_video_extension(first.stream.filename.as_deref(), None);
+        let storage_dir = default_download_media_dir(self.config.download_dir.as_deref());
+        let remote_poster = ep_info
+            .as_ref()
+            .and_then(|e| e.thumbnail.clone())
+            .or_else(|| meta.poster.clone())
+            .or_else(|| metahub_poster_url(&meta.id));
+
+        let item = DownloadItem {
+            id: id.clone(),
+            imdb_id: meta.id.clone(),
+            media_type: meta.media_type.clone(),
+            title: meta.name.clone(),
+            year: meta.year.clone().or_else(|| meta.release_info.clone()),
+            genres: meta.genres.clone(),
+            overview: ep_info
+                .as_ref()
+                .and_then(|e| e.overview.clone())
+                .or_else(|| meta.description.clone()),
+            season,
+            episode,
+            episode_title: ep_info.as_ref().map(|e| e.title.clone()),
+            remote_poster_url: remote_poster,
+            storage_dir,
+            video_filename: format!("{id}.{ext}"),
+            sub_tr_filename: None,
+            sub_en_filename: None,
+            poster_filename: None,
+            status: DownloadStatus::Queued,
+            subtitle_status: DownloadSubtitleStatus::Pending,
+            downloaded_bytes: 0,
+            total_bytes: first.size_bytes_hint,
+            quality_label: first.quality_label.clone(),
+            release_name: first.release_name.clone(),
+            release_group: first.release_group.clone(),
+            active_candidate_idx: 0,
+            active_candidate_key: Some(first.candidate_key.clone()),
+            active_info_hash: first.stream.info_hash.clone(),
+            candidates: specs,
+            created_at: Utc::now(),
+            completed_at: None,
+        };
+
+        let display_name = match item.episode_tag() {
+            Some(tag) => format!("{} · {tag}", item.title),
+            None => item.title.clone(),
+        };
+        self.downloads.upsert(item.clone());
+        self.persist_downloads_async();
+        self.spawn_download_worker(item, cx);
+        self.show_toast(format!("{display_name} indirme kuyruğuna eklendi"), false, cx);
+    }
+
+    fn spawn_download_worker(&mut self, item: DownloadItem, cx: &mut Context<Self>) {
+        let item_id = item.id.clone();
+        let metrics = Arc::new(DownloadLiveMetrics::with_initial(
+            item.downloaded_bytes,
+            item.total_bytes,
+        ));
+        self.download_metrics.insert(item_id.clone(), metrics.clone());
+        self.ensure_download_ticker_running(cx);
+
+        let semaphore = self.download_semaphore.clone();
+        let bridge = self.streaming_bridge.clone();
+        let user_addons = self.session.addons.clone();
+        let ai_cfg = self.config.ai_sub.clone();
+        let local_preset = self.config.ai_sub_local_preset;
+        let auto_translate_sub = self.config.auto_translate_sub;
+        let needs_server = item.candidates.iter().any(|c| {
+            bridge
+                .resolve_addon_stream(&c.stream)
+                .map(|r| r.requires_server)
+                .unwrap_or(false)
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let permit_res = crate::tokio_handle()
+                .spawn(async move { semaphore.acquire_owned().await })
+                .await;
+            let Ok(Ok(_permit)) = permit_res else {
+                return;
+            };
+
+            if metrics.is_cancelled() {
+                return;
+            }
+            if metrics.is_paused() {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(it) = app.downloads.get_mut(&item_id) {
+                        it.status = DownloadStatus::Paused;
+                        app.persist_downloads_async();
+                    }
+                    app.download_metrics.remove(&item_id);
+                    cx.notify();
+                });
+                return;
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(it) = app.downloads.get_mut(&item_id) {
+                    it.status = DownloadStatus::Downloading;
+                }
+                cx.notify();
+            });
+
+            if needs_server {
+                let bridge_srv = bridge.clone();
+                let _ = crate::tokio_handle()
+                    .spawn(async move {
+                        let _ = bridge_srv.ensure_server_running_async().await;
+                    })
+                    .await;
+            }
+
+            // Stage 1: run offline poster + online/AI subtitle bundler IN PARALLEL with video download!
+            let item_for_sub = item.clone();
+            let metrics_for_sub = metrics.clone();
+            let ai_cfg_for_sub = ai_cfg.clone();
+            let sub_task = crate::tokio_handle().spawn(async move {
+                prepare_offline_poster_and_subtitles(
+                    &item_for_sub,
+                    &user_addons,
+                    &ai_cfg_for_sub,
+                    local_preset,
+                    auto_translate_sub,
+                    false,
+                    metrics_for_sub,
+                )
+                .await
+            });
+
+            let item_for_vid = item.clone();
+            let metrics_for_vid = metrics.clone();
+            let video_outcome = crate::tokio_handle()
+                .spawn(async move {
+                    execute_download_item(item_for_vid, bridge, metrics_for_vid, false).await
+                })
+                .await;
+
+            let Ok(outcome) = video_outcome else {
+                sub_task.abort();
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(it) = app.downloads.get_mut(&item_id) {
+                        it.status = DownloadStatus::Failed("İndirme görevi beklenmedik şekilde sonlandı".to_string());
+                        app.persist_downloads_async();
+                    }
+                    app.download_metrics.remove(&item_id);
+                    cx.notify();
+                });
+                return;
+            };
+
+            match outcome {
+                DownloadVideoOutcome::Completed {
+                    video_filename,
+                    final_bytes,
+                    active_candidate_idx,
+                    active_candidate_key,
+                    active_info_hash,
+                } => {
+                    let sub_bundle = sub_task.await.ok();
+                    let mut updated_item = item.clone();
+                    updated_item.video_filename = video_filename.clone();
+                    updated_item.downloaded_bytes = final_bytes;
+                    updated_item.total_bytes = Some(final_bytes);
+                    updated_item.active_candidate_idx = active_candidate_idx;
+                    updated_item.active_candidate_key = active_candidate_key.clone();
+                    updated_item.active_info_hash = active_info_hash.clone();
+                    if let Some(ref b) = sub_bundle {
+                        updated_item.subtitle_status = b.subtitle_status.clone();
+                        updated_item.sub_tr_filename = b.sub_tr_filename.clone();
+                        updated_item.sub_en_filename = b.sub_en_filename.clone();
+                        updated_item.poster_filename = b.poster_filename.clone();
+                    }
+
+                    // Stage 2: if TR subtitle is still missing, transition cleanly Downloading -> SubtitlePreparing
+                    // and extract embedded MKV/MP4 subtitles locally via FFmpeg (+ optional AI EN->TR)!
+                    if !updated_item.subtitle_status.has_turkish() && !metrics.is_cancelled() {
+                        let interim_sub_status = updated_item.subtitle_status.clone();
+                        let interim_tr = updated_item.sub_tr_filename.clone();
+                        let interim_en = updated_item.sub_en_filename.clone();
+                        let interim_poster = updated_item.poster_filename.clone();
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(it) = app.downloads.get_mut(&item_id) {
+                                it.status = DownloadStatus::SubtitlePreparing;
+                                it.video_filename = video_filename.clone();
+                                it.downloaded_bytes = final_bytes;
+                                it.total_bytes = Some(final_bytes);
+                                it.subtitle_status = interim_sub_status;
+                                it.sub_tr_filename = interim_tr;
+                                it.sub_en_filename = interim_en;
+                                it.poster_filename = interim_poster;
+                            }
+                            cx.notify();
+                        });
+
+                        let item_stage2 = updated_item.clone();
+                        let metrics_stage2 = metrics.clone();
+                        let stage2_res = crate::tokio_handle()
+                            .spawn(async move {
+                                extract_offline_embedded_subtitles_fallback(
+                                    &item_stage2,
+                                    &ai_cfg,
+                                    local_preset,
+                                    auto_translate_sub,
+                                    metrics_stage2,
+                                )
+                                .await
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+
+                        if let Some((st, tr_file, en_file)) = stage2_res {
+                            updated_item.subtitle_status = st;
+                            if tr_file.is_some() {
+                                updated_item.sub_tr_filename = tr_file;
+                            }
+                            if en_file.is_some() {
+                                updated_item.sub_en_filename = en_file;
+                            }
+                        }
+                    }
+
+                    let title_for_toast = match updated_item.episode_tag() {
+                        Some(tag) => format!("{} · {tag}", updated_item.title),
+                        None => updated_item.title.clone(),
+                    };
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(it) = app.downloads.get_mut(&item_id) {
+                            it.video_filename = updated_item.video_filename;
+                            it.downloaded_bytes = updated_item.downloaded_bytes;
+                            it.total_bytes = updated_item.total_bytes;
+                            it.active_candidate_idx = updated_item.active_candidate_idx;
+                            it.active_candidate_key = updated_item.active_candidate_key;
+                            it.active_info_hash = updated_item.active_info_hash.clone();
+                            it.subtitle_status = updated_item.subtitle_status;
+                            it.sub_tr_filename = updated_item.sub_tr_filename;
+                            it.sub_en_filename = updated_item.sub_en_filename;
+                            it.poster_filename = updated_item.poster_filename;
+                            it.status = DownloadStatus::Completed;
+                            it.completed_at = Some(Utc::now());
+                            app.persist_downloads_async();
+                        }
+                        app.download_metrics.remove(&item_id);
+                        app.refresh_download_free_bytes_async(cx);
+                        app.remove_torrent_if_unused(active_info_hash, Some(&item_id));
+                        app.show_toast(
+                            format!("{title_for_toast} çevrimdışı oynatma için hazır"),
+                            false,
+                            cx,
+                        );
+                    });
+                }
+                DownloadVideoOutcome::Paused {
+                    downloaded_bytes,
+                    total_bytes,
+                    active_candidate_idx,
+                    active_candidate_key,
+                    active_info_hash,
+                } => {
+                    let sub_bundle = if sub_task.is_finished() {
+                        sub_task.await.ok()
+                    } else {
+                        sub_task.abort();
+                        None
+                    };
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(it) = app.downloads.get_mut(&item_id) {
+                            it.status = DownloadStatus::Paused;
+                            it.downloaded_bytes = downloaded_bytes;
+                            if total_bytes.is_some() {
+                                it.total_bytes = total_bytes;
+                            }
+                            it.active_candidate_idx = active_candidate_idx;
+                            it.active_candidate_key = active_candidate_key;
+                            it.active_info_hash = active_info_hash;
+                            if let Some(b) = sub_bundle {
+                                it.subtitle_status = b.subtitle_status;
+                                if b.sub_tr_filename.is_some() {
+                                    it.sub_tr_filename = b.sub_tr_filename;
+                                }
+                                if b.sub_en_filename.is_some() {
+                                    it.sub_en_filename = b.sub_en_filename;
+                                }
+                                if b.poster_filename.is_some() {
+                                    it.poster_filename = b.poster_filename;
+                                }
+                            }
+                            app.persist_downloads_async();
+                        }
+                        app.download_metrics.remove(&item_id);
+                        cx.notify();
+                    });
+                }
+                DownloadVideoOutcome::Cancelled => {
+                    sub_task.abort();
+                    let _ = this.update(cx, |app, cx| {
+                        app.download_metrics.remove(&item_id);
+                        app.refresh_download_free_bytes_async(cx);
+                        cx.notify();
+                    });
+                }
+                DownloadVideoOutcome::Failed {
+                    message,
+                    downloaded_bytes,
+                    total_bytes,
+                    active_candidate_idx,
+                    active_candidate_key,
+                } => {
+                    sub_task.abort();
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(it) = app.downloads.get_mut(&item_id) {
+                            it.status = DownloadStatus::Failed(message.clone());
+                            it.downloaded_bytes = downloaded_bytes;
+                            if total_bytes.is_some() {
+                                it.total_bytes = total_bytes;
+                            }
+                            it.active_candidate_idx = active_candidate_idx;
+                            it.active_candidate_key = active_candidate_key;
+                            app.persist_downloads_async();
+                        }
+                        app.download_metrics.remove(&item_id);
+                        app.refresh_download_free_bytes_async(cx);
+                        app.show_toast(format!("İndirme başarısız: {message}"), true, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn pause_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(metrics) = self.download_metrics.get(id) {
+            metrics.request_pause();
+        }
+        if let Some(item) = self.downloads.get_mut(id) {
+            if matches!(item.status, DownloadStatus::Queued) {
+                item.status = DownloadStatus::Paused;
+                self.download_metrics.remove(id);
+                self.persist_downloads_async();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn resume_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.downloads.get_mut(id) else {
+            return;
+        };
+        if item.status.is_active() || item.status.is_completed() {
+            return;
+        }
+        if item.candidates.is_empty() {
+            self.show_toast("Yeniden başlatılacak kaynak bilgisi bulunamadı", true, cx);
+            return;
+        }
+        item.status = DownloadStatus::Queued;
+        let cloned = item.clone();
+        self.persist_downloads_async();
+        self.spawn_download_worker(cloned, cx);
+        cx.notify();
+    }
+
+    pub fn resume_all_paused_downloads(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .downloads
+            .items
+            .iter()
+            .filter(|it| it.status.is_paused() || it.status.is_failed())
+            .map(|it| it.id.clone())
+            .collect();
+        for id in ids {
+            self.resume_download(&id, cx);
+        }
+    }
+
+    pub fn cancel_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(metrics) = self.download_metrics.remove(id) {
+            metrics.request_cancel();
+        }
+        let removed = self.downloads.delete_item_and_files(id);
+        if let Some(item) = removed {
+            let info_hash = item.active_info_hash.clone();
+            // Deferred Windows file-handle retry cleanup in case worker is mid-flush on `.part`
+            let files = [
+                Some(item.part_path()),
+                Some(item.video_path()),
+                item.sub_tr_path(),
+                item.sub_en_path(),
+                item.poster_path(),
+            ];
+            crate::tokio_handle().spawn_blocking(move || {
+                for _ in 0..8 {
+                    let mut remaining = false;
+                    for p in files.iter().flatten() {
+                        if p.exists() && std::fs::remove_file(p).is_err() {
+                            remaining = true;
+                        }
+                    }
+                    if !remaining {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            });
+            self.persist_downloads_async();
+            self.remove_torrent_if_unused(info_hash, Some(id));
+            self.refresh_download_free_bytes_async(cx);
+            self.show_toast(format!("{} indirmesi iptal edildi", item.title), false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn delete_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.now_playing_offline_id.as_deref() == Some(id) {
+            self.mpv_stop(cx);
+            self.now_playing_offline_id = None;
+        }
+        if let Some(metrics) = self.download_metrics.remove(id) {
+            metrics.request_cancel();
+        }
+        if let Some(item) = self.downloads.delete_item_and_files(id) {
+            let info_hash = item.active_info_hash.clone();
+            let files = [
+                Some(item.video_path()),
+                Some(item.part_path()),
+                item.sub_tr_path(),
+                item.sub_en_path(),
+                item.poster_path(),
+            ];
+            crate::tokio_handle().spawn_blocking(move || {
+                for _ in 0..8 {
+                    let mut remaining = false;
+                    for p in files.iter().flatten() {
+                        if p.exists() && std::fs::remove_file(p).is_err() {
+                            remaining = true;
+                        }
+                    }
+                    if !remaining {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            });
+            self.persist_downloads_async();
+            self.remove_torrent_if_unused(info_hash, Some(id));
+            self.refresh_download_free_bytes_async(cx);
+            self.show_toast(format!("{} cihazdan silindi", item.title), false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_download_subtitles(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.downloads.get_mut(id) else {
+            return;
+        };
+        let was_completed = item.status.is_completed();
+        item.subtitle_status = DownloadSubtitleStatus::Pending;
+        if was_completed {
+            item.status = DownloadStatus::SubtitlePreparing;
+        }
+        let item_snapshot = item.clone();
+        let item_id = item.id.clone();
+        let metrics = Arc::new(DownloadLiveMetrics::with_initial(
+            item.downloaded_bytes,
+            item.total_bytes,
+        ));
+        self.download_metrics.insert(item_id.clone(), metrics.clone());
+        self.ensure_download_ticker_running(cx);
+
+        let user_addons = self.session.addons.clone();
+        let ai_cfg = self.config.ai_sub.clone();
+        let local_preset = self.config.ai_sub_local_preset;
+        let auto_translate_sub = self.config.auto_translate_sub;
+        self.show_toast(
+            format!("{} — çevrimdışı altyazılar yenileniyor...", item_snapshot.title),
+            false,
+            cx,
+        );
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    let mut outcome = prepare_offline_poster_and_subtitles(
+                        &item_snapshot,
+                        &user_addons,
+                        &ai_cfg,
+                        local_preset,
+                        auto_translate_sub,
+                        true,
+                        metrics.clone(),
+                    )
+                    .await;
+                    if !outcome.subtitle_status.has_turkish() && item_snapshot.video_path().is_file() {
+                        if let Some((st, tr_f, en_f)) = extract_offline_embedded_subtitles_fallback(
+                            &item_snapshot,
+                            &ai_cfg,
+                            local_preset,
+                            auto_translate_sub,
+                            metrics,
+                        )
+                        .await
+                        {
+                            outcome.subtitle_status = st;
+                            if tr_f.is_some() {
+                                outcome.sub_tr_filename = tr_f;
+                            }
+                            if en_f.is_some() {
+                                outcome.sub_en_filename = en_f;
+                            }
+                        }
+                    }
+                    outcome
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.download_metrics.remove(&item_id);
+                if let Ok(outcome) = res {
+                    let badge = outcome.subtitle_status.badge_label_tr();
+                    if let Some(it) = app.downloads.get_mut(&item_id) {
+                        it.subtitle_status = outcome.subtitle_status;
+                        if outcome.sub_tr_filename.is_some() {
+                            it.sub_tr_filename = outcome.sub_tr_filename;
+                        }
+                        if outcome.sub_en_filename.is_some() {
+                            it.sub_en_filename = outcome.sub_en_filename;
+                        }
+                        if outcome.poster_filename.is_some() {
+                            it.poster_filename = outcome.poster_filename;
+                        }
+                        if was_completed && matches!(it.status, DownloadStatus::SubtitlePreparing) {
+                            it.status = DownloadStatus::Completed;
+                        }
+                        app.persist_downloads_async();
+                    }
+                    app.show_toast(format!("Altyazı güncellendi: {badge}"), false, cx);
+                } else {
+                    if let Some(it) = app.downloads.get_mut(&item_id) {
+                        if was_completed && matches!(it.status, DownloadStatus::SubtitlePreparing) {
+                            it.status = DownloadStatus::Completed;
+                        }
+                    }
+                    app.show_toast("Altyazı yenileme başarısız oldu", true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_download_folder_action(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda indirme klasörü değiştirilmez", false, cx);
+            return;
+        }
+        let owner = self.gpui_hwnd.unwrap_or(0);
+        let Some(rx) = pick_folder_dialog_async(owner, "İndirme Klasörü Seç") else {
+            return;
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let chosen = crate::tokio_handle()
+                .spawn(async move { rx.await.ok().flatten() })
+                .await
+                .ok()
+                .flatten();
+            if let Some(dir) = chosen {
+                let _ = this.update(cx, |app, cx| {
+                    app.config.download_dir = Some(dir.to_string_lossy().to_string());
+                    app.config.sanitize();
+                    app.persist_config_async();
+                    app.refresh_download_free_bytes_async(cx);
+                    app.show_toast(
+                        format!("İndirme klasörü: {}", dir.display()),
+                        false,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_downloads_folder_action(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda indirme klasörü açılmaz", false, cx);
+            return;
+        }
+        let dir = default_download_media_dir(self.config.download_dir.as_deref());
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.show_toast(format!("İndirme klasörü oluşturulamadı: {err}"), true, cx);
+            return;
+        }
+        open_local_folder_shell_execute(&dir);
+        self.show_toast("İndirme klasörü açılıyor...", false, cx);
+    }
+
+    /// Launches a completed offline download directly from local disk with ZERO network calls!
+    pub fn play_offline_download(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.libmpv_available {
+            self.request_libmpv_bootstrap_for_playback(
+                PendingPlaybackAction::PlayOfflineDownload(id),
+                cx,
+            );
+            return;
+        }
+
+        let Some(item) = self.downloads.get(&id).cloned() else {
+            self.show_toast("İndirilen içerik bulunamadı", true, cx);
+            return;
+        };
+        let video_path = item.video_path();
+        if !item.status.is_completed() || !video_path.is_file() {
+            if let Some(it) = self.downloads.get_mut(&id) {
+                it.status = DownloadStatus::Failed("Yerel video dosyası bulunamadı".to_string());
+                self.persist_downloads_async();
+            }
+            self.show_toast(
+                "Yerel video dosyası diskte bulunamadı — yeniden indirebilirsiniz",
+                true,
+                cx,
+            );
+            return;
+        }
+
+        // Hydrate MetaDetail + EpisodeInfo from RAM cache or offline DownloadItem (0 network calls!)
+        let ep_info = match (item.season, item.episode) {
+            (Some(s), Some(e)) if s > 0 && e > 0 => Some(EpisodeInfo {
+                id: format!("{}:{s}:{e}", item.imdb_id),
+                season: s,
+                episode: e,
+                title: item
+                    .episode_title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Bölüm {e}")),
+                overview: item.overview.clone(),
+                thumbnail: item
+                    .poster_path()
+                    .filter(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .or_else(|| item.remote_poster_url.clone()),
+                released: None,
+            }),
+            _ => None,
+        };
+
+        let meta = StremioClient::cached_meta_detail(&item.media_type, &item.imdb_id)
+            .unwrap_or_else(|| {
+                let mut episodes = Vec::new();
+                let mut seasons = Vec::new();
+                if let Some(ref ep) = ep_info {
+                    seasons.push(ep.season);
+                    episodes.push(ep.clone());
+                }
+                // Include any other completed offline episodes of the same series so Next Episode works 100% offline!
+                if item.is_series() {
+                    for other in &self.downloads.items {
+                        if other.imdb_id.eq_ignore_ascii_case(&item.imdb_id)
+                            && other.status.is_completed()
+                        {
+                            if let (Some(os), Some(oe)) = (other.season, other.episode) {
+                                if !episodes.iter().any(|x| x.season == os && x.episode == oe) {
+                                    if !seasons.contains(&os) {
+                                        seasons.push(os);
+                                    }
+                                    episodes.push(EpisodeInfo {
+                                        id: format!("{}:{os}:{oe}", other.imdb_id),
+                                        season: os,
+                                        episode: oe,
+                                        title: other
+                                            .episode_title
+                                            .clone()
+                                            .filter(|t| !t.trim().is_empty())
+                                            .unwrap_or_else(|| format!("Bölüm {oe}")),
+                                        overview: other.overview.clone(),
+                                        thumbnail: other.remote_poster_url.clone(),
+                                        released: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    seasons.sort_unstable();
+                    episodes.sort_by_key(|e| (e.season, e.episode));
+                }
+                MetaDetail {
+                    id: item.imdb_id.clone(),
+                    media_type: item.media_type.clone(),
+                    name: item.title.clone(),
+                    poster: item.remote_poster_url.clone(),
+                    background: None,
+                    logo: None,
+                    description: item.overview.clone(),
+                    release_info: item.year.clone(),
+                    year: item.year.clone(),
+                    runtime: None,
+                    imdb_rating: None,
+                    genres: item.genres.clone(),
+                    director: Vec::new(),
+                    writer: Vec::new(),
+                    cast: Vec::new(),
+                    episodes,
+                    seasons,
+                    trailer_yt_id: None,
+                    trailers: Vec::new(),
+                    awards: None,
+                    country: None,
+                }
+            });
+
+        let playback_title = match &ep_info {
+            Some(ep) => format!("{} — S{} E{} · {}", meta.name, ep.season, ep.episode, ep.title),
+            None => meta.name.clone(),
+        };
+
+        self.demo_chapters_override = None;
+        self.playing_trailer = false;
+        self.trailer_source_label = None;
+        self.detail_play_preparing = false;
+        self.player_recovery_open = false;
+        self.player_zero_streams = false;
+        self.now_playing_meta = Some(meta.clone());
+        self.now_playing_episode = ep_info;
+        self.now_playing_stream = None;
+        self.now_playing_offline_id = Some(item.id.clone());
+        self.active_failover_streams.clear();
+        self.last_failover_osd_idx = None;
+        self.player_bar_expanded = true;
+        self.demo_player_mode = None;
+        self.hud_pinned_for_demo = false;
+        self.up_next_dismissed = false;
+        self.movie_post_play_dismissed = false;
+        self.movie_post_play_index = 0;
+        self.last_auto_skip_id = None;
+        self.skip_segments.clear();
+        self.reset_episode_subtitle_state();
+
+        self.pending_resume_pos =
+            compute_library_resume_pos(&self.library, &item.imdb_id, item.season, item.episode);
+
+        let tr_path = item.sub_tr_path().filter(|p| p.is_file());
+        let en_path = item.sub_en_path().filter(|p| p.is_file());
+        let sub_label = if tr_path.is_some() || en_path.is_some() {
+            Some(format!("Çevrimdışı · {}", item.subtitle_status.badge_label_tr()))
+        } else {
+            None
+        };
+        self.pending_offline_subs = if tr_path.is_some() || en_path.is_some() {
+            Some((tr_path, en_path, sub_label))
+        } else {
+            None
+        };
+
+        self.enter_player_route(None, cx);
+
+        self.play_gen = self.play_gen.wrapping_add(1);
+        self.bump_trailer_gen();
+        let gen = self.play_gen;
+
+        let recommended_shader: ShaderProfile = if self.config.auto_shader {
+            let ql = item.quality_label.to_ascii_lowercase();
+            let rel = item.release_name.to_ascii_lowercase();
+            let is_4k = ql.contains("4k") || ql.contains("2160") || rel.contains("2160p");
+            let is_hdr = ql.contains("hdr") || rel.contains("hdr");
+            let is_dv = ql.contains("dv") || ql.contains("dolby vision") || rel.contains("dovi");
+            let (w, h) = if is_4k { (3840, 2160) } else { (1920, 1080) };
+            select_auto_shader_profile(
+                &item.media_type,
+                &item.imdb_id,
+                &item.genres,
+                &item.quality_label,
+                w,
+                h,
+                is_hdr,
+                is_dv,
+            )
+            .into()
+        } else {
+            ShaderProfile::Off
+        };
+
+        let sub_style: SubStylePreset = self.config.sub_style.into();
+        let sub_scale = self.config.sub_scale;
+        let sub_pos = self.config.sub_pos;
+        let night_mode_audio = self.config.night_mode_audio;
+        let mpv = self.mpv.clone();
+        let local_path_str = video_path.to_string_lossy().to_string();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let launch_res = crate::tokio_handle()
+                .spawn_blocking(move || -> anyhow::Result<()> {
+                    let _ = mpv.apply_sub_style(sub_style);
+                    let _ = mpv.set_sub_scale(sub_scale);
+                    let _ = mpv.set_sub_pos(sub_pos);
+                    let _ = mpv.set_night_mode_audio(night_mode_audio);
+                    let _ = mpv.apply_shader_profile(recommended_shader);
+                    mpv.play_url(&local_path_str, Some(&playback_title))?;
+                    Ok(())
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.play_gen != gen {
+                    return;
+                }
+                match launch_res {
+                    Ok(Ok(())) => {
+                        app.show_player_osd("Çevrimdışı oynatma", cx);
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        app.player_recovery_open = true;
+                        app.hud_visible = true;
+                        app.show_toast(format!("Çevrimdışı oynatma hatası: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        app.player_recovery_open = true;
+                        app.hud_visible = true;
+                        app.show_toast(format!("Çevrimdışı oynatma görevi hatası: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Consumes `pending_offline_subs` inside `first_frame_ready` / `FileLoaded` gate BEFORE
+    /// `sub_pending_auto_apply`: attaches `.tr.vtt` via `add_or_reload_subtitle` (populating
+    /// `active_sub_raw_cues` & `sub_active_source_label`) + `.en.vtt` via `add_secondary_subtitle`
+    /// when `config.dual_sub` is enabled!
+    fn apply_pending_offline_subtitles(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((tr_path, en_path, label)) = self.pending_offline_subs.take() else {
+            return false;
+        };
+        self.sub_pending_auto_apply = false;
+        let dual_sub = self.config.dual_sub;
+        let mpv = self.mpv.clone();
+        let existing_sid = self.sub_managed_ext_sid;
+        let expected_play_gen = self.play_gen;
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(
+                    move || -> anyhow::Result<(
+                        Option<i64>,
+                        Option<i64>,
+                        Vec<SubtitleCue>,
+                        Option<PathBuf>,
+                        Option<String>,
+                    )> {
+                        if let Some(tr) = tr_path {
+                            let raw = std::fs::read_to_string(&tr).unwrap_or_default();
+                            let cues = parse_subtitle_cues(&raw);
+                            let tr_str = tr.to_string_lossy().to_string();
+                            let sid = mpv.add_or_reload_subtitle(
+                                &tr_str,
+                                existing_sid,
+                                true,
+                                Some("Türkçe (Çevrimdışı)"),
+                                Some("tr"),
+                            )?;
+                            let sec_sid = if dual_sub {
+                                if let Some(en) = en_path {
+                                    let en_str = en.to_string_lossy().to_string();
+                                    mpv.add_secondary_subtitle(&en_str).ok().flatten()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            return Ok((sid, sec_sid, cues, Some(tr), Some("tr".to_string())));
+                        }
+                        if let Some(en) = en_path {
+                            let raw = std::fs::read_to_string(&en).unwrap_or_default();
+                            let cues = parse_subtitle_cues(&raw);
+                            let en_str = en.to_string_lossy().to_string();
+                            let sid = mpv.add_or_reload_subtitle(
+                                &en_str,
+                                existing_sid,
+                                true,
+                                Some("English (Çevrimdışı)"),
+                                Some("en"),
+                            )?;
+                            return Ok((sid, None, cues, Some(en), Some("en".to_string())));
+                        }
+                        Ok((None, None, Vec::new(), None, None))
+                    },
+                )
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.play_gen != expected_play_gen {
+                    return;
+                }
+                if let Ok(Ok((sid, sec_sid, cues, active_path, active_lang))) = res {
+                    if sid.is_some() {
+                        app.set_managed_ext_sid(sid);
+                    }
+                    app.sub_dual_secondary_sid = sec_sid;
+                    app.active_sub_raw_cues = cues;
+                    app.active_sub_vtt_path = active_path.clone();
+                    if active_lang.as_deref() == Some("tr") {
+                        app.sub_single_tr_vtt_path = active_path;
+                    }
+                    app.active_sub_lang = active_lang;
+                    app.sub_active_source_label =
+                        label.or_else(|| Some("Çevrimdışı Altyazı".to_string()));
+                    app.sub_status_msg = app.sub_active_source_label.clone();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    // ========================================================================
+    // NETFLIX & PRIME VIDEO v0.7.0 FEATURES (#1-#5)
+    // ========================================================================
+
+    /// #1 Remove from Continue Watching (with Stremio Cloud `time_offset = 0` push & 1-click Undo).
+    pub fn remove_from_continue_watching_action(
+        &mut self,
+        id: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.library.remove_from_continue_watching(id) else {
+            return;
+        };
+        self.last_removed_continue = Some((id.to_string(), title.to_string(), snap));
+        self.persist_library_async();
+        self.ensure_library_caches();
+        if self.session.is_authenticated() {
+            if let Some(entry) = self.library.get(id).cloned() {
+                self.push_entry_to_stremio_cloud(&entry, false, cx);
+            }
+        }
+        self.show_toast(
+            format!("{title} devam et listesinden kaldırıldı"),
+            false,
+            cx,
+        );
+    }
+
+    /// #1 Undo last Remove from Continue Watching action.
+    pub fn undo_remove_from_continue_watching(&mut self, cx: &mut Context<Self>) {
+        let Some((id, title, snap)) = self.last_removed_continue.take() else {
+            return;
+        };
+        if !self.library.restore_to_continue_watching(&id, snap) {
+            return;
+        }
+        self.persist_library_async();
+        self.ensure_library_caches();
+        if self.session.is_authenticated() {
+            if let Some(entry) = self.library.get(&id).cloned() {
+                self.push_entry_to_stremio_cloud(&entry, false, cx);
+            }
+        }
+        self.show_toast(
+            format!("{title} devam et listesine geri yüklendi"),
+            false,
+            cx,
+        );
+    }
+
+    /// #2 Hold-for-2x Speed activator (Mouse 260ms hold or Space 280ms hold).
+    fn activate_hold_speed_2x(&mut self, cx: &mut Context<Self>) {
+        if self.hold_speed_active
+            || !matches!(self.route, Route::Player)
+            || self.mpv_state.paused
+            || self.mpv_state.eof_reached
+            || self.any_player_popover_open()
+            || self.xray_open
+            || self.dragging_seek
+            || self.dragging_volume
+        {
+            return;
+        }
+        self.hold_speed_prev = Some(self.mpv_state.speed);
+        self.hold_speed_active = true;
+        let _ = self.mpv.set_speed(2.0);
+        self.mpv_state.speed = 2.0;
+        cx.notify();
+    }
+
+    /// #2 Restores previous playback speed cleanly whenever hold ends, Esc is pressed,
+    /// focus is lost, route changes, or EOF is reached.
+    pub fn release_hold_speed(&mut self, cx: &mut Context<Self>) {
+        self.canvas_hold_gen = self.canvas_hold_gen.wrapping_add(1);
+        self.space_hold_gen = self.space_hold_gen.wrapping_add(1);
+        self.canvas_press_pos = None;
+        self.space_down_at = None;
+        if self.hold_speed_active {
+            self.hold_speed_active = false;
+            let prev = self.hold_speed_prev.take().unwrap_or(1.0);
+            let _ = self.mpv.set_speed(prev);
+            self.mpv_state.speed = prev;
+            cx.notify();
+        }
+    }
+
+    /// #3 Netflix Post-Play Movie Recommendations window detector (end credits, final 25s, or EOF
+    /// for movies > 5 min; suppressed by `SleepTimerMode::EndOfEpisode`).
+    pub fn is_in_movie_post_play_window(&self, time_pos: f64, duration: f64) -> bool {
+        if self.playing_trailer
+            || self.movie_post_play_dismissed
+            || self.sleep_timer_mode == SleepTimerMode::EndOfEpisode
+            || self.now_playing_episode.is_some()
+            || !duration.is_finite()
+            || duration <= 300.0
+        {
+            return false;
+        }
+        let is_movie = self
+            .now_playing_meta
+            .as_ref()
+            .map(|m| !m.media_type.eq_ignore_ascii_case("series"))
+            .unwrap_or(false);
+        if !is_movie || self.movie_post_play_candidates().is_empty() {
+            return false;
+        }
+        if self.mpv_state.eof_reached {
+            return true;
+        }
+        let in_end_credits = active_skip_segment(&self.skip_segments, time_pos)
+            .map(|seg| seg.is_end_credits)
+            .unwrap_or(false);
+        if in_end_credits {
+            return true;
+        }
+        let remaining = duration - time_pos.max(0.0);
+        time_pos > 30.0 && remaining > 0.0 && remaining <= 25.0
+    }
+
+    /// #3 Returns unwatched, non-dismissed similar movie recommendations for the currently playing movie.
+    pub fn movie_post_play_candidates(&self) -> Vec<MetaSummary> {
+        let Some(meta) = self.now_playing_meta.as_ref() else {
+            return Vec::new();
+        };
+        if self.detail_similar_for_id.as_deref() != Some(meta.id.as_str()) {
+            return Vec::new();
+        }
+        let current_imdb = extract_imdb_id(&meta.id);
+        self.detail_similar_items
+            .iter()
+            .filter(|item| {
+                if item.id == meta.id {
+                    return false;
+                }
+                if let Some(ref cur) = current_imdb {
+                    if extract_imdb_id(&item.id).as_deref() == Some(cur.as_str()) {
+                        return false;
+                    }
+                }
+                if item.media_type.eq_ignore_ascii_case("series") {
+                    return false;
+                }
+                if self.cached_completed_ids.contains(&item.id) {
+                    return false;
+                }
+                if self.config.dismissed_ids.iter().any(|d| d == &item.id) {
+                    return false;
+                }
+                true
+            })
+            .take(6)
+            .cloned()
+            .collect()
+    }
+
+    pub fn dismiss_movie_post_play(&mut self, cx: &mut Context<Self>) {
+        if !self.movie_post_play_dismissed {
+            self.movie_post_play_dismissed = true;
+            cx.notify();
+        }
+    }
+
+    pub fn select_movie_post_play_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.movie_post_play_index = idx;
+        cx.notify();
+    }
+
+    pub fn play_movie_post_play_candidate(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let candidates = self.movie_post_play_candidates();
+        let Some(chosen) = candidates.get(idx).or_else(|| candidates.first()).cloned() else {
+            return;
+        };
+        self.movie_post_play_dismissed = true;
+        self.play_meta_smart(chosen.media_type, chosen.id, cx);
+    }
+
+    /// #4 Prime Video X-Ray 2-Tab switcher (`Sahne & Trivia` / `Akış Bilgisi`).
+    pub fn set_xray_tab(&mut self, tab: XrayTab, cx: &mut Context<Self>) {
+        if self.xray_tab != tab {
+            self.xray_tab = tab;
+            if self.xray_open {
+                self.ensure_telemetry_ticker_running(cx);
+                if tab == XrayTab::SceneTrivia {
+                    self.fetch_active_imdb_trivia_if_needed(cx);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// #4 Standalone `Ctrl+Shift+I` Stats-for-Nerds live telemetry HUD toggle.
+    pub fn toggle_telemetry_hud(&mut self, cx: &mut Context<Self>) {
+        self.telemetry_hud_open = !self.telemetry_hud_open;
+        if self.telemetry_hud_open {
+            self.live_telemetry = self.mpv.query_live_telemetry();
+            self.ensure_telemetry_ticker_running(cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_telemetry_ticker_running(&mut self, cx: &mut Context<Self>) {
+        if self.telemetry_ticker_active
+            || !matches!(self.route, Route::Player)
+            || (!self.telemetry_hud_open && !self.xray_open)
+        {
+            return;
+        }
+        self.telemetry_ticker_active = true;
+        let mpv = self.mpv.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            loop {
+                let mpv_poll = mpv.clone();
+                let sample = crate::tokio_handle()
+                    .spawn(async move {
+                        let snap = tokio::task::spawn_blocking(move || mpv_poll.query_live_telemetry())
+                            .await
+                            .unwrap_or_default();
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        snap
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let active = matches!(app.route, Route::Player)
+                            && (app.telemetry_hud_open || app.xray_open);
+                        if !active {
+                            app.telemetry_ticker_active = false;
+                            return false;
+                        }
+                        if app.live_telemetry != sample {
+                            app.live_telemetry = sample;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// #4 Lazily fetches & auto-translates IMDb Trivia & Goofs when X-Ray opens (cached 7 days).
+    pub fn fetch_active_imdb_trivia_if_needed(&mut self, cx: &mut Context<Self>) {
+        let Some(imdb_id) = self
+            .now_playing_meta
+            .as_ref()
+            .and_then(|m| extract_imdb_id(&m.id))
+        else {
+            return;
+        };
+        if self.active_imdb_trivia_for_id.as_deref() == Some(imdb_id.as_str())
+            && (self.active_imdb_trivia.is_some() || self.active_imdb_trivia_loading)
+        {
+            return;
+        }
+
+        if let Some(cached) = get_cached_imdb_trivia(&imdb_id) {
+            let needs_tr = cached.trivia.iter().any(|t| t.translated_text.is_none())
+                || cached.goofs.iter().any(|g| g.translated_text.is_none());
+            self.active_imdb_trivia_for_id = Some(imdb_id.clone());
+            self.active_imdb_trivia = Some(cached.clone());
+            self.active_imdb_trivia_loading = false;
+            if !needs_tr {
+                cx.notify();
+                return;
+            }
+            self.imdb_trivia_gen = self.imdb_trivia_gen.wrapping_add(1);
+            let gen = self.imdb_trivia_gen;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let translated = crate::tokio_handle()
+                    .spawn(async move {
+                        let mut b = cached;
+                        translate_imdb_trivia_bundle(&mut b).await;
+                        b
+                    })
+                    .await;
+                if let Ok(bundle) = translated {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.imdb_trivia_gen == gen {
+                            app.active_imdb_trivia = Some(bundle);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        self.imdb_trivia_gen = self.imdb_trivia_gen.wrapping_add(1);
+        let gen = self.imdb_trivia_gen;
+        self.active_imdb_trivia_for_id = Some(imdb_id.clone());
+        self.active_imdb_trivia = None;
+        self.active_imdb_trivia_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    let mut bundle = fetch_imdb_trivia(&imdb_id).await?;
+                    translate_imdb_trivia_bundle(&mut bundle).await;
+                    Ok::<ImdbTriviaBundle, anyhow::Error>(bundle)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.imdb_trivia_gen != gen {
+                    return;
+                }
+                app.active_imdb_trivia_loading = false;
+                if let Ok(Ok(bundle)) = res {
+                    app.active_imdb_trivia = Some(bundle);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// #5 Scene Bookmarks (`B` key): saves current `time_pos` with active chapter title or `"Sahne · MM:SS"`.
+    pub fn add_current_scene_bookmark(&mut self, cx: &mut Context<Self>) {
+        if self.playing_trailer {
+            return;
+        }
+        let Some(meta) = self.now_playing_meta.clone() else {
+            return;
+        };
+        let pos = if self.mpv_state.time_pos.is_finite() {
+            self.mpv_state.time_pos.max(0.0)
+        } else {
+            0.0
+        };
+        let (season, episode) = self
+            .now_playing_episode
+            .as_ref()
+            .map(|ep| (Some(ep.season), Some(ep.episode)))
+            .unwrap_or((None, None));
+        let force_hours = self.mpv_state.duration >= 3600.0 || pos >= 3600.0;
+        let ts = format_cinema_timestamp(pos, force_hours);
+        let label = chapter_at_time(&self.mpv_state.chapters, pos)
+            .map(|(_, ch)| ch.title.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Sahne · {ts}"));
+
+        self.library.add_scene_bookmark(
+            &meta.id,
+            &meta.media_type,
+            &meta.name,
+            meta.poster.clone(),
+            season,
+            episode,
+            pos,
+            label,
+        );
+        self.persist_library_async();
+        self.wake_player_hud(cx);
+        self.show_player_osd(format!("Sahne işaretlendi · {ts}"), cx);
+    }
+
+    /// #5 Scene Bookmarks (`Shift+B` key): cycles to next saved bookmark in the current video.
+    pub fn jump_next_scene_bookmark(&mut self, cx: &mut Context<Self>) {
+        let bookmarks = self.current_video_bookmarks();
+        if bookmarks.is_empty() {
+            self.wake_player_hud(cx);
+            self.show_player_osd("Kayıtlı sahne işareti yok", cx);
+            return;
+        }
+        let cur_pos = self.mpv_state.time_pos.max(0.0);
+        let target = bookmarks
+            .iter()
+            .find(|b| b.position_sec > cur_pos + 1.5)
+            .unwrap_or(&bookmarks[0]);
+        let force_hours = self.mpv_state.duration >= 3600.0 || target.position_sec >= 3600.0;
+        let ts = format_cinema_timestamp(target.position_sec, force_hours);
+        self.mpv_seek_abs(target.position_sec, cx);
+        self.wake_player_hud(cx);
+        self.show_player_osd(format!("{} · {ts}", target.label), cx);
+    }
+
+    /// #5 Removes a scene bookmark from the currently playing title.
+    pub fn remove_current_scene_bookmark(&mut self, bookmark_id: &str, cx: &mut Context<Self>) {
+        let Some(meta_id) = self.now_playing_meta.as_ref().map(|m| m.id.clone()) else {
+            return;
+        };
+        if self.library.remove_scene_bookmark(&meta_id, bookmark_id) {
+            self.persist_library_async();
+            self.show_feedback("Sahne işareti silindi", false, cx);
+        }
+    }
+
+    /// #5 Returns all saved scene bookmarks for the current movie or `(season, episode)`, sorted ascending.
+    pub fn current_video_bookmarks(&self) -> Vec<SceneBookmark> {
+        let Some(meta) = self.now_playing_meta.as_ref() else {
+            return Vec::new();
+        };
+        let (season, episode) = self
+            .now_playing_episode
+            .as_ref()
+            .map(|ep| (Some(ep.season), Some(ep.episode)))
+            .unwrap_or((None, None));
+        self.library.bookmarks_for_video(&meta.id, season, episode)
+    }
+
+    fn handle_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.eq_ignore_ascii_case("space") {
+            self.space_hold_gen = self.space_hold_gen.wrapping_add(1);
+            if self.hold_speed_active {
+                self.release_hold_speed(cx);
+            } else if let Some(down_at) = self.space_down_at.take() {
+                if should_pause_on_space_release(down_at.elapsed(), false)
+                    && matches!(self.route, Route::Player)
+                    && !self.mpv_state.paused
+                    && self.active_input == ActiveInput::None
+                    && !self.palette_open
+                {
+                    self.mpv_toggle_pause(cx);
+                }
+            }
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -18985,8 +21503,12 @@ impl AetherApp {
             return;
         }
 
-        // Escape dismisses pending bootstrap -> person drawer -> libmpv guide -> palette -> dropdowns -> inputs -> hover -> preview -> popovers -> Fullscreen/Player -> Detail
+        // Escape dismisses hold-speed -> pending bootstrap -> person drawer -> libmpv guide -> palette -> dropdowns -> inputs -> hover -> preview -> popovers -> Fullscreen/Player -> Detail
         if key == "escape" {
+            if self.hold_speed_active {
+                self.release_hold_speed(cx);
+                return;
+            }
             let had_blocking_bootstrap = self.pending_playback_after_bootstrap.is_some()
                 || matches!(
                     self.bootstrap_state,
@@ -19200,6 +21722,10 @@ impl AetherApp {
 
         // Ctrl-modified Cinema Player shortcuts (MUST sit BEFORE the `!ctrl_shortcut` block!)
         if matches!(self.route, Route::Player) && ctrl_shortcut && !ks.modifiers.alt {
+            if ks.modifiers.shift && key.eq_ignore_ascii_case("i") {
+                self.toggle_telemetry_hud(cx);
+                return;
+            }
             if ks.modifiers.shift && key.eq_ignore_ascii_case("s") {
                 self.mpv_capture_screenshot(ScreenshotMode::Video, cx);
                 return;
@@ -19257,7 +21783,51 @@ impl AetherApp {
             }
 
             match lower_key.as_str() {
-                "space" => self.mpv_toggle_pause(cx),
+                "space" if in_player => {
+                    // Ignore OS key-repeat events while Space is held down
+                    if event.is_held {
+                        return;
+                    }
+                    if self.mpv_state.paused {
+                        // Already paused -> resume immediately on KeyDown without arming hold-2x
+                        self.space_down_at = None;
+                        self.space_hold_gen = self.space_hold_gen.wrapping_add(1);
+                        self.mpv_toggle_pause(cx);
+                    } else {
+                        // Currently playing -> arm 280ms Space Hold-for-2x (releasing < 280ms pauses in handle_key_up)
+                        self.space_down_at = Some(Instant::now());
+                        self.space_hold_gen = self.space_hold_gen.wrapping_add(1);
+                        let gen = self.space_hold_gen;
+                        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                            let _ = crate::tokio_handle()
+                                .spawn(async {
+                                    tokio::time::sleep(Duration::from_millis(280)).await;
+                                })
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                if app.space_hold_gen == gen
+                                    && app.space_down_at.is_some()
+                                    && matches!(app.route, Route::Player)
+                                    && !app.mpv_state.paused
+                                {
+                                    app.activate_hold_speed_2x(cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                "space" => {
+                    if !event.is_held {
+                        self.mpv_toggle_pause(cx);
+                    }
+                }
+                "b" if ks.modifiers.shift && in_player => {
+                    self.jump_next_scene_bookmark(cx);
+                }
+                "b" if in_player => {
+                    self.add_current_scene_bookmark(cx);
+                }
                 "left" if ks.modifiers.shift && in_player => self.mpv_seek_rel_coalesced(-30.0, cx),
                 "right" if ks.modifiers.shift && in_player => self.mpv_seek_rel_coalesced(30.0, cx),
                 "left" => self.mpv_seek_rel_coalesced(-10.0, cx),
@@ -19468,6 +22038,8 @@ impl Render for AetherApp {
             self.hover_armed_on_route = false;
             self.route_mouse_anchor = None;
             self.cancel_pending_hover_dwell();
+            self.pending_single_click_gen = self.pending_single_click_gen.wrapping_add(1);
+            self.release_hold_speed(cx);
         }
         self.window_active = win_active;
         // GPUI root dispatch focus recovery (guards against Alt-Tab / OS dialog focus drops)
@@ -19481,9 +22053,9 @@ impl Render for AetherApp {
             self.now_playing_episode.as_ref(),
             self.mpv_state.media_title.as_deref(),
         );
-        if self.last_window_title != desired_title {
-            window.set_window_title(&desired_title);
-            self.last_window_title = desired_title;
+        if self.last_window_title != desired_title.as_ref() {
+            window.set_window_title(desired_title.as_ref());
+            self.last_window_title = desired_title.into_owned();
         }
 
         let t = self.theme();
@@ -19532,6 +22104,7 @@ impl Render for AetherApp {
                     .id("aether-app-root")
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::handle_key_down))
+                    .on_key_up(cx.listener(Self::handle_key_up))
                     .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                         this.handle_external_paths_drop(paths.paths(), cx);
                     }))
@@ -19585,6 +22158,7 @@ impl Render for AetherApp {
             Route::Detail { .. } => render_detail(self, &t, cx),
             Route::Player => unreachable!("handled above"),
             Route::Library => render_library(self, &t, cx),
+            Route::Downloads => crate::ui::downloads::render_downloads(self, &t, cx),
             Route::Addons => render_addons(self, &t, cx),
             Route::Settings => render_settings(self, &t, cx),
         };
@@ -19603,6 +22177,7 @@ impl Render for AetherApp {
                 .id("aether-app-root")
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::handle_key_down))
+                .on_key_up(cx.listener(Self::handle_key_up))
                 .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                     this.handle_external_paths_drop(paths.paths(), cx);
                 }))
@@ -19963,6 +22538,53 @@ pub(crate) fn is_safe_release_download_url(url: &str) -> bool {
     trimmed.starts_with(GITHUB_RELEASE_URL_PREFIX) && is_safe_browser_url(trimmed)
 }
 
+/// Opens a local folder path safely via native Win32 `ShellExecuteW` (zero command interpreter, zero console flash).
+fn open_local_folder_shell_execute(dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+
+        const SW_SHOWNORMAL: i32 = 1;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
 /// Opens an external HTTP(S) URL safely in the OS default browser via native Win32 `ShellExecuteW`
 /// without ever spawning a command interpreter or flashing a console window.
 fn open_url_in_browser(url: &str) {
@@ -20136,35 +22758,60 @@ pub fn launch(app: Application) {
         AppConfig::load()
     };
     let launch_maximized = initial_config.start_maximized && !windowed && !smoke_test;
+    let preload_dl_dir = initial_config.download_dir.clone();
+    // Detach Turkish translation & IMDb reviews disk cache warmups so they NEVER block open_window TTFP!
+    let _ = std::thread::Builder::new()
+        .name("aether-tr-warm".to_string())
+        .spawn(crate::core::translate::warm_cache);
+    let _ = std::thread::Builder::new()
+        .name("aether-rev-warm".to_string())
+        .spawn(crate::api::reviews::warm_cache);
+
     let preload_handle = std::thread::Builder::new()
         .name("aether-startup-preload".to_string())
         .spawn(move || {
-            let tr_h = std::thread::spawn(crate::core::translate::warm_cache);
-            let rev_h = std::thread::spawn(crate::api::reviews::warm_cache);
-            let data = if demo_showcase {
+            if demo_showcase {
                 PreloadedStartupData::demo_showcase()
             } else {
                 let session_h = std::thread::spawn(StremioSession::load);
                 let library_h = std::thread::spawn(LibraryStore::load);
                 let catalog_h = std::thread::spawn(CatalogCache::load);
                 let sub_prefs_h = std::thread::spawn(SubPrefsStore::load);
+                let downloads_h = std::thread::spawn(DownloadStore::load_and_reconcile);
+                let libmpv_h = std::thread::spawn(discover_libmpv_path);
+                let free_h = std::thread::spawn(move || {
+                    let dir = default_download_media_dir(preload_dl_dir.as_deref());
+                    disk_free_space_bytes(&dir)
+                });
 
                 let session = session_h.join().unwrap_or_else(|_| StremioSession::load());
-                let library = library_h.join().unwrap_or_else(|_| LibraryStore::load());
+                let mut library = library_h.join().unwrap_or_else(|_| LibraryStore::load());
                 let catalog_cache = catalog_h.join().unwrap_or_else(|_| CatalogCache::load());
                 let sub_prefs = sub_prefs_h.join().unwrap_or_else(|_| SubPrefsStore::load());
+                let downloads = downloads_h
+                    .join()
+                    .unwrap_or_else(|_| DownloadStore::load_and_reconcile());
+                let libmpv_path = libmpv_h.join().ok().flatten();
+                let download_free_bytes = free_h.join().ok().flatten();
+
+                let backfilled_meta_count =
+                    library.backfill_metadata_from_catalog_cache(&catalog_cache);
+                let initial_calendar_schedule = load_cached_calendar_schedule(&library);
+
                 PreloadedStartupData {
                     config: None,
                     session,
                     library,
                     catalog_cache,
                     sub_prefs,
+                    downloads,
+                    initial_calendar_schedule,
+                    backfilled_meta_count,
+                    libmpv_path,
+                    download_free_bytes,
                     demo_showcase: false,
                 }
-            };
-            let _ = tr_h.join();
-            let _ = rev_h.join();
-            data
+            }
         })
         .ok();
 
@@ -20267,6 +22914,7 @@ pub fn launch(app: Application) {
                             "calendar" | "takvim" => view.navigate(Route::Calendar, cx),
                             "search" => view.open_search_route(Some(window), cx),
                             "library" => view.navigate(Route::Library, cx),
+                            "downloads" | "indirmeler" => view.navigate(Route::Downloads, cx),
                             "addons" => view.navigate(Route::Addons, cx),
                             "settings" => view.navigate(Route::Settings, cx),
                             "player" => view.enter_player_route(Some(window), cx),
@@ -20393,6 +23041,9 @@ pub fn launch(app: Application) {
                             }
                             Route::Library => {
                                 view.library_scroll.set_immediate_offset(0.0, -scroll_y)
+                            }
+                            Route::Downloads => {
+                                view.downloads_scroll.set_immediate_offset(0.0, -scroll_y)
                             }
                             Route::Detail { .. } => {
                                 view.detail_scroll.set_immediate_offset(0.0, -scroll_y)
@@ -20743,8 +23394,12 @@ mod tests {
     }
 
     #[test]
-    fn bounded_lru_image_cache_default_capacity_is_260() {
-        assert_eq!(crate::ui::image_cache::DEFAULT_MAX_IMAGES, 260);
+    fn bounded_lru_image_cache_default_capacity_is_160() {
+        assert_eq!(crate::ui::image_cache::DEFAULT_MAX_IMAGES, 160);
+        assert_eq!(
+            crate::ui::image_cache::DEFAULT_MAX_IMAGE_BYTES,
+            64 * 1024 * 1024
+        );
         // Verify app.rs no longer references RetainAllImageCache or unpooled reqwest::Client::new
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let app_src = std::fs::read_to_string(root.join("src/app.rs")).unwrap();
@@ -20790,6 +23445,8 @@ mod tests {
             seasons: vec![1],
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
         assert_eq!(
             compute_window_title(&Route::Home, Some(&meta), Some(&ep), None),
@@ -21440,6 +24097,8 @@ mod tests {
             seasons: vec![1],
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
         lib.update_playback_progress(
             "tt12637874",
@@ -21883,5 +24542,60 @@ mod tests {
         assert!(!should_trigger_silent_update_staging(
             false, true, true, true, None, None, false, true, "0.7.0",
         ));
+    }
+
+    #[test]
+    fn v7_enums_window_title_cow_and_bg_mpv_notify_gate() {
+        // New v0.7.0 enums & Turkish labels
+        assert_eq!(Route::Downloads.label_tr(), "İndirmeler");
+        assert_eq!(DownloadsFilterTab::All.label_tr(), "Tümü");
+        assert_eq!(DownloadsFilterTab::Movies.label_tr(), "Filmler");
+        assert_eq!(DownloadsFilterTab::Series.label_tr(), "Diziler");
+        assert_eq!(SearchTypeFilter::All.label_tr(), "Tümü");
+        assert_eq!(SearchTypeFilter::Movies.label_tr(), "Filmler");
+        assert_eq!(SearchTypeFilter::Series.label_tr(), "Diziler");
+        assert_eq!(SearchTypeFilter::People.label_tr(), "Kişiler");
+        assert_eq!(SearchTypeFilter::People.as_media_type(), None);
+        assert_eq!(SearchTypeFilter::Movies.as_media_type(), Some("movie"));
+        assert_eq!(SearchTypeFilter::Series.as_media_type(), Some("series"));
+        assert_eq!(XrayTab::SceneTrivia.label_tr(), "Sahne & Trivia");
+        assert_eq!(XrayTab::StreamInfo.label_tr(), "Akış Bilgisi");
+
+        // Zero-alloc Cow::Borrowed on browse routes
+        let title = compute_window_title(&Route::Downloads, None, None, None);
+        assert!(matches!(title, Cow::Borrowed("AetherPlayer")));
+
+        // Tightened !in_player_route gate suppresses 6Hz ticks when no state/integer-sec changed
+        assert!(!should_notify_mpv_update(
+            false, true, true, false, false, false, false, false, false, false
+        ));
+        // Integer-second tick or state transition on browse route DOES notify
+        assert!(should_notify_mpv_update(
+            false, true, false, false, false, false, true, false, false, false
+        ));
+        assert!(should_notify_mpv_update(
+            false, true, false, false, true, false, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn v7_hold_speed_drag_cancel_space_release_and_starter_self_heal() {
+        // Canvas Hold-for-2x drag cancellation (> 12px)
+        assert!(!exceeds_canvas_hold_drag_threshold((100.0, 100.0), (112.0, 100.0)));
+        assert!(exceeds_canvas_hold_drag_threshold((100.0, 100.0), (112.5, 100.0)));
+        assert!(exceeds_canvas_hold_drag_threshold((100.0, 100.0), (109.0, 109.0)));
+
+        // Space Hold-for-2x release semantics (< 280ms pauses; >= 280ms or hold_active does NOT)
+        assert!(should_pause_on_space_release(Duration::from_millis(120), false));
+        assert!(!should_pause_on_space_release(Duration::from_millis(280), false));
+        assert!(!should_pause_on_space_release(Duration::from_millis(150), true));
+
+        // v0.6.0 Starter Pack self-heal detects enabled catalog starter addons with empty catalogs
+        let guest_addons = StremioSession::guest().addons;
+        let needing = starter_addons_needing_manifest_refresh(&guest_addons);
+        assert!(
+            !needing.is_empty(),
+            "guest starter catalog addons with empty catalogs must trigger self-heal"
+        );
     }
 }

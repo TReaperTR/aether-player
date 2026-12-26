@@ -4,6 +4,34 @@ All notable changes to **AetherPlayer** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-26
+
+### Added
+- **Offline Downloads with Ready Turkish Subtitles (`src/core/downloads.rs`, `src/core/stream_ranker.rs`, `src/core/win_integration.rs`, `src/player/server.rs`, `src/ui/downloads.rs`, `src/ui/shell.rs`, `src/ui/detail.rs`, `src/ui/command_palette.rs`, `src/app.rs`)**:
+  - Added a dedicated **`İndirilenler`** (`Route::Downloads`) manager and sidebar navigation item with active/completed/paused filtering, live transfer speed/ETA telemetry, native Win32 folder picker (`pick_folder_dialog_async`), disk free-space guard (`disk_free_space_bytes`), and `Ctrl+K` Command Palette (`OpenDownloadsFolder`) shortcut.
+  - Built a resumable HTTP/P2P download worker (`MAX_CONCURRENT_DOWNLOADS = 2`) with HTTP `Range` resume (`206`/`200`/`416`), 3-candidate automatic failover (`select_offline_download_candidates`), atomic `.part` promotion (`rename_file_atomic_win32`), atomic manifest persistence (`downloads.json` / `downloads.bak.json`), and torrent cleanup (`remove_torrent_async`).
+  - Automatically bundles offline Turkish subtitles (with AI English-to-Turkish and embedded MKV/MP4 extraction fallbacks) plus 1-click **`İndir`** CTAs on Movie and Episode Detail views and direct offline playback (`play_offline_download`).
+- **Netflix & Prime Video Cinema Comforts (`src/core/library.rs`, `src/api/reviews.rs`, `src/player/mpv_ffi.rs`, `src/ui/home.rs`, `src/ui/library.rs`, `src/ui/cinema_player.rs`, `src/ui/search.rs`, `src/ui/detail.rs`, `src/app.rs`)**:
+  - **Remove from Continue Watching + Inline Undo**: Hover `×` (`Devam Et'ten Kaldır`, `hidden_from_continue_at`) across Home and Library `Devam Et` with an instant inline `Geri Al` undo pill and cloud sync protection.
+  - **Hold-to-2× Playback Speed**: Hold `Space` (`hold_speed_active` + `on_key_up`) for temporary `2× Hızlı İleri` playback with a quiet top pill and instant restore on release.
+  - **Scene Bookmarks (`B` / `Shift+B`)**: Save and cycle timestamped scene markers (`SceneBookmark`) per movie or episode directly inside Cinema Player.
+  - **Movie Post-Play Recommendations**: Quiet end-of-movie next-watch card (`render_movie_post_play_card`) powered by IMDb `More Like This` (`fetch_imdb_more_like_this`).
+  - **Prime X-Ray Trivia & Standalone `Ctrl+Shift+I` Live Stream Info**: Expanded Cinema X-Ray with IMDb Trivia (`fetch_imdb_trivia`, `XrayTab`) and live hardware/codec/HDR/cache telemetry (`query_live_telemetry`) that can also stay pinned non-blockingly via `Ctrl+Shift+I` (`render_telemetry_hud_overlay`).
+  - **1-Click Search Tabs & Detail Micro-Badges**: Added borderless 1-click `Tümü | Filmler | Diziler | Kişiler` (`SearchTypeFilter::People`) tabs in `Arama`, plus quiet maturity rating, localized awards (`format_awards_tr`), and `4K`/`DV`/`HDR`/`Atmos` micro-badges (`collect_hero_micro_badges`) in Detail Hero.
+
+### Changed
+- **Lower RAM Footprint, Virtualized Lists & Shared HTTP/2 Pooling (`src/ui/image_cache.rs`, `src/ui/home.rs`, `src/ui/detail.rs`, `src/main.rs`, `src/api/imdb_http.rs`, `src/api/stremio.rs`)**:
+  - Upgraded `BoundedLruImageCache` to a dual-cap budget (`160` entries / `64 MiB` decoded CPU RAM) with bounded decode-time downscaling (`decode_and_downscale_image`), `#w=512` Continue Watching thumbnail hints, `UX340` IMDb suggestion posters for tighter D3D11 sprite atlas packing, and `live.metahub.space` -> `images.metahub.space` URL canonicalization (`canonicalize_image_url`).
+  - Virtualized Home rails horizontally and vertically (`render_virtualized_horizontal_scroll_rail`, `compute_home_vertical_window`) alongside series episode lists (`EPISODES_VIRTUAL_OVERSCAN_ROWS`).
+  - Consolidated all IMDb GraphQL requests onto a single shared HTTP/2 connection pool with staggered mirror failover (`src/api/imdb_http.rs`) and enabled pooled HTTP/2 clients across Stremio catalog and stream addon requests (`shared_stremio_http2_client`, `stream_addon_pooled_http2_client`).
+- **HDR10 / Dolby Vision & 5.1→2.0 Audio Fidelity (`assets/shaders/*.glsl`, `src/player/mpv_ffi.rs`, `src/core/stream_ranker.rs`)**:
+  - Migrated all 3 bundled GLSL clarity shaders to `//!HOOK OUTPUT`, preserved dynamic `hdr-compute-peak=yes` across every shader profile, added `is_dv_hybrid` / `is_dv_only` stream classification, and paired `ad-lavc-downmix=no` with `audio-normalize-downmix=yes` for crisp stereo dialogue downmixing.
+
+### Fixed
+- **Per-Stream HTTP Header Isolation (`src/player/mpv_ffi.rs`)**: Resets `user-agent` back to `DEFAULT_MPV_USER_AGENT` (`"libmpv"`) and clears stale `referrer` headers whenever switching from custom-header streams to standard streams.
+- **Post-Update Single-Instance IPC Ownership (`src/main.rs`)**: `--updated-from` relaunches now retry named-Mutex acquisition (`acquire_post_update_single_instance_with`) while the exiting previous process shuts down, preserving `stremio://` deep-link forwarding after self-updates.
+- **OpenAI Endpoint Normalization & Multi-Speaker Dialogue Breaks (`src/core/ai_subtitles.rs`, `src/core/subtitles.rs`)**: Normalizes root/versioned OpenAI-compatible base URLs (`normalize_openai_chat_completions_url`), preserves multi-speaker `\n- ` dialogue line breaks during Reverso/Google translations (`split_cue_speaker_turns`, `ensure_speaker_dash_preserved`), and keeps subtitle HTTP User-Agent synced with `CARGO_PKG_VERSION`.
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

@@ -528,6 +528,17 @@ fn atomic_replace_file(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
+fn pid_scoped_part_path(dest: &Path, pid: u32) -> Result<PathBuf> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("Hedef klasör belirlenemedi: {}", dest.display()))?;
+    let filename = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Geçersiz hedef dosya adı: {}", dest.display()))?;
+    Ok(parent.join(format!("{filename}.part.{pid}")))
+}
+
 fn write_bytes_atomic(dest: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         bail!("Bileşen kurulumu kullanıcı tarafından iptal edildi.");
@@ -538,11 +549,7 @@ fn write_bytes_atomic(dest: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<
     fs::create_dir_all(parent)
         .with_context(|| format!("Runtime klasörü oluşturulamadı: {}", parent.display()))?;
 
-    let filename = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("Geçersiz hedef dosya adı: {}", dest.display()))?;
-    let part_path = parent.join(format!("{filename}.part"));
+    let part_path = pid_scoped_part_path(dest, std::process::id())?;
 
     let write_res = (|| -> Result<()> {
         let mut file = File::create(&part_path).with_context(|| {
@@ -1393,6 +1400,7 @@ mod tests {
             assert_eq!(dll_path, rt_dir.join("libmpv-2.dll"));
             assert_eq!(fs::read(&dll_path).unwrap(), valid_dll);
             assert!(!rt_dir.join("libmpv-2.dll.part").exists());
+            assert!(!pid_scoped_part_path(&dll_path, std::process::id()).unwrap().exists());
             assert_eq!(prog.percent_u8(), 100);
 
             // 2. Tampered SHA-256 rejected BEFORE extraction
@@ -1476,7 +1484,13 @@ mod tests {
             assert_eq!(fs::read(&sjs_with_node).unwrap(), server_js);
             assert_eq!(fs::read(srv_dir.join(node_exe_name())).unwrap(), valid_node);
             assert!(!srv_dir.join("server.js.part").exists());
+            assert!(!pid_scoped_part_path(&sjs_with_node, std::process::id()).unwrap().exists());
             assert!(!srv_dir.join(format!("{}.part", node_exe_name())).exists());
+            assert!(
+                !pid_scoped_part_path(&srv_dir.join(node_exe_name()), std::process::id())
+                    .unwrap()
+                    .exists()
+            );
             assert_eq!(prog_srv.percent_u8(), 100);
 
             // 8. FFmpeg .gz bootstrap: SHA-256 -> pure-Rust gunzip -> PE32+ x64 -> atomic write
@@ -1493,6 +1507,7 @@ mod tests {
             assert_eq!(ff_path, rt_dir.join(ffmpeg_exe_name()));
             assert_eq!(fs::read(&ff_path).unwrap(), valid_ffmpeg);
             assert!(!rt_dir.join(format!("{}.part", ffmpeg_exe_name())).exists());
+            assert!(!pid_scoped_part_path(&ff_path, std::process::id()).unwrap().exists());
             assert_eq!(prog_ff.percent_u8(), 100);
 
             // 9. FFmpeg .gz with invalid PE32+ payload rejected cleanly
@@ -1514,5 +1529,27 @@ mod tests {
             srv.abort();
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[test]
+    fn pid_scoped_part_path_isolates_temp_writes_by_process_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-runtime-part-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dest = dir.join("libmpv-2.dll");
+        let p_a = pid_scoped_part_path(&dest, 1001).expect("pid 1001 part path");
+        let p_b = pid_scoped_part_path(&dest, 2002).expect("pid 2002 part path");
+        assert_eq!(p_a, dir.join("libmpv-2.dll.part.1001"));
+        assert_eq!(p_b, dir.join("libmpv-2.dll.part.2002"));
+        assert_ne!(p_a, p_b);
+
+        // Atomic write creates final destination and leaves zero PID-scoped `.part.<pid>` behind
+        let cancel = AtomicBool::new(false);
+        write_bytes_atomic(&dest, b"payload-ok", &cancel).expect("atomic write");
+        assert_eq!(fs::read(&dest).unwrap(), b"payload-ok");
+        assert!(!pid_scoped_part_path(&dest, std::process::id()).unwrap().exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

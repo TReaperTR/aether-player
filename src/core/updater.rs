@@ -931,15 +931,42 @@ fn build_update_download_client(allow_localhost_http: bool) -> Result<reqwest::C
         attempt.follow()
     });
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(policy)
+        .no_gzip()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
         .tcp_nodelay(true)
-        .user_agent(UPDATER_USER_AGENT)
+        .user_agent(UPDATER_USER_AGENT);
+
+    if allow_localhost_http {
+        builder = builder.no_proxy();
+    }
+
+    builder
         .build()
         .context("Güncelleme HTTP istemcisi oluşturulamadı")
+}
+
+fn pid_scoped_part_filename(base_filename: &str, pid: u32) -> String {
+    format!("{base_filename}.part.{pid}")
+}
+
+fn is_stale_updater_part_filename(name: &str, current_pid: u32) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("aether-gpui.") {
+        return false;
+    }
+    if lower.ends_with(".part") {
+        return true;
+    }
+    if let Some((_, pid_str)) = lower.rsplit_once(".part.") {
+        if let Ok(pid) = pid_str.parse::<u32>() {
+            return pid != current_pid;
+        }
+    }
+    false
 }
 
 /// Downloads `SHA256SUMS.txt` and the Windows x64 release `.zip`, validates BOTH SHA-256 digests,
@@ -1082,7 +1109,6 @@ async fn download_and_stage_update_inner(
         .total()
         .min(MAX_UPDATE_ZIP_BYTES as u64) as usize;
     let mut zip_bytes = Vec::with_capacity(initial_cap);
-    let mut zip_hasher = Sha256::new();
 
     while let Some(chunk) = zip_resp
         .chunk()
@@ -1093,7 +1119,6 @@ async fn download_and_stage_update_inner(
         if zip_bytes.len().saturating_add(chunk.len()) > MAX_UPDATE_ZIP_BYTES {
             bail!("Güncelleme paketi izin verilen 100 MiB sınırını aştı.");
         }
-        zip_hasher.update(&chunk);
         zip_bytes.extend_from_slice(&chunk);
         progress
             .downloaded_bytes
@@ -1105,112 +1130,138 @@ async fn download_and_stage_update_inner(
             .store(zip_bytes.len() as u64, AtomicOrdering::Relaxed);
     }
 
-    // Verify .zip SHA-256
     check_cancel()?;
-    progress.set_phase("SHA-256 doğrulanıyor...");
-    let actual_zip_hash = zip_hasher.finalize_hex();
-    if actual_zip_hash != expected_zip_hash {
-        bail!(
-            "ZIP paketi SHA-256 doğrulaması başarısız (beklenen {expected_zip_hash}, gerçek {actual_zip_hash})."
-        );
-    }
 
-    // 3. Extract aether-gpui.exe + verify .exe SHA-256 + verify Windows GUI PE32+ header
-    check_cancel()?;
-    progress.set_phase("Paket açılıyor ve doğrulanıyor...");
-    let exe_bytes = crate::core::local_ai::extract_zip_entry_bytes(
-        &zip_bytes,
-        TARGET_EXE_ENTRY_NAME,
-        MAX_EXTRACTED_EXE_BYTES,
-    )
-    .context("aether-gpui.exe güncelleme paketinden çıkartılamadı")?;
-    drop(zip_bytes);
+    // 3. Offload ZIP SHA-256, DEFLATE extraction, EXE SHA-256, PE validation, sync_all writes,
+    //    and Win32 MoveFileExW staging onto Tokio's blocking pool (zero async worker stalls!).
+    let exe_dir_owned = exe_dir.to_path_buf();
+    let target_exe_owned = target_exe.to_path_buf();
+    let version_owned = info.version.clone();
+    let progress_blocking = Arc::clone(&progress);
+    let cancel_blocking = Arc::clone(&cancel);
 
-    check_cancel()?;
-    let actual_exe_hash = sha256_hex(&exe_bytes);
-    if actual_exe_hash != expected_exe_hash {
-        bail!(
-            "aether-gpui.exe SHA-256 doğrulaması başarısız (beklenen {expected_exe_hash}, gerçek {actual_exe_hash})."
-        );
-    }
+    tokio::task::spawn_blocking(move || -> Result<StagedUpdate> {
+        let check_blocking_cancel = || -> Result<()> {
+            if cancel_blocking.load(AtomicOrdering::Relaxed) {
+                bail!("Güncelleme kullanıcı tarafından iptal edildi.");
+            }
+            Ok(())
+        };
 
-    verify_windows_gui_pe(&exe_bytes).context("İndirilen ikili Windows GUI PE doğrulamasından geçemedi")?;
+        check_blocking_cancel()?;
+        progress_blocking.set_phase("SHA-256 doğrulanıyor...");
+        let actual_zip_hash = sha256_hex(&zip_bytes);
+        if actual_zip_hash != expected_zip_hash {
+            bail!(
+                "ZIP paketi SHA-256 doğrulaması başarısız (beklenen {expected_zip_hash}, gerçek {actual_zip_hash})."
+            );
+        }
 
-    // 4. Write <exe_dir>\aether-gpui.new.exe atomically with sync_all()
-    check_cancel()?;
-    progress.set_phase("Uygulanıyor...");
-    let part_path = exe_dir.join(STAGED_EXE_PART_FILENAME);
-    let staged_exe_path = exe_dir.join(STAGED_EXE_FILENAME);
+        check_blocking_cancel()?;
+        progress_blocking.set_phase("Paket açılıyor ve doğrulanıyor...");
+        let exe_bytes = crate::core::local_ai::extract_zip_entry_bytes(
+            &zip_bytes,
+            TARGET_EXE_ENTRY_NAME,
+            MAX_EXTRACTED_EXE_BYTES,
+        )
+        .context("aether-gpui.exe güncelleme paketinden çıkartılamadı")?;
+        drop(zip_bytes);
 
-    let write_res = (|| -> Result<()> {
-        let mut file = File::create(&part_path).with_context(|| {
-            format!("Geçici güncelleme dosyası oluşturulamadı: {}", part_path.display())
+        check_blocking_cancel()?;
+        let actual_exe_hash = sha256_hex(&exe_bytes);
+        if actual_exe_hash != expected_exe_hash {
+            bail!(
+                "aether-gpui.exe SHA-256 doğrulaması başarısız (beklenen {expected_exe_hash}, gerçek {actual_exe_hash})."
+            );
+        }
+
+        verify_windows_gui_pe(&exe_bytes)
+            .context("İndirilen ikili Windows GUI PE doğrulamasından geçemedi")?;
+
+        // Write <exe_dir>\aether-gpui.new.exe atomically via PID-scoped `.part.<pid>` + sync_all()
+        check_blocking_cancel()?;
+        progress_blocking.set_phase("Uygulanıyor...");
+        let pid = std::process::id();
+        let part_path = exe_dir_owned.join(pid_scoped_part_filename(STAGED_EXE_FILENAME, pid));
+        let staged_exe_path = exe_dir_owned.join(STAGED_EXE_FILENAME);
+
+        let write_res = (|| -> Result<()> {
+            let mut file = File::create(&part_path).with_context(|| {
+                format!("Geçici güncelleme dosyası oluşturulamadı: {}", part_path.display())
+            })?;
+            file.write_all(&exe_bytes)
+                .with_context(|| format!("Güncelleme ikilisi yazılamadı: {}", part_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("Güncelleme ikilisi diske eşitlenemedi: {}", part_path.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
+
+        check_blocking_cancel().inspect_err(|_| {
+            let _ = fs::remove_file(&part_path);
         })?;
-        file.write_all(&exe_bytes)
-            .with_context(|| format!("Güncelleme ikilisi yazılamadı: {}", part_path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("Güncelleme ikilisi diske eşitlenemedi: {}", part_path.display()))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&part_path);
-        return Err(err);
-    }
 
-    if let Err(err) = atomic_replace_file(&part_path, &staged_exe_path) {
-        let _ = fs::remove_file(&part_path);
-        return Err(err).context("Hazırlanan güncelleme dosyası yerleştirilemedi");
-    }
+        if let Err(err) = atomic_replace_file(&part_path, &staged_exe_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(err).context("Hazırlanan güncelleme dosyası yerleştirilemedi");
+        }
 
-    // 5. Write <exe_dir>\aether-gpui.new.json sidecar atomically with sync_all()
-    let meta = StagedUpdateMeta {
-        version: info.version.clone(),
-        sha256: actual_exe_hash,
-        staged_from_version: APP_VERSION.to_string(),
-    };
-    let meta_path = staged_meta_path_for(target_exe);
-    let meta_part_path = exe_dir.join(STAGED_META_PART_FILENAME);
-    let meta_bytes =
-        serde_json::to_vec_pretty(&meta).context("Güncelleme yan verisi serileştirilemedi")?;
+        // Write <exe_dir>\aether-gpui.new.json sidecar atomically via PID-scoped `.part.<pid>`
+        let meta = StagedUpdateMeta {
+            version: version_owned.clone(),
+            sha256: actual_exe_hash,
+            staged_from_version: APP_VERSION.to_string(),
+        };
+        let meta_path = staged_meta_path_for(&target_exe_owned);
+        let meta_part_path =
+            exe_dir_owned.join(pid_scoped_part_filename(STAGED_META_FILENAME, pid));
+        let meta_bytes =
+            serde_json::to_vec_pretty(&meta).context("Güncelleme yan verisi serileştirilemedi")?;
 
-    let meta_write_res = (|| -> Result<()> {
-        let mut file = File::create(&meta_part_path).with_context(|| {
-            format!(
-                "Geçici güncelleme yan verisi oluşturulamadı: {}",
-                meta_part_path.display()
-            )
-        })?;
-        file.write_all(&meta_bytes).with_context(|| {
-            format!(
-                "Güncelleme yan verisi yazılamadı: {}",
-                meta_part_path.display()
-            )
-        })?;
-        file.sync_all().with_context(|| {
-            format!(
-                "Güncelleme yan verisi diske eşitlenemedi: {}",
-                meta_part_path.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if let Err(err) = meta_write_res {
-        let _ = fs::remove_file(&meta_part_path);
-        let _ = fs::remove_file(&staged_exe_path);
-        return Err(err);
-    }
+        let meta_write_res = (|| -> Result<()> {
+            let mut file = File::create(&meta_part_path).with_context(|| {
+                format!(
+                    "Geçici güncelleme yan verisi oluşturulamadı: {}",
+                    meta_part_path.display()
+                )
+            })?;
+            file.write_all(&meta_bytes).with_context(|| {
+                format!(
+                    "Güncelleme yan verisi yazılamadı: {}",
+                    meta_part_path.display()
+                )
+            })?;
+            file.sync_all().with_context(|| {
+                format!(
+                    "Güncelleme yan verisi diske eşitlenemedi: {}",
+                    meta_part_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(err) = meta_write_res {
+            let _ = fs::remove_file(&meta_part_path);
+            let _ = fs::remove_file(&staged_exe_path);
+            return Err(err);
+        }
 
-    if let Err(err) = atomic_replace_file(&meta_part_path, &meta_path) {
-        let _ = fs::remove_file(&meta_part_path);
-        let _ = fs::remove_file(&staged_exe_path);
-        return Err(err).context("Güncelleme yan verisi yerleştirilemedi");
-    }
+        if let Err(err) = atomic_replace_file(&meta_part_path, &meta_path) {
+            let _ = fs::remove_file(&meta_part_path);
+            let _ = fs::remove_file(&staged_exe_path);
+            return Err(err).context("Güncelleme yan verisi yerleştirilemedi");
+        }
 
-    Ok(StagedUpdate {
-        version: info.version.clone(),
-        staged_exe_path,
-        target_exe_path: target_exe.to_path_buf(),
+        Ok(StagedUpdate {
+            version: version_owned,
+            staged_exe_path,
+            target_exe_path: target_exe_owned,
+        })
     })
+    .await
+    .context("Güncelleme doğrulama ve yerleştirme görevi başarısız")?
 }
 
 /// Inspects `target_exe`'s directory for a valid, restart-persistent pre-staged update
@@ -1468,22 +1519,20 @@ pub fn cleanup_old_update_artifacts_in_dir(
         return;
     }
 
+    let current_pid = std::process::id();
     let mut targets = vec![
         dir.join(BACKUP_EXE_FILENAME),
         dir.join(STAGED_EXE_PART_FILENAME),
         dir.join(STAGED_META_PART_FILENAME),
     ];
 
-    // Also include any other stray updater `.part` files (`aether-gpui.*.part`) in exe_dir
+    // Also include legacy `aether-gpui.*.part` and stale PID-scoped `aether-gpui.*.part.<pid>`
+    // files from earlier processes, NEVER touching the active process's own `.part.<current_pid>`!
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with("aether-gpui.")
-                    && lower.ends_with(".part")
-                    && !targets.contains(&path)
-                {
+                if is_stale_updater_part_filename(name, current_pid) && !targets.contains(&path) {
                     targets.push(path);
                 }
             }
@@ -1601,9 +1650,9 @@ mod tests {
     }
 
     #[test]
-    fn constants_match_v0_6_0_repository_contract() {
+    fn constants_match_v0_7_0_repository_contract() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.6.0");
+        assert_eq!(APP_VERSION, "0.7.0");
         assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
         assert_eq!(
             GITHUB_RELEASES_API,
@@ -1617,7 +1666,7 @@ mod tests {
             UPDATER_USER_AGENT,
             concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.6.0");
+        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.7.0");
     }
 
     #[test]
@@ -2440,6 +2489,47 @@ mod tests {
         );
         assert!(!staged_exe.exists(), "forced cleanup must remove staged exe");
         assert!(!meta_path.exists(), "forced cleanup must remove staged sidecar");
+
+        // Case E: PID-scoped `.part.<pid>` cleanup deletes stale PIDs while preserving active PID
+        let my_pid = std::process::id();
+        let stale_pid = my_pid.wrapping_add(1).max(1);
+        let my_exe_part = dir.join(pid_scoped_part_filename(STAGED_EXE_FILENAME, my_pid));
+        let my_meta_part = dir.join(pid_scoped_part_filename(STAGED_META_FILENAME, my_pid));
+        let stale_exe_part = dir.join(pid_scoped_part_filename(STAGED_EXE_FILENAME, stale_pid));
+        let stale_meta_part = dir.join(pid_scoped_part_filename(STAGED_META_FILENAME, stale_pid));
+        fs::write(&my_exe_part, b"IN-FLIGHT-MINE").unwrap();
+        fs::write(&my_meta_part, b"IN-FLIGHT-MINE").unwrap();
+        fs::write(&stale_exe_part, b"STALE-OLD-PID").unwrap();
+        fs::write(&stale_meta_part, b"STALE-OLD-PID").unwrap();
+
+        cleanup_old_update_artifacts_in_dir(
+            &target_exe,
+            "0.6.0",
+            false,
+            2,
+            Duration::from_millis(5),
+        );
+        assert!(
+            my_exe_part.exists() && my_meta_part.exists(),
+            "startup cleanup must NEVER delete the current process's own .part.<pid> files"
+        );
+        assert!(
+            !stale_exe_part.exists() && !stale_meta_part.exists(),
+            "startup cleanup must remove stale PIDs' .part.<pid> files"
+        );
+        assert!(is_stale_updater_part_filename("aether-gpui.new.exe.part", my_pid));
+        assert!(is_stale_updater_part_filename(
+            &format!("aether-gpui.new.exe.part.{stale_pid}"),
+            my_pid
+        ));
+        assert!(!is_stale_updater_part_filename(
+            &format!("aether-gpui.new.exe.part.{my_pid}"),
+            my_pid
+        ));
+        assert!(!is_stale_updater_part_filename(
+            &format!("other-app.mkv.part.{stale_pid}"),
+            my_pid
+        ));
 
         // CLI flag parser coverage
         assert!(has_updated_from_arg(["--updated-from=0.5.0"]));

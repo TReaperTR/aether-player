@@ -10,6 +10,7 @@ use crate::ui::theme::ThemeTokens;
 pub enum PaletteAction {
     Navigate(Route),
     OpenSettingsTab(SettingsTab),
+    OpenDownloadsFolder,
     OpenLibraryStats,
     CheckForUpdates,
     ToggleAlwaysOnTop,
@@ -51,6 +52,7 @@ fn build_primary_route_items() -> Vec<PaletteItem> {
         ("Yayın Takvimi", "Takip ettiğin dizilerin yeni ve yaklaşan bölümleri", Route::Calendar),
         ("Arama", "Çok kaynaklı canlı film, dizi ve IMDb araması", Route::Search),
         ("Kütüphane", "Stremio bulut senkronizasyonu ve özel listeler", Route::Library),
+        ("İndirilenler", "Çevrimdışı filmler, diziler ve hazır Türkçe altyazılar", Route::Downloads),
         ("Eklentiler", "Sağlık taraması ve Stremio eklenti yönetimi", Route::Addons),
         ("Ayarlar", "Temalar, ölçek, oynatma ve yedekleme", Route::Settings),
     ];
@@ -73,6 +75,12 @@ fn build_quick_shortcut_items() -> Vec<PaletteItem> {
             category: "Kütüphane",
             subtitle: "Toplam izleme süresi, tür dağılımı ve kişisel puan özeti".to_string(),
             action: PaletteAction::OpenLibraryStats,
+        },
+        PaletteItem {
+            title: "İndirme Klasörünü Aç".to_string(),
+            category: "İndirilenler",
+            subtitle: "Çevrimdışı video ve altyazı klasörünü Windows Gezgini'nde aç".to_string(),
+            action: PaletteAction::OpenDownloadsFolder,
         },
         PaletteItem {
             title: "Güncellemeleri Kontrol Et".to_string(),
@@ -300,6 +308,7 @@ pub fn execute_palette_action(
     match action {
         PaletteAction::Navigate(route) => app.navigate(route, cx),
         PaletteAction::OpenSettingsTab(tab) => app.open_settings_tab(tab, cx),
+        PaletteAction::OpenDownloadsFolder => app.open_downloads_folder_action(cx),
         PaletteAction::OpenLibraryStats => {
             app.navigate(Route::Library, cx);
             app.open_dropdown = OpenDropdown::LibraryStatsModal;
@@ -582,10 +591,18 @@ mod tests {
                     && item.action == PaletteAction::Navigate(Route::Calendar)),
             "missing command palette route item: Yayın Takvimi"
         );
+        assert!(
+            routes
+                .iter()
+                .any(|item| item.title == "İndirilenler"
+                    && item.action == PaletteAction::Navigate(Route::Downloads)),
+            "missing command palette route item: İndirilenler"
+        );
 
         let shortcuts = build_quick_shortcut_items();
         let expected = [
             ("İzleme İstatistikleri", PaletteAction::OpenLibraryStats),
+            ("İndirme Klasörünü Aç", PaletteAction::OpenDownloadsFolder),
             ("Güncellemeleri Kontrol Et", PaletteAction::CheckForUpdates),
             ("AI Altyazı Ayarları", PaletteAction::OpenSettingsTab(SettingsTab::AiSubtitles)),
             ("Görünüm & Tema Ayarları", PaletteAction::OpenSettingsTab(SettingsTab::Appearance)),

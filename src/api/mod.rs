@@ -1,4 +1,5 @@
 pub mod discover;
+pub mod imdb_http;
 pub mod person;
 pub mod reviews;
 pub mod stremio;

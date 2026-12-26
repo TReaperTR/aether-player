@@ -653,11 +653,38 @@ pub struct TorrentStats {
     pub progress: f64,
 }
 
+fn shared_blocking_bridge_client() -> reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_millis(2000))
+                .timeout(Duration::from_millis(4000))
+                .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("failed to construct blocking reqwest client")
+        })
+        .clone()
+}
+
+fn shared_async_bridge_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(2000))
+                .timeout(Duration::from_millis(4000))
+                .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("failed to construct async reqwest client")
+        })
+        .clone()
+}
+
 /// Bridge to the local Stremio Streaming Server (`http://127.0.0.1:11470`).
 #[derive(Clone)]
 pub struct StreamingBridge {
     base_url: String,
-    blocking_client: reqwest::blocking::Client,
     async_client: reqwest::Client,
 }
 
@@ -681,24 +708,9 @@ impl StreamingBridge {
             normalized
         };
 
-        let blocking_client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_millis(2000))
-            .timeout(Duration::from_millis(4000))
-            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("failed to construct blocking reqwest client");
-
-        let async_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(2000))
-            .timeout(Duration::from_millis(4000))
-            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("failed to construct async reqwest client");
-
         Self {
             base_url,
-            blocking_client,
-            async_client,
+            async_client: shared_async_bridge_client(),
         }
     }
 
@@ -710,7 +722,7 @@ impl StreamingBridge {
     pub fn check_health(&self) -> ServerHealth {
         let url = format!("{}/settings", self.base_url);
         let started = Instant::now();
-        match self.blocking_client.get(&url).send() {
+        match shared_blocking_bridge_client().get(&url).send() {
             Ok(resp) => {
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let status = resp.status();
@@ -904,6 +916,22 @@ impl StreamingBridge {
         }
     }
 
+    /// Best-effort torrent teardown via `GET {base_url}/{infoHash}/remove` (5s timeout)
+    /// so cancelled, deleted, or completed offline downloads immediately release BitTorrent
+    /// swarm sockets and server cache without failing callers if the server is offline.
+    pub async fn remove_torrent_async(&self, info_hash: &str) {
+        let Ok(normalized) = normalize_info_hash(info_hash) else {
+            return;
+        };
+        let url = format!("{}/{}/remove", self.base_url, normalized);
+        let _ = self
+            .async_client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+
     /// Resolves a torrent `infoHash` + optional `fileIdx` into a playable
     /// `http://127.0.0.1:11470/{infoHash}/{fileIdx}?tr=tracker%3A...&tr=dht%3A{hash}` URL.
     ///
@@ -1074,7 +1102,7 @@ impl StreamingBridge {
     pub fn fetch_torrent_stats(&self, info_hash: &str, file_idx: i32) -> Result<TorrentStats> {
         let normalized = normalize_info_hash(info_hash)?;
         let url = format!("{}/{}/{}/stats.json", self.base_url, normalized, file_idx);
-        let resp = self.blocking_client.get(&url).send()?;
+        let resp = shared_blocking_bridge_client().get(&url).send()?;
         if !resp.status().is_success() {
             bail!("stats.json returned HTTP {}", resp.status());
         }
@@ -1947,5 +1975,51 @@ mod tests {
         assert!(src.contains("NO_HTTPS_SERVER"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_torrent_async_sends_normalized_remove_get_and_ignores_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(StdMutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    *captured_srv.lock().unwrap() = req;
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let bridge = StreamingBridge::with_base_url(format!("http://{addr}"));
+        rt.block_on(bridge.remove_torrent_async(&SAMPLE_HASH.to_uppercase()));
+        let _ = srv.join();
+
+        let req_line = captured.lock().unwrap().clone();
+        assert!(
+            req_line.starts_with(&format!("GET /{SAMPLE_HASH}/remove ")),
+            "expected GET /{SAMPLE_HASH}/remove, got: {req_line}"
+        );
+
+        // Invalid hash & unreachable endpoint must return silently without panicking
+        let closed = StreamingBridge::with_base_url("http://127.0.0.1:1");
+        rt.block_on(async {
+            closed.remove_torrent_async("not-a-valid-hash").await;
+            closed.remove_torrent_async(SAMPLE_HASH).await;
+        });
     }
 }

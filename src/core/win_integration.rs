@@ -393,6 +393,25 @@ pub fn create_desktop_and_start_menu_shortcuts() -> Result<ShortcutStatus> {
     platform::create_desktop_and_start_menu_shortcuts()
 }
 
+/// Returns the free bytes available to the calling user on the volume hosting `path`
+/// by walking up to the first existing directory ancestor and calling Win32 `GetDiskFreeSpaceExW`.
+/// Returns `None` on non-Windows platforms or if the volume cannot be queried.
+pub fn disk_free_space_bytes(path: &Path) -> Option<u64> {
+    platform::disk_free_space_bytes(path)
+}
+
+/// Opens the native Windows COM `IFileOpenDialog` (`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST`)
+/// on a dedicated STA thread and delivers the chosen folder path via a `tokio::sync::oneshot` channel.
+///
+/// Returns `None` immediately if another folder picker dialog is already open (re-entrancy guard)
+/// or on non-Windows platforms.
+pub fn pick_folder_dialog_async(
+    owner_hwnd: isize,
+    title: &str,
+) -> Option<tokio::sync::oneshot::Receiver<Option<PathBuf>>> {
+    platform::pick_folder_dialog_async(owner_hwnd, title)
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{
@@ -405,7 +424,7 @@ mod platform {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
@@ -465,6 +484,11 @@ mod platform {
     const S_FALSE: HRESULT = 1;
     const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
 
+    const FOS_PICKFOLDERS: DWORD = 0x0000_0020;
+    const FOS_FORCEFILESYSTEM: DWORD = 0x0000_0040;
+    const FOS_PATHMUSTEXIST: DWORD = 0x0000_0800;
+    const SIGDN_FILESYSPATH: i32 = 0x8005_8000u32 as i32;
+
     const PROTOCOL_ROOT_SUBKEY: &str = r"Software\Classes\stremio";
     const PROTOCOL_ICON_SUBKEY: &str = r"Software\Classes\stremio\DefaultIcon";
     const PROTOCOL_CMD_SUBKEY: &str = r"Software\Classes\stremio\shell\open\command";
@@ -512,6 +536,22 @@ mod platform {
         data2: 0x2E2B,
         data3: 0x44C3,
         data4: [0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51],
+    };
+
+    // CLSID_FileOpenDialog {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+
+    // IID_IFileOpenDialog {D57C7288-D4AD-4768-BE02-9D969532D960}
+    const IID_IFILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
     };
 
     #[repr(C)]
@@ -596,6 +636,57 @@ mod platform {
         get_cur_file: usize,                                                   // #8
     }
 
+    #[repr(C)]
+    struct IModalWindowVtbl {
+        base: IUnknownVtbl,                                              // #0..#2
+        show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,   // #3
+    }
+
+    #[repr(C)]
+    struct IFileDialogVtbl {
+        base: IModalWindowVtbl,                                                        // #0..#3
+        set_file_types: usize,                                                         // #4
+        set_file_type_index: usize,                                                    // #5
+        get_file_type_index: usize,                                                    // #6
+        advise: usize,                                                                 // #7
+        unadvise: usize,                                                               // #8
+        set_options: unsafe extern "system" fn(*mut c_void, DWORD) -> HRESULT,         // #9
+        get_options: unsafe extern "system" fn(*mut c_void, *mut DWORD) -> HRESULT,    // #10
+        set_default_folder: usize,                                                     // #11
+        set_folder: usize,                                                             // #12
+        get_folder: usize,                                                             // #13
+        get_current_selection: usize,                                                  // #14
+        set_file_name: usize,                                                          // #15
+        get_file_name: usize,                                                          // #16
+        set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,      // #17
+        set_ok_button_label: usize,                                                    // #18
+        set_file_name_label: usize,                                                    // #19
+        get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT, // #20
+        add_place: usize,                                                              // #21
+        set_default_extension: usize,                                                  // #22
+        close: usize,                                                                  // #23
+        set_client_guid: usize,                                                        // #24
+        clear_client_data: usize,                                                      // #25
+        set_filter: usize,                                                             // #26
+    }
+
+    #[repr(C)]
+    struct IFileOpenDialogVtbl {
+        base: IFileDialogVtbl,  // #0..#26
+        get_results: usize,     // #27
+        get_selected_items: usize, // #28
+    }
+
+    #[repr(C)]
+    struct IShellItemVtbl {
+        base: IUnknownVtbl,                                                              // #0..#2
+        bind_to_handler: usize,                                                          // #3
+        get_parent: usize,                                                               // #4
+        get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HRESULT, // #5
+        get_attributes: usize,                                                           // #6
+        compare: usize,                                                                  // #7
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
@@ -606,6 +697,12 @@ mod platform {
         ) -> HANDLE;
         fn GetLastError() -> DWORD;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> BOOL;
     }
 
     #[link(name = "advapi32")]
@@ -740,6 +837,7 @@ mod platform {
     static IPC_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
     static IPC_SENDER: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<IpcCommand>>>> =
         OnceLock::new();
+    static FOLDER_PICKER_OPEN: AtomicBool = AtomicBool::new(false);
 
     struct RegKeyGuard(HKEY);
 
@@ -1463,13 +1561,189 @@ mod platform {
         }
         Ok(inspect_shortcuts_status())
     }
+
+    fn first_existing_dir(path: &Path) -> Option<PathBuf> {
+        let clean = normalize_win32_path(path);
+        let resolved = if clean.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&clean))
+                .unwrap_or(clean)
+        } else {
+            clean
+        };
+        let mut current: Option<&Path> = Some(resolved.as_path());
+        while let Some(p) = current {
+            if p.is_dir() {
+                return Some(p.to_path_buf());
+            }
+            current = p.parent();
+        }
+        None
+    }
+
+    pub fn disk_free_space_bytes(path: &Path) -> Option<u64> {
+        let existing_dir = first_existing_dir(path)?;
+        let dir_w = path_to_wide_nul(&existing_dir);
+        let mut free_available: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                dir_w.as_ptr(),
+                &mut free_available,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        (ok != 0).then_some(free_available)
+    }
+
+    struct FolderPickerBusyGuard;
+
+    impl Drop for FolderPickerBusyGuard {
+        fn drop(&mut self) {
+            FOLDER_PICKER_OPEN.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn pick_folder_dialog_async(
+        owner_hwnd: isize,
+        title: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<PathBuf>>> {
+        if FOLDER_PICKER_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+
+        let busy_guard = FolderPickerBusyGuard;
+        let title_owned = title.trim().to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let spawned = thread::Builder::new()
+            .name("aether-folder-picker".to_string())
+            .spawn(move || {
+                let selected = unsafe {
+                    let hr_init = CoInitializeEx(
+                        null_mut(),
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                    );
+                    let com_guard = match hr_init {
+                        S_OK | S_FALSE => Some(ComInitGuard {
+                            should_uninit: true,
+                        }),
+                        RPC_E_CHANGED_MODE => Some(ComInitGuard {
+                            should_uninit: false,
+                        }),
+                        _ => None,
+                    };
+
+                    let picked = if com_guard.is_some() {
+                        let mut dialog_raw: *mut c_void = null_mut();
+                        let hr_create = CoCreateInstance(
+                            &CLSID_FILE_OPEN_DIALOG,
+                            null_mut(),
+                            CLSCTX_INPROC_SERVER,
+                            &IID_IFILE_OPEN_DIALOG,
+                            &mut dialog_raw,
+                        );
+                        if hr_create >= 0 && !dialog_raw.is_null() {
+                            let dialog_guard = ComPtrGuard(dialog_raw);
+                            let dialog_vtbl =
+                                *(dialog_raw as *const *const IFileOpenDialogVtbl);
+
+                            let mut opts: DWORD = 0;
+                            let _ = ((*dialog_vtbl).base.get_options)(dialog_raw, &mut opts);
+                            opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+                            let _ = ((*dialog_vtbl).base.set_options)(dialog_raw, opts);
+
+                            if !title_owned.is_empty() {
+                                let title_w = to_wide_nul(&title_owned);
+                                let _ =
+                                    ((*dialog_vtbl).base.set_title)(dialog_raw, title_w.as_ptr());
+                            }
+
+                            let owner = if owner_hwnd != 0 && IsWindow(owner_hwnd as HWND) != 0 {
+                                owner_hwnd as HWND
+                            } else {
+                                null_mut()
+                            };
+
+                            let hr_show = ((*dialog_vtbl).base.base.show)(dialog_raw, owner);
+                            let path_out = if hr_show >= 0 {
+                                let mut item_raw: *mut c_void = null_mut();
+                                let hr_res = ((*dialog_vtbl).base.get_result)(
+                                    dialog_raw,
+                                    &mut item_raw,
+                                );
+                                if hr_res >= 0 && !item_raw.is_null() {
+                                    let item_guard = ComPtrGuard(item_raw);
+                                    let item_vtbl = *(item_raw as *const *const IShellItemVtbl);
+                                    let mut raw_path: *mut u16 = null_mut();
+                                    let hr_name = ((*item_vtbl).get_display_name)(
+                                        item_raw,
+                                        SIGDN_FILESYSPATH,
+                                        &mut raw_path,
+                                    );
+                                    let out = if hr_name >= 0 && !raw_path.is_null() {
+                                        let mem_guard = CoTaskMemGuard(raw_path);
+                                        let mut len = 0usize;
+                                        while *raw_path.add(len) != 0 && len < 32_768 {
+                                            len += 1;
+                                        }
+                                        let parsed = if len > 0 {
+                                            let slice = std::slice::from_raw_parts(raw_path, len);
+                                            Some(normalize_win32_path(&PathBuf::from(
+                                                OsString::from_wide(slice),
+                                            )))
+                                        } else {
+                                            None
+                                        };
+                                        drop(mem_guard);
+                                        parsed
+                                    } else {
+                                        None
+                                    };
+                                    drop(item_guard);
+                                    out
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            drop(dialog_guard);
+                            path_out
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    drop(com_guard);
+                    picked
+                };
+
+                // Release re-entrancy guard before notifying receiver so subsequent opens never race.
+                drop(busy_guard);
+                let _ = tx.send(selected);
+            });
+
+        if spawned.is_err() {
+            return None;
+        }
+        Some(rx)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::{IpcCommand, ProtocolHandlerStatus, ShortcutStatus};
     use anyhow::{anyhow, Result};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
     static STUB_IPC_SENDER: OnceLock<tokio::sync::mpsc::UnboundedSender<IpcCommand>> =
@@ -1520,6 +1794,17 @@ mod platform {
         Err(anyhow!(
             "COM kısayol oluşturma yalnızca Windows üzerinde desteklenir"
         ))
+    }
+
+    pub fn disk_free_space_bytes(_path: &Path) -> Option<u64> {
+        None
+    }
+
+    pub fn pick_folder_dialog_async(
+        _owner_hwnd: isize,
+        _title: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<PathBuf>>> {
+        None
     }
 }
 
@@ -1939,5 +2224,30 @@ mod tests {
             release_single_instance_mutex();
             release_single_instance_mutex();
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn disk_free_space_bytes_queries_existing_and_nonexistent_descendant_paths() {
+        let temp_root = std::env::temp_dir();
+        let free_root = disk_free_space_bytes(&temp_root)
+            .expect("disk_free_space_bytes must return Some for temp_dir on Windows");
+        assert!(free_root > 0, "expected positive free disk bytes on temp volume");
+
+        // Non-existent deeply nested descendant must walk up to the first existing ancestor.
+        let deep_missing = temp_root
+            .join(format!("aether-missing-disk-probe-{}", uuid::Uuid::new_v4()))
+            .join("nested")
+            .join("downloads")
+            .join("movie.mkv");
+        let free_deep = disk_free_space_bytes(&deep_missing)
+            .expect("disk_free_space_bytes must walk up to first existing ancestor");
+        assert!(free_deep > 0);
+        // Should query the exact same volume (within 1 GiB tolerance for concurrent OS writes).
+        let diff = free_root.abs_diff(free_deep);
+        assert!(
+            diff < 1024 * 1024 * 1024,
+            "ancestor lookup should resolve to same volume (diff={diff})"
+        );
     }
 }

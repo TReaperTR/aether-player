@@ -729,6 +729,8 @@ mod tests {
             stremio_no_notif: false,
             synced_from_stremio: false,
             watched_episodes: HashSet::new(),
+            hidden_from_continue_at: None,
+            bookmarks: Vec::new(),
         }
     }
 
@@ -818,6 +820,8 @@ mod tests {
             seasons: vec![5, 6],
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         let cached_sched = CachedSeriesSchedule::from_meta_detail(&detail, today, now);

@@ -1,7 +1,8 @@
 //! Bundled MPV GPU GLSL shaders and [`ShaderProfile`] management.
 //!
-//! All shaders use standard MPV user-shader hooks (`//!HOOK MAIN`, `//!BIND HOOKED`)
-//! compatible with both `vo=gpu-next` (libplacebo D3D11/Vulkan/OpenGL) and `vo=gpu`.
+//! All shaders use standard MPV user-shader hooks (`//!HOOK OUTPUT`, `//!BIND HOOKED`)
+//! running post-scaling and post-HDR-tone-mapping in normalized display RGB, compatible
+//! with both `vo=gpu-next` (libplacebo D3D11/Vulkan/OpenGL) and `vo=gpu` for SDR and HDR/DV.
 //! They are embedded directly into the binary via `include_str!` and materialized to
 //! `%APPDATA%\aether-gpui\shaders\` on startup so users never need manual shader packs.
 
@@ -33,7 +34,7 @@ pub enum ShaderProfile {
     /// No shaders, fastest bilinear scaling, deband off — maximum raw FPS / lowest power.
     #[default]
     Off,
-    /// Native 4K / HDR reference mastering: spline36 + mitchell + deband + BT.2446a tone-mapping.
+    /// Native 4K / HDR reference mastering: spline36 + mitchell + deband + dynamic HDR tone-mapping.
     Pure4kHdr,
     /// OLED cinema local micro-contrast + AMD CAS sharpening + spline36 + deband.
     #[serde(alias = "Cas")]
@@ -133,6 +134,33 @@ impl ShaderProfile {
         }
     }
 
+    /// Canonical config string key for lossless persistence across all 5 shader profiles.
+    pub fn as_config_key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pure4kHdr => "pure_4k_hdr",
+            Self::CinemaClarity => "cinema_clarity",
+            Self::AnimeCrisp => "anime_crisp",
+            Self::Fast1080p => "fast_1080p",
+        }
+    }
+
+    /// Parses any canonical or legacy config string key losslessly into a [`ShaderProfile`].
+    pub fn from_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "pure_4k_hdr" | "pure4k_hdr" | "pure4khdr" | "pure_4k" | "hdr" | "4k" => {
+                Some(Self::Pure4kHdr)
+            }
+            "cinema_clarity" | "cinemaclarity" | "cas" => Some(Self::CinemaClarity),
+            "anime_crisp" | "animecrisp" | "anime4k" | "anime4k_fast" | "anime4kfast" => {
+                Some(Self::AnimeCrisp)
+            }
+            "fast_1080p" | "fast1080p" | "fast_cas" | "fast" => Some(Self::Fast1080p),
+            _ => None,
+        }
+    }
+
     /// Whether this profile loads custom GLSL user shaders.
     pub fn uses_glsl_shaders(self) -> bool {
         !self.shader_filenames().is_empty()
@@ -143,9 +171,11 @@ impl ShaderProfile {
 impl From<crate::core::config::ShaderProfile> for ShaderProfile {
     fn from(v: crate::core::config::ShaderProfile) -> Self {
         match v {
-            crate::core::config::ShaderProfile::Off => Self::Pure4kHdr,
+            crate::core::config::ShaderProfile::Off => Self::Off,
+            crate::core::config::ShaderProfile::Pure4kHdr => Self::Pure4kHdr,
             crate::core::config::ShaderProfile::Cas => Self::CinemaClarity,
             crate::core::config::ShaderProfile::Anime4kFast => Self::AnimeCrisp,
+            crate::core::config::ShaderProfile::Fast1080p => Self::Fast1080p,
         }
     }
 }
@@ -154,35 +184,44 @@ impl From<crate::core::config::ShaderProfile> for ShaderProfile {
 impl From<ShaderProfile> for crate::core::config::ShaderProfile {
     fn from(v: ShaderProfile) -> Self {
         match v {
-            ShaderProfile::Off | ShaderProfile::Pure4kHdr => {
-                crate::core::config::ShaderProfile::Off
-            }
-            ShaderProfile::CinemaClarity | ShaderProfile::Fast1080p => {
-                crate::core::config::ShaderProfile::Cas
-            }
+            ShaderProfile::Off => crate::core::config::ShaderProfile::Off,
+            ShaderProfile::Pure4kHdr => crate::core::config::ShaderProfile::Pure4kHdr,
+            ShaderProfile::CinemaClarity => crate::core::config::ShaderProfile::Cas,
             ShaderProfile::AnimeCrisp => crate::core::config::ShaderProfile::Anime4kFast,
+            ShaderProfile::Fast1080p => crate::core::config::ShaderProfile::Fast1080p,
         }
     }
 }
 
-/// Recommends the optimal GPU shader profile based on content genre & resolution.
+/// Recommends the optimal GPU shader profile based on content genre, resolution & HDR/DV state.
 ///
-/// - Anime / Animation -> [`ShaderProfile::AnimeCrisp`]
-/// - Native 4K / UHD / HDR / Dolby Vision -> [`ShaderProfile::Pure4kHdr`]
-/// - Standard 1080p / 720p live-action -> [`ShaderProfile::CinemaClarity`]
+/// - Native 4K / UHD / HDR / Dolby Vision (including 4K HDR/DV animation & anime) -> [`ShaderProfile::Pure4kHdr`]
+/// - SDR 1080p / 720p Anime / Animation -> [`ShaderProfile::AnimeCrisp`]
+/// - Standard SDR 1080p / 720p live-action -> [`ShaderProfile::CinemaClarity`]
 pub fn recommend_shader_profile(
     is_anime: bool,
     width: i64,
     height: i64,
     is_hdr: bool,
 ) -> ShaderProfile {
+    if is_hdr || width >= 3000 || height >= 1600 {
+        return ShaderProfile::Pure4kHdr;
+    }
     if is_anime {
         return ShaderProfile::AnimeCrisp;
     }
-    if width >= 3000 || height >= 1600 || is_hdr {
-        return ShaderProfile::Pure4kHdr;
-    }
     ShaderProfile::CinemaClarity
+}
+
+/// Variant of [`recommend_shader_profile`] with an explicit Dolby Vision (`is_dv`) flag.
+pub fn recommend_shader_profile_with_dv(
+    is_anime: bool,
+    width: i64,
+    height: i64,
+    is_hdr: bool,
+    is_dv: bool,
+) -> ShaderProfile {
+    recommend_shader_profile(is_anime, width, height, is_hdr || is_dv)
 }
 
 /// Paths of all bundled GLSL shaders materialized on disk.
@@ -339,8 +378,11 @@ mod tests {
         ] {
             let src = fs::read_to_string(path).expect("read materialized shader");
             assert!(
-                src.contains("//!HOOK MAIN") && src.contains("//!BIND HOOKED") && src.contains("vec4 hook()"),
-                "{label} shader missing required MPV hook directives"
+                src.contains("//!HOOK OUTPUT")
+                    && !src.contains("//!HOOK MAIN")
+                    && src.contains("//!BIND HOOKED")
+                    && src.contains("vec4 hook()"),
+                "{label} shader must use post-tone-mapping //!HOOK OUTPUT directive"
             );
         }
 
@@ -364,5 +406,78 @@ mod tests {
                 SHADER_CINEMA_CLARITY_NAME.to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn recommend_shader_profile_gates_hdr_dv_and_4k_ahead_of_anime() {
+        // 4K HDR / DV animation or anime MUST select Pure4kHdr (never AnimeCrisp!)
+        assert_eq!(
+            recommend_shader_profile(true, 3840, 2160, true),
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            recommend_shader_profile(true, 3840, 2160, false),
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            recommend_shader_profile(true, 1920, 1080, true),
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            recommend_shader_profile_with_dv(true, 1920, 1080, false, true),
+            ShaderProfile::Pure4kHdr
+        );
+
+        // SDR 1080p animation / anime selects AnimeCrisp
+        assert_eq!(
+            recommend_shader_profile(true, 1920, 1080, false),
+            ShaderProfile::AnimeCrisp
+        );
+        // SDR 1080p live-action selects CinemaClarity
+        assert_eq!(
+            recommend_shader_profile(false, 1920, 1080, false),
+            ShaderProfile::CinemaClarity
+        );
+    }
+
+    #[test]
+    fn shader_profile_config_keys_and_core_conversion_roundtrip_losslessly() {
+        for &profile in ShaderProfile::all() {
+            let key = profile.as_config_key();
+            assert_eq!(
+                ShaderProfile::from_config_key(key),
+                Some(profile),
+                "lossless config key roundtrip failed for {profile:?}"
+            );
+            #[cfg(has_core)]
+            {
+                let core_prof: crate::core::config::ShaderProfile = profile.into();
+                let back: ShaderProfile = core_prof.into();
+                assert_eq!(
+                    back, profile,
+                    "lossless core::config::ShaderProfile roundtrip failed for {profile:?}"
+                );
+            }
+        }
+
+        // Legacy key compatibility
+        assert_eq!(ShaderProfile::from_config_key("off"), Some(ShaderProfile::Off));
+        assert_eq!(
+            ShaderProfile::from_config_key("pure_4k_hdr"),
+            Some(ShaderProfile::Pure4kHdr)
+        );
+        assert_eq!(
+            ShaderProfile::from_config_key("cas"),
+            Some(ShaderProfile::CinemaClarity)
+        );
+        assert_eq!(
+            ShaderProfile::from_config_key("anime4k_fast"),
+            Some(ShaderProfile::AnimeCrisp)
+        );
+        assert_eq!(
+            ShaderProfile::from_config_key("fast_1080p"),
+            Some(ShaderProfile::Fast1080p)
+        );
+        assert_eq!(ShaderProfile::from_config_key("unknown_profile"), None);
     }
 }

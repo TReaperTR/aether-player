@@ -20,6 +20,12 @@ pub const MAX_PORTABLE_SNAPSHOTS: usize = 14;
 /// Maximum number of chronological watch history entries retained in `LibraryStore`.
 pub const MAX_WATCH_HISTORY: usize = 200;
 
+/// Maximum number of scene bookmarks retained per title in `LibraryEntry::bookmarks`.
+pub const MAX_SCENE_BOOKMARKS_PER_TITLE: usize = 20;
+
+/// Deduplication window (seconds) for scene bookmarks on the same `(season, episode)`.
+pub const SCENE_BOOKMARK_DEDUP_WINDOW_SEC: f64 = 3.0;
+
 /// Canonical per-episode key stored inside `LibraryEntry::watched_episodes` (e.g. `"S2E4"`).
 pub fn episode_key(season: u32, episode: u32) -> String {
     format!("S{season}E{episode}")
@@ -354,6 +360,109 @@ pub struct WatchHistoryEntry {
     pub watched_at: DateTime<Utc>,
 }
 
+/// Snapshot of prior Continue Watching state captured by `LibraryStore::remove_from_continue_watching`
+/// for exact 1-click Undo via `LibraryStore::restore_to_continue_watching`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemovedContinueSnapshot {
+    pub resume_position_sec: f64,
+    pub duration_sec: f64,
+    pub status: Option<WatchStatus>,
+    pub stremio_temp: bool,
+    pub last_watched_at: Option<DateTime<Utc>>,
+    pub hidden_from_continue_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// User-created timestamped scene bookmark ("Sahne İşareti") persisted on a `LibraryEntry`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SceneBookmark {
+    pub id: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub position_sec: f64,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+}
+
+fn format_bookmark_fallback_label(position_sec: f64) -> String {
+    let total = if position_sec.is_finite() {
+        position_sec.max(0.0).round() as u64
+    } else {
+        0
+    };
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("Sahne · {hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("Sahne · {mins:02}:{secs:02}")
+    }
+}
+
+fn sort_scene_bookmarks(bookmarks: &mut [SceneBookmark]) {
+    bookmarks.sort_by(|a, b| {
+        a.season
+            .cmp(&b.season)
+            .then_with(|| a.episode.cmp(&b.episode))
+            .then_with(|| a.position_sec.total_cmp(&b.position_sec))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn trim_scene_bookmarks_to_cap(bookmarks: &mut Vec<SceneBookmark>) {
+    while bookmarks.len() > MAX_SCENE_BOOKMARKS_PER_TITLE {
+        if let Some((oldest_idx, _)) = bookmarks.iter().enumerate().min_by(|(_, a), (_, b)| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.season.cmp(&b.season))
+                .then_with(|| a.episode.cmp(&b.episode))
+                .then_with(|| a.position_sec.total_cmp(&b.position_sec))
+        }) {
+            bookmarks.remove(oldest_idx);
+        } else {
+            break;
+        }
+    }
+    sort_scene_bookmarks(bookmarks);
+}
+
+fn merge_scene_bookmarks(existing: &mut Vec<SceneBookmark>, incoming: Vec<SceneBookmark>) {
+    for mut bm in incoming {
+        bm.season = bm.season.filter(|&s| s > 0);
+        bm.episode = bm.episode.filter(|&e| e > 0);
+        bm.position_sec = if bm.position_sec.is_finite() {
+            bm.position_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let clean_label: String = bm.label.trim().chars().take(80).collect();
+        bm.label = if clean_label.is_empty() {
+            format_bookmark_fallback_label(bm.position_sec)
+        } else {
+            clean_label
+        };
+
+        if let Some(cur) = existing.iter_mut().find(|cur| {
+            cur.id == bm.id
+                || (cur.season == bm.season
+                    && cur.episode == bm.episode
+                    && (cur.position_sec - bm.position_sec).abs()
+                        <= SCENE_BOOKMARK_DEDUP_WINDOW_SEC)
+        }) {
+            if bm.created_at > cur.created_at {
+                cur.position_sec = bm.position_sec;
+                cur.label = bm.label;
+                cur.created_at = bm.created_at;
+            }
+        } else {
+            existing.push(bm);
+        }
+    }
+    trim_scene_bookmarks_to_cap(existing);
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LibraryEntry {
     pub id: String,
@@ -409,6 +518,10 @@ pub struct LibraryEntry {
     pub synced_from_stremio: bool,
     #[serde(default)]
     pub watched_episodes: HashSet<String>,
+    #[serde(default)]
+    pub hidden_from_continue_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub bookmarks: Vec<SceneBookmark>,
 }
 
 impl LibraryEntry {
@@ -462,6 +575,13 @@ impl LibraryEntry {
         if self.status == Some(WatchStatus::Dropped) {
             return false;
         }
+        if let Some(hidden_at) = self.hidden_from_continue_at {
+            match self.last_watched_at {
+                None => return false,
+                Some(last_watched) if hidden_at >= last_watched => return false,
+                Some(_) => {}
+            }
+        }
         let is_series = self.media_type.eq_ignore_ascii_case("series");
         if !is_series && (self.is_completed() || self.progress_ratio() >= 0.90) {
             return false;
@@ -476,7 +596,10 @@ impl LibraryEntry {
     }
 
     pub fn has_local_only_metadata(&self) -> bool {
-        self.favorite || self.rating.is_some() || !self.collections.is_empty()
+        self.favorite
+            || self.rating.is_some()
+            || !self.collections.is_empty()
+            || !self.bookmarks.is_empty()
     }
 
     /// Converts this library entry into a lossless Stremio `datastorePut` `libraryItem` payload
@@ -549,6 +672,8 @@ impl LibraryEntry {
             && !self.flagged_watched
             && self.times_watched == 0
             && self.watched_episodes.is_empty()
+            && self.hidden_from_continue_at.is_none()
+            && self.bookmarks.is_empty()
     }
 }
 
@@ -930,15 +1055,32 @@ impl LibraryStore {
             inc.id = id.clone();
 
             if let Some(existing) = self.entries.get_mut(&id) {
+                let local_hidden = existing.hidden_from_continue_at;
+                let inc_hidden = inc.hidden_from_continue_at;
+                let local_lw = existing.last_watched_at;
+                let inc_lw = inc.last_watched_at;
+
+                let merged_hidden_candidate = match (local_hidden, inc_hidden) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let merged_lw = match (local_lw, inc_lw) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                // Respect hidden_from_continue_at unless a watch timestamp is strictly newer!
+                let active_hidden = merged_hidden_candidate.filter(|&h| match merged_lw {
+                    Some(lw) => lw <= h,
+                    None => true,
+                });
+
                 let inc_newer = inc.updated_at > existing.updated_at
                     || inc.effective_last_watched() > existing.effective_last_watched();
 
                 existing.updated_at = existing.updated_at.max(inc.updated_at);
                 existing.added_at = existing.added_at.min(inc.added_at);
-                existing.last_watched_at = match (existing.last_watched_at, inc.last_watched_at) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+                existing.last_watched_at = merged_lw;
+                existing.hidden_from_continue_at = active_hidden;
 
                 // Compare (season, episode) FIRST so merging an older episode's resume
                 // position NEVER overwrites a newer episode's resume position!
@@ -961,7 +1103,25 @@ impl LibraryStore {
                     _ => false,
                 };
 
-                if inc_advances_ep {
+                if active_hidden.is_some() {
+                    if inc_advances_ep {
+                        existing.last_season = inc.last_season;
+                        existing.last_episode_num = inc.last_episode_num;
+                        existing.last_episode = inc.last_episode.or_else(|| {
+                            format_episode_tag(existing.last_season, existing.last_episode_num)
+                        });
+                        if inc.stremio_video_id.is_some() {
+                            existing.stremio_video_id = inc.stremio_video_id;
+                        }
+                    } else if existing.stremio_video_id.is_none() && inc.stremio_video_id.is_some()
+                    {
+                        existing.stremio_video_id = inc.stremio_video_id;
+                    }
+                    existing.resume_position_sec = 0.0;
+                    if inc.duration_sec.is_finite() {
+                        existing.duration_sec = existing.duration_sec.max(inc.duration_sec);
+                    }
+                } else if inc_advances_ep {
                     existing.last_season = inc.last_season;
                     existing.last_episode_num = inc.last_episode_num;
                     existing.last_episode = inc.last_episode.or_else(|| {
@@ -1005,13 +1165,16 @@ impl LibraryStore {
                 existing.flagged_watched |= inc.flagged_watched;
                 existing.favorite |= inc.favorite;
                 existing.in_stremio_library |= inc.in_stremio_library;
-                existing.stremio_temp =
-                    !existing.in_stremio_library && (existing.stremio_temp || inc.stremio_temp);
+                existing.stremio_temp = active_hidden.is_none()
+                    && !existing.in_stremio_library
+                    && (existing.stremio_temp || inc.stremio_temp);
                 existing.synced_from_stremio |= inc.synced_from_stremio;
 
                 for ep_key in inc.watched_episodes {
                     existing.watched_episodes.insert(ep_key);
                 }
+
+                merge_scene_bookmarks(&mut existing.bookmarks, inc.bookmarks);
 
                 if existing.rating.is_none() {
                     existing.rating = inc.rating;
@@ -1023,7 +1186,22 @@ impl LibraryStore {
                     }
                 }
 
-                if watch_status_richness(inc.status) > watch_status_richness(existing.status) {
+                if active_hidden.is_some() {
+                    if inc.status == Some(WatchStatus::Completed) {
+                        existing.status = Some(WatchStatus::Completed);
+                    } else if existing.status == Some(WatchStatus::Watching) {
+                        existing.status = if existing.in_stremio_library {
+                            Some(WatchStatus::Planned)
+                        } else {
+                            None
+                        };
+                    } else if inc.status != Some(WatchStatus::Watching)
+                        && watch_status_richness(inc.status) > watch_status_richness(existing.status)
+                    {
+                        existing.status = inc.status;
+                    }
+                } else if watch_status_richness(inc.status) > watch_status_richness(existing.status)
+                {
                     existing.status = inc.status;
                 }
 
@@ -1050,6 +1228,10 @@ impl LibraryStore {
                     existing.stremio_poster_shape = inc.stremio_poster_shape;
                 }
             } else {
+                if !inc.bookmarks.is_empty() {
+                    let raw = std::mem::take(&mut inc.bookmarks);
+                    merge_scene_bookmarks(&mut inc.bookmarks, raw);
+                }
                 self.entries.insert(id, inc);
             }
             merged_count += 1;
@@ -1166,6 +1348,8 @@ impl LibraryStore {
             stremio_no_notif: false,
             synced_from_stremio: false,
             watched_episodes: HashSet::new(),
+            hidden_from_continue_at: None,
+            bookmarks: Vec::new(),
         });
 
         if !title.trim().is_empty() {
@@ -1439,6 +1623,11 @@ impl LibraryStore {
             existing.last_season == eff_season && existing.last_episode_num == eff_episode
         });
         let entry = self.ensure_entry_mut(&id, media_type, title, poster, background, None, None)?;
+        let fresh_playback = position_sec.is_finite() && position_sec >= 5.0;
+        if fresh_playback {
+            entry.hidden_from_continue_at = None;
+        }
+        let still_hidden = entry.hidden_from_continue_at.is_some();
         if let Some(tag) = format_episode_tag(eff_season, eff_episode) {
             entry.last_episode = Some(tag);
             entry.last_season = eff_season;
@@ -1455,7 +1644,7 @@ impl LibraryStore {
             && is_pre_connect_probe
             && entry.resume_position_sec > 2.0
             && entry.duration_sec > 30.0;
-        if !preserve_existing_resume {
+        if !preserve_existing_resume && !still_hidden {
             if position_sec.is_finite() && position_sec >= 0.0 {
                 let pos_ms = (position_sec * 1000.0).round() as u64;
                 entry.resume_position_sec = position_sec;
@@ -1475,21 +1664,23 @@ impl LibraryStore {
                 }
             }
         }
-        let ratio = entry.progress_ratio();
-        if entry.media_type == "movie" && ratio >= 0.90 {
-            entry.status = Some(WatchStatus::Completed);
-            entry.flagged_watched = true;
-            if entry.times_watched == 0 {
-                entry.times_watched = 1;
-            }
-        } else if entry.status.is_none() || entry.status == Some(WatchStatus::Planned) {
-            entry.status = Some(WatchStatus::Watching);
-        }
-        if !entry.in_stremio_library {
-            entry.stremio_temp = true;
-        }
         let now = Utc::now();
-        entry.last_watched_at = Some(now);
+        if !still_hidden {
+            let ratio = entry.progress_ratio();
+            if entry.media_type == "movie" && ratio >= 0.90 {
+                entry.status = Some(WatchStatus::Completed);
+                entry.flagged_watched = true;
+                if entry.times_watched == 0 {
+                    entry.times_watched = 1;
+                }
+            } else if entry.status.is_none() || entry.status == Some(WatchStatus::Planned) {
+                entry.status = Some(WatchStatus::Watching);
+            }
+            if !entry.in_stremio_library {
+                entry.stremio_temp = true;
+            }
+            entry.last_watched_at = Some(now);
+        }
         entry.updated_at = now;
         let snapshot = entry.clone();
 
@@ -1509,6 +1700,195 @@ impl LibraryStore {
         }
 
         Some(snapshot)
+    }
+
+    /// Netflix-style "Devam Et'ten Kaldır": hides the title from Continue Watching, zeroes
+    /// `resume_position_sec`, clears `stremio_temp`, and demotes `Watching` -> `Planned`
+    /// (if `in_stremio_library`) or `None`, while preserving `in_stremio_library`, `favorite`,
+    /// `rating`, `collections`, `watched_episodes`, and `bookmarks`.
+    /// Returns a `RemovedContinueSnapshot` for exact 1-click Undo.
+    pub fn remove_from_continue_watching(&mut self, id: &str) -> Option<RemovedContinueSnapshot> {
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() {
+            return None;
+        }
+        let entry = self.entries.get_mut(&norm_id)?;
+        let snapshot = RemovedContinueSnapshot {
+            resume_position_sec: entry.resume_position_sec,
+            duration_sec: entry.duration_sec,
+            status: entry.status,
+            stremio_temp: entry.stremio_temp,
+            last_watched_at: entry.last_watched_at,
+            hidden_from_continue_at: entry.hidden_from_continue_at,
+            updated_at: entry.updated_at,
+        };
+
+        let now = Utc::now();
+        let hide_ts = now.max(entry.effective_last_watched());
+        entry.hidden_from_continue_at = Some(hide_ts);
+        entry.resume_position_sec = 0.0;
+        entry.stremio_temp = false;
+        if entry.status == Some(WatchStatus::Watching) {
+            entry.status = if entry.in_stremio_library {
+                Some(WatchStatus::Planned)
+            } else {
+                None
+            };
+        }
+        entry.updated_at = now;
+        Some(snapshot)
+    }
+
+    /// Exact 1-click Undo for `remove_from_continue_watching`.
+    pub fn restore_to_continue_watching(
+        &mut self,
+        id: &str,
+        snap: RemovedContinueSnapshot,
+    ) -> bool {
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(&norm_id) else {
+            return false;
+        };
+        entry.resume_position_sec = snap.resume_position_sec;
+        entry.duration_sec = snap.duration_sec;
+        entry.status = snap.status;
+        entry.stremio_temp = snap.stremio_temp;
+        entry.last_watched_at = snap.last_watched_at;
+        entry.hidden_from_continue_at = snap.hidden_from_continue_at;
+        entry.updated_at = snap.updated_at;
+        true
+    }
+
+    /// Adds or updates a scene bookmark ("Sahne İşareti") on the entry for `id`:
+    /// - Deduplicates within `±3.0s` on the same `(season, episode)`.
+    /// - Caps at `MAX_SCENE_BOOKMARKS_PER_TITLE = 20` per title (evicting the oldest `created_at`).
+    /// - Keeps `LibraryEntry::bookmarks` sorted ascending by `(season, episode, position_sec)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_scene_bookmark(
+        &mut self,
+        id: &str,
+        media_type: &str,
+        title: &str,
+        poster: Option<String>,
+        season: Option<u32>,
+        episode: Option<u32>,
+        position_sec: f64,
+        label: String,
+    ) -> SceneBookmark {
+        let norm_season = season.filter(|&s| s > 0);
+        let norm_episode = episode.filter(|&e| e > 0);
+        let pos = if position_sec.is_finite() {
+            position_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let clean_label: String = label.trim().chars().take(80).collect();
+        let final_label = if clean_label.is_empty() {
+            format_bookmark_fallback_label(pos)
+        } else {
+            clean_label
+        };
+        let now = Utc::now();
+        let created = SceneBookmark {
+            id: uuid::Uuid::new_v4().to_string(),
+            season: norm_season,
+            episode: norm_episode,
+            position_sec: pos,
+            label: final_label.clone(),
+            created_at: now,
+        };
+
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() {
+            return created;
+        }
+        let Some(entry) =
+            self.ensure_entry_mut(&norm_id, media_type, title, poster, None, None, None)
+        else {
+            return created;
+        };
+
+        let stored = if let Some(existing) = entry.bookmarks.iter_mut().find(|b| {
+            b.season == norm_season
+                && b.episode == norm_episode
+                && (b.position_sec - pos).abs() <= SCENE_BOOKMARK_DEDUP_WINDOW_SEC
+        }) {
+            existing.position_sec = pos;
+            existing.label = final_label;
+            existing.created_at = now;
+            existing.clone()
+        } else {
+            if entry.bookmarks.len() >= MAX_SCENE_BOOKMARKS_PER_TITLE {
+                if let Some((oldest_idx, _)) =
+                    entry.bookmarks.iter().enumerate().min_by(|(_, a), (_, b)| {
+                        a.created_at
+                            .cmp(&b.created_at)
+                            .then_with(|| a.season.cmp(&b.season))
+                            .then_with(|| a.episode.cmp(&b.episode))
+                            .then_with(|| a.position_sec.total_cmp(&b.position_sec))
+                    })
+                {
+                    entry.bookmarks.remove(oldest_idx);
+                }
+            }
+            entry.bookmarks.push(created.clone());
+            created
+        };
+
+        sort_scene_bookmarks(&mut entry.bookmarks);
+        entry.updated_at = now;
+        stored
+    }
+
+    /// Removes a single scene bookmark by `bookmark_id` from `id`, cleaning up an otherwise empty record.
+    pub fn remove_scene_bookmark(&mut self, id: &str, bookmark_id: &str) -> bool {
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() || bookmark_id.trim().is_empty() {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(&norm_id) else {
+            return false;
+        };
+        let before = entry.bookmarks.len();
+        entry.bookmarks.retain(|b| b.id != bookmark_id);
+        if entry.bookmarks.len() == before {
+            return false;
+        }
+        entry.updated_at = Utc::now();
+        if entry.is_empty_record() {
+            self.entries.remove(&norm_id);
+        }
+        true
+    }
+
+    /// Returns all scene bookmarks for `(id, season, episode)` sorted ascending by `position_sec`.
+    pub fn bookmarks_for_video(
+        &self,
+        id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Vec<SceneBookmark> {
+        let Some(entry) = self.get(id) else {
+            return Vec::new();
+        };
+        let norm_season = season.filter(|&s| s > 0);
+        let norm_episode = episode.filter(|&e| e > 0);
+        let mut out: Vec<SceneBookmark> = entry
+            .bookmarks
+            .iter()
+            .filter(|b| b.season == norm_season && b.episode == norm_episode)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.position_sec
+                .total_cmp(&b.position_sec)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
     }
 
     pub fn is_episode_watched(&self, id: &str, season: u32, episode: u32) -> bool {
@@ -2375,8 +2755,22 @@ impl LibraryStore {
                     existing.year = item.year.clone();
                 }
 
+                let cloud_watch_ts = item.state.last_watched;
+                let hidden_blocks_cloud_cw = if let Some(hidden_at) = existing.hidden_from_continue_at
+                {
+                    match cloud_watch_ts {
+                        Some(cw_ts) if cw_ts > hidden_at => {
+                            existing.hidden_from_continue_at = None;
+                            false
+                        }
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+
                 existing.in_stremio_library = is_saved_library;
-                existing.stremio_temp = is_active_temp && !is_saved_library;
+                existing.stremio_temp = !hidden_blocks_cloud_cw && is_active_temp && !is_saved_library;
                 existing.synced_from_stremio = true;
                 existing.times_watched = existing.times_watched.max(item.state.times_watched);
                 existing.flagged_watched = existing.flagged_watched || item.state.flagged_watched;
@@ -2396,13 +2790,16 @@ impl LibraryStore {
                         existing.added_at = c;
                     }
                 }
-                existing.last_watched_at = match (existing.last_watched_at, item.state.last_watched)
-                {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+                if !hidden_blocks_cloud_cw {
+                    existing.last_watched_at =
+                        match (existing.last_watched_at, item.state.last_watched) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                }
 
-                if cloud_is_newer || existing.stremio_video_id.is_none() {
+                if (!hidden_blocks_cloud_cw && cloud_is_newer) || existing.stremio_video_id.is_none()
+                {
                     if item.state.video_id.is_some() {
                         existing.stremio_video_id = item.state.video_id.clone();
                     }
@@ -2413,7 +2810,18 @@ impl LibraryStore {
                     }
                 }
 
-                if cloud_is_newer {
+                if hidden_blocks_cloud_cw {
+                    if dur_sec > existing.duration_sec {
+                        existing.duration_sec = dur_sec;
+                    }
+                    if cloud_status == WatchStatus::Completed
+                        && existing.status != Some(WatchStatus::Dropped)
+                    {
+                        existing.status = Some(WatchStatus::Completed);
+                    } else if existing.status.is_none() && is_saved_library {
+                        existing.status = Some(WatchStatus::Planned);
+                    }
+                } else if cloud_is_newer {
                     existing.resume_position_sec = pos_sec;
                     if dur_sec > 0.0 {
                         existing.duration_sec = dur_sec;
@@ -2478,6 +2886,8 @@ impl LibraryStore {
                     stremio_no_notif: item.state.no_notif,
                     synced_from_stremio: true,
                     watched_episodes: HashSet::new(),
+                    hidden_from_continue_at: None,
+                    bookmarks: Vec::new(),
                 };
                 if entry.in_stremio_library {
                     stats.library_items += 1;
@@ -3041,6 +3451,8 @@ mod tests {
         assert!(entry.genres.is_empty());
         assert!(entry.runtime_min.is_none());
         assert!(entry.watched_episodes.is_empty());
+        assert!(entry.hidden_from_continue_at.is_none());
+        assert!(entry.bookmarks.is_empty());
         assert!(store.watch_history.is_empty());
     }
 
@@ -3094,6 +3506,8 @@ mod tests {
             seasons: Vec::new(),
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
         let severance_summary = MetaSummary {
             id: "tt11280740".into(),
@@ -4142,5 +4556,442 @@ mod tests {
         store.clear_watch_history();
         assert!(store.watch_history.is_empty());
         assert_eq!(store.counts().history, 0);
+    }
+
+    #[test]
+    fn remove_and_restore_continue_watching_preserves_metadata_clears_on_fresh_play_and_respects_cloud_and_backup()
+    {
+        use crate::api::stremio::{parse_rfc3339_utc, CloudWatchState};
+
+        let t_old = parse_rfc3339_utc("2026-01-10T10:00:00Z").unwrap();
+        let t_hide = parse_rfc3339_utc("2026-02-01T12:00:00Z").unwrap();
+        let t_newer = parse_rfc3339_utc("2026-02-15T18:00:00Z").unwrap();
+
+        let mut store = LibraryStore::default();
+        let col = store.create_collection("Favori Diziler").unwrap();
+
+        // 1. Saved Stremio library series with favorite, rating, collection, watched_episodes & bookmark
+        store.set_in_stremio_library(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            None,
+            Some("2022".into()),
+            Some("8.0".into()),
+            true,
+        );
+        store.toggle_favorite("tt16358384", "series", "Tulsa King", None, None);
+        store.set_rating("tt16358384", "series", "Tulsa King", Some(9));
+        store.toggle_collection("tt16358384", "series", "Tulsa King", None, &col.id);
+        store.update_playback_progress(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            None,
+            Some(1),
+            Some(1),
+            2800.0,
+            3000.0,
+        );
+        store.update_playback_progress(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            None,
+            Some(1),
+            Some(2),
+            900.0,
+            3000.0,
+        );
+        let bm = store.add_scene_bookmark(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            Some(1),
+            Some(2),
+            615.0,
+            "Harika Sahne".into(),
+        );
+        assert!(store.get("tt16358384").unwrap().is_continue_watching());
+
+        // Remove from Continue Watching
+        let snap = store
+            .remove_from_continue_watching("tt16358384")
+            .expect("snapshot captured");
+        assert!((snap.resume_position_sec - 900.0).abs() < 0.01);
+        assert_eq!(snap.status, Some(WatchStatus::Watching));
+
+        let hidden = store.get("tt16358384").unwrap();
+        assert!(!hidden.is_continue_watching());
+        assert!(hidden.hidden_from_continue_at.is_some());
+        assert!((hidden.resume_position_sec - 0.0).abs() < f64::EPSILON);
+        assert!(!hidden.stremio_temp);
+        assert_eq!(
+            hidden.status,
+            Some(WatchStatus::Planned),
+            "in_stremio_library Watching entry must demote to Planned"
+        );
+        // Preserved metadata
+        assert!(hidden.in_stremio_library);
+        assert!(hidden.favorite);
+        assert_eq!(hidden.rating, Some(9));
+        assert!(hidden.collections.contains(&col.id));
+        assert!(hidden.watched_episodes.contains("S1E1"));
+        assert_eq!(hidden.bookmarks.len(), 1);
+        assert_eq!(hidden.bookmarks[0].id, bm.id);
+        assert_eq!(hidden.to_cloud_put_item(false).state.time_offset, 0);
+
+        // 1-click Undo restores exact prior Continue Watching state
+        assert!(store.restore_to_continue_watching("tt16358384", snap.clone()));
+        let restored = store.get("tt16358384").unwrap();
+        assert!(restored.is_continue_watching());
+        assert!(restored.hidden_from_continue_at.is_none());
+        assert!((restored.resume_position_sec - 900.0).abs() < 0.01);
+        assert_eq!(restored.status, Some(WatchStatus::Watching));
+
+        // 2. Non-library stremio_temp item demotes Watching -> None and stays hidden
+        store.update_playback_progress(
+            "tt0903747",
+            "series",
+            "Breaking Bad",
+            None,
+            None,
+            Some(2),
+            Some(3),
+            1200.0,
+            2800.0,
+        );
+        assert!(store.get("tt0903747").unwrap().stremio_temp);
+        let bb_snap = store
+            .remove_from_continue_watching("tt0903747")
+            .expect("bb snapshot");
+        let bb_hidden = store.get("tt0903747").unwrap();
+        assert!(!bb_hidden.is_continue_watching());
+        assert!(!bb_hidden.stremio_temp);
+        assert_eq!(bb_hidden.status, None);
+
+        // Accidental < 5s playback probe does NOT clear hidden_from_continue_at
+        store.update_playback_progress(
+            "tt0903747",
+            "series",
+            "Breaking Bad",
+            None,
+            None,
+            Some(2),
+            Some(3),
+            2.5,
+            2800.0,
+        );
+        assert!(!store.get("tt0903747").unwrap().is_continue_watching());
+        assert!(store.get("tt0903747").unwrap().hidden_from_continue_at.is_some());
+
+        // Genuine fresh playback (>= 5.0s) clears hidden_from_continue_at and re-enters CW!
+        store.update_playback_progress(
+            "tt0903747",
+            "series",
+            "Breaking Bad",
+            None,
+            None,
+            Some(2),
+            Some(3),
+            35.0,
+            2800.0,
+        );
+        let bb_resumed = store.get("tt0903747").unwrap();
+        assert!(bb_resumed.hidden_from_continue_at.is_none());
+        assert!(bb_resumed.is_continue_watching());
+        assert!((bb_resumed.resume_position_sec - 35.0).abs() < 0.01);
+        assert!(store.restore_to_continue_watching("tt0903747", bb_snap));
+
+        // 3. Cloud sync merge respects hidden_from_continue_at unless cloud last_watched is strictly newer
+        store.remove_from_continue_watching("tt16358384");
+        {
+            let e = store.entries.get_mut("tt16358384").unwrap();
+            e.hidden_from_continue_at = Some(t_hide);
+            e.last_watched_at = Some(t_old);
+            e.updated_at = t_hide;
+        }
+        let stale_cloud = vec![CloudLibraryItem {
+            id: "tt16358384".into(),
+            name: "Tulsa King".into(),
+            media_type: "series".into(),
+            poster: None,
+            poster_shape: None,
+            background: None,
+            year: Some("2022".into()),
+            removed: false,
+            temp: false,
+            ctime: Some(t_old),
+            mtime: Some(t_hide),
+            state: CloudWatchState {
+                last_watched: Some(t_old),
+                video_id: Some("tt16358384:1:2".into()),
+                time_offset: 900_000,
+                duration: 3_000_000,
+                time_watched: 900_000,
+                overall_time_watched: 900_000,
+                times_watched: 0,
+                flagged_watched: false,
+                watched: None,
+                no_notif: false,
+            },
+        }];
+        store.merge_cloud_items(&stale_cloud);
+        let after_stale = store.get("tt16358384").unwrap();
+        assert!(!after_stale.is_continue_watching());
+        assert_eq!(after_stale.hidden_from_continue_at, Some(t_hide));
+        assert!((after_stale.resume_position_sec - 0.0).abs() < f64::EPSILON);
+
+        // Stale backup merge ALSO respects hidden_from_continue_at
+        let mut stale_backup = LibraryStore::default();
+        stale_backup.update_playback_progress(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            None,
+            Some(1),
+            Some(2),
+            1100.0,
+            3000.0,
+        );
+        {
+            let e = stale_backup.entries.get_mut("tt16358384").unwrap();
+            e.last_watched_at = Some(t_old);
+            e.updated_at = t_old;
+        }
+        store.merge_from_backup(stale_backup);
+        let after_stale_backup = store.get("tt16358384").unwrap();
+        assert!(!after_stale_backup.is_continue_watching());
+        assert_eq!(after_stale_backup.hidden_from_continue_at, Some(t_hide));
+        assert!((after_stale_backup.resume_position_sec - 0.0).abs() < f64::EPSILON);
+
+        // Strictly newer cloud last_watched (> hidden_from_continue_at) un-hides Continue Watching!
+        let newer_cloud = vec![CloudLibraryItem {
+            id: "tt16358384".into(),
+            name: "Tulsa King".into(),
+            media_type: "series".into(),
+            poster: None,
+            poster_shape: None,
+            background: None,
+            year: Some("2022".into()),
+            removed: false,
+            temp: false,
+            ctime: Some(t_old),
+            mtime: Some(t_newer),
+            state: CloudWatchState {
+                last_watched: Some(t_newer),
+                video_id: Some("tt16358384:1:3".into()),
+                time_offset: 750_000,
+                duration: 3_000_000,
+                time_watched: 750_000,
+                overall_time_watched: 1_650_000,
+                times_watched: 0,
+                flagged_watched: false,
+                watched: None,
+                no_notif: false,
+            },
+        }];
+        store.merge_cloud_items(&newer_cloud);
+        let after_newer = store.get("tt16358384").unwrap();
+        assert!(after_newer.hidden_from_continue_at.is_none());
+        assert!(after_newer.is_continue_watching());
+        assert!((after_newer.resume_position_sec - 750.0).abs() < 0.01);
+        assert_eq!(after_newer.last_episode.as_deref(), Some("S1 E3"));
+
+        // Hidden entry with last_watched_at == None stays hidden even after updated_at changes
+        let mut no_lw_store = LibraryStore::default();
+        no_lw_store.set_status(
+            "tt0133093",
+            "movie",
+            "The Matrix",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Watching),
+        );
+        no_lw_store.entries.get_mut("tt0133093").unwrap().last_watched_at = None;
+        no_lw_store.remove_from_continue_watching("tt0133093");
+        no_lw_store.toggle_favorite("tt0133093", "movie", "The Matrix", None, None);
+        assert!(!no_lw_store.get("tt0133093").unwrap().is_continue_watching());
+    }
+
+    #[test]
+    fn scene_bookmarks_add_dedup_cap_remove_filter_and_backup_merge() {
+        use crate::api::stremio::parse_rfc3339_utc;
+
+        let mut store = LibraryStore::default();
+
+        // 1. Add movie bookmarks (unsorted order) + empty label fallback
+        let b1 = store.add_scene_bookmark(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            2538.0,
+            "".into(),
+        );
+        assert_eq!(b1.label, "Sahne · 42:18");
+
+        let b2 = store.add_scene_bookmark(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            310.0,
+            "Solucan Sürüşü".into(),
+        );
+        assert_eq!(b2.label, "Solucan Sürüşü");
+
+        // 2. Dedup within +-3.0s on same (season, episode) updates existing bookmark
+        let b2_dedup = store.add_scene_bookmark(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            312.8,
+            "Solucan Sürüşü (Güncel)".into(),
+        );
+        assert_eq!(b2_dedup.id, b2.id);
+        let movie_bms = store.bookmarks_for_video("tt15239678", None, None);
+        assert_eq!(movie_bms.len(), 2);
+        assert!((movie_bms[0].position_sec - 312.8).abs() < 0.01);
+        assert_eq!(movie_bms[0].label, "Solucan Sürüşü (Güncel)");
+        assert!((movie_bms[1].position_sec - 2538.0).abs() < 0.01);
+
+        // 3. Separate series episodes stay isolated in bookmarks_for_video and sorted by (season, episode, position_sec)
+        store.add_scene_bookmark(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            Some(2),
+            Some(1),
+            120.0,
+            "S2E1 Intro".into(),
+        );
+        store.add_scene_bookmark(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            Some(1),
+            Some(9),
+            1800.0,
+            "Final".into(),
+        );
+        store.add_scene_bookmark(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            Some(1),
+            Some(9),
+            400.0,
+            "Başlangıç".into(),
+        );
+        let s1e9 = store.bookmarks_for_video("tt11280740", Some(1), Some(9));
+        assert_eq!(s1e9.len(), 2);
+        assert!((s1e9[0].position_sec - 400.0).abs() < 0.01);
+        assert!((s1e9[1].position_sec - 1800.0).abs() < 0.01);
+        let s2e1 = store.bookmarks_for_video("tt11280740", Some(2), Some(1));
+        assert_eq!(s2e1.len(), 1);
+        // Entry-level bookmarks sorted by (season, episode, position_sec)
+        let all_sev = &store.get("tt11280740").unwrap().bookmarks;
+        assert_eq!(all_sev[0].season, Some(1));
+        assert_eq!(all_sev[0].episode, Some(9));
+        assert!((all_sev[0].position_sec - 400.0).abs() < 0.01);
+        assert_eq!(all_sev[2].season, Some(2));
+
+        // 4. Cap at MAX_SCENE_BOOKMARKS_PER_TITLE = 20 per title
+        for i in 0..25u32 {
+            let pos = (i as f64) * 30.0 + 10.0;
+            store.add_scene_bookmark(
+                "tt0133093",
+                "movie",
+                "The Matrix",
+                None,
+                None,
+                None,
+                pos,
+                format!("Sahne {i}"),
+            );
+        }
+        let matrix_bms = store.bookmarks_for_video("tt0133093", None, None);
+        assert_eq!(matrix_bms.len(), MAX_SCENE_BOOKMARKS_PER_TITLE);
+        for w in matrix_bms.windows(2) {
+            assert!(w[0].position_sec <= w[1].position_sec);
+        }
+
+        // 5. Remove bookmark (and cleanup when record becomes empty)
+        assert!(store.remove_scene_bookmark("tt15239678", &b1.id));
+        assert!(!store.remove_scene_bookmark("tt15239678", "nonexistent"));
+        assert_eq!(store.bookmarks_for_video("tt15239678", None, None).len(), 1);
+        assert!(store.remove_scene_bookmark("tt15239678", &b2.id));
+        assert!(
+            store.get("tt15239678").is_none(),
+            "removing last bookmark on empty record cleans up entry"
+        );
+
+        // 6. merge_from_backup unions bookmarks, dedups +-3s, caps at 20, and sorts
+        let t1 = parse_rfc3339_utc("2026-01-01T10:00:00Z").unwrap();
+        let t2 = parse_rfc3339_utc("2026-02-01T10:00:00Z").unwrap();
+        let mut local = LibraryStore::default();
+        let mut incoming = LibraryStore::default();
+
+        local.add_scene_bookmark(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            500.0,
+            "Eski Etiket".into(),
+        );
+        local.entries.get_mut("tt15239678").unwrap().bookmarks[0].created_at = t1;
+
+        incoming.add_scene_bookmark(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            502.0, // within +-3s -> dedup & newer wins
+            "Yeni Etiket".into(),
+        );
+        incoming.add_scene_bookmark(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            120.0,
+            "Açılış".into(),
+        );
+        for b in &mut incoming.entries.get_mut("tt15239678").unwrap().bookmarks {
+            b.created_at = t2;
+        }
+
+        local.merge_from_backup(incoming);
+        let merged_bms = local.bookmarks_for_video("tt15239678", None, None);
+        assert_eq!(merged_bms.len(), 2);
+        assert!((merged_bms[0].position_sec - 120.0).abs() < 0.01);
+        assert_eq!(merged_bms[0].label, "Açılış");
+        assert!((merged_bms[1].position_sec - 502.0).abs() < 0.01);
+        assert_eq!(merged_bms[1].label, "Yeni Etiket");
     }
 }

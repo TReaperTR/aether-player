@@ -8,7 +8,7 @@ use crate::api::stremio::{
     metahub_background_url, metahub_poster_url, DiscoverSort, DiscoverYearRange, MetaSummary,
     SearchPersonHit,
 };
-use crate::app::{ActiveInput, AetherApp, OpenDropdown};
+use crate::app::{ActiveInput, AetherApp, OpenDropdown, SearchTypeFilter};
 use crate::core::translate::decode_html_entities;
 use crate::ui::home::render_skeleton_row_responsive;
 use crate::ui::theme::ThemeTokens;
@@ -17,8 +17,16 @@ use crate::ui::{
     icon_arrow_right, icon_check, icon_chevron, icon_close, icon_film_reel, icon_plus,
     icon_search_glass, localize_genre_tr, render_cinema_poster_card_sized, render_dropdown_trigger,
     render_horizontal_scroll_rail, render_popover_item, render_popover_menu, render_pro_text_input,
-    sanitize_synopsis_source, truncate_words, ProTextInputSpec,
+    render_text_tab, sanitize_synopsis_source, truncate_words, ProTextInputSpec,
 };
+
+fn search_people_strip_limit(filter: SearchTypeFilter) -> Option<usize> {
+    match filter {
+        SearchTypeFilter::All => Some(8),
+        SearchTypeFilter::People => Some(16),
+        SearchTypeFilter::Movies | SearchTypeFilter::Series => None,
+    }
+}
 
 enum QuickExploreAction {
     Theme {
@@ -149,15 +157,9 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
         app.filtered_search_items()
     };
 
-    let type_open = app.open_dropdown == OpenDropdown::SearchType;
     let imdb_open = app.open_dropdown == OpenDropdown::SearchImdb;
     let sort_open = app.open_dropdown == OpenDropdown::SearchSort;
 
-    let type_label = match app.search_type_filter.as_deref() {
-        Some("movie") => "Filmler",
-        Some("series") => "Diziler",
-        _ => "Tümü",
-    };
     let imdb_label = match app.search_min_imdb {
         Some(v) => format!("{v:.1}+"),
         None => "Tümü".to_string(),
@@ -254,7 +256,7 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                 .flex_col()
                 .gap(t.s(12.0))
                 .child(hero_search_bar)
-                // Quiet 1-line Filter Dropdowns (ONLY when searching — ZERO enclosing box!)
+                // Quiet 1-line Filter Bar: 1-Click Type Tabs left, IMDb & Sırala dropdowns + count right
                 .when(has_query, |el| {
                     let show_bg_status = app.search_stage2_loading
                         || (app.search_loading
@@ -265,83 +267,57 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                         "Güncelleniyor..."
                     };
                     let total_hits = filtered.len() + app.search_people.len();
+                    let is_people_tab = app.search_type_filter == SearchTypeFilter::People;
 
                     el.child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(t.s(10.0))
+                            .gap_x(t.s(14.0))
+                            .gap_y(t.s(8.0))
+                            // Left: 4 crisp borderless 1-click type tabs (Tümü | Filmler | Diziler | Kişiler)
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(t.s(14.0))
+                                    .children(SearchTypeFilter::ALL.iter().copied().map(|tf| {
+                                        let active = app.search_type_filter == tf;
+                                        let count = if tf == SearchTypeFilter::People
+                                            && !app.search_people.is_empty()
+                                        {
+                                            Some(app.search_people.len())
+                                        } else {
+                                            None
+                                        };
+                                        render_text_tab(
+                                            format!("search-tab-{:?}", tf),
+                                            tf.label_tr(),
+                                            count,
+                                            active,
+                                            t,
+                                            move |this, _, _, cx| {
+                                                this.close_dropdown(cx);
+                                                this.set_search_type_filter(tf, cx);
+                                            },
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            // Right: IMDb & Sırala dropdowns + status + result count
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(t.s(8.0))
-                                    // Tip dropdown
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .child(render_dropdown_trigger(
-                                                "search-dd-type",
-                                                Some("Tip:"),
-                                                type_label,
-                                                None,
-                                                type_open,
-                                                app.search_type_filter.is_some(),
-                                                t,
-                                                |this, _, _, cx| {
-                                                    this.toggle_dropdown(
-                                                        OpenDropdown::SearchType,
-                                                        cx,
-                                                    );
-                                                },
-                                                cx,
-                                            ))
-                                            .when(type_open, |mel| {
-                                                let body = div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .children(
-                                                        [
-                                                            ("Tümü", None),
-                                                            ("Filmler", Some("movie")),
-                                                            ("Diziler", Some("series")),
-                                                        ]
-                                                        .into_iter()
-                                                        .map(|(lbl, mt)| {
-                                                            let selected = app
-                                                                .search_type_filter
-                                                                .as_deref()
-                                                                == mt;
-                                                            let mt_owned = mt.map(str::to_string);
-                                                            render_popover_item(
-                                                                format!("pop-stype-{lbl}"),
-                                                                lbl,
-                                                                selected,
-                                                                t,
-                                                                move |this, _, _, cx| {
-                                                                    this.search_type_filter =
-                                                                        mt_owned.clone();
-                                                                    this.close_dropdown(cx);
-                                                                },
-                                                                cx,
-                                                            )
-                                                        }),
-                                                    )
-                                                    .into_any_element();
-                                                mel.child(render_popover_menu(
-                                                    "pop-search-type",
-                                                    t.s(176.0),
-                                                    false,
-                                                    t,
-                                                    body,
-                                                    cx,
-                                                ))
-                                            }),
-                                    )
                                     // IMDb dropdown
                                     .child(
                                         div()
@@ -396,7 +372,7 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                                                 mel.child(render_popover_menu(
                                                     "pop-search-imdb",
                                                     t.s(160.0),
-                                                    false,
+                                                    true,
                                                     t,
                                                     body,
                                                     cx,
@@ -455,23 +431,17 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                                                 mel.child(render_popover_menu(
                                                     "pop-search-sort",
                                                     t.s(180.0),
-                                                    false,
+                                                    true,
                                                     t,
                                                     body,
                                                     cx,
                                                 ))
                                             }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(t.s(10.0))
+                                    )
                                     .when(show_bg_status, |sel| {
                                         sel.child(
                                             div()
+                                                .pl(t.s(4.0))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
@@ -493,10 +463,13 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                                     })
                                     .child(
                                         div()
+                                            .pl(t.s(4.0))
                                             .text_size(t.s(12.0))
                                             .text_color(t.text_muted)
                                             .child(if app.search_loading && total_hits == 0 {
                                                 "Aranıyor...".to_string()
+                                            } else if is_people_tab {
+                                                format!("{} kişi", app.search_people.len())
                                             } else {
                                                 format!("{} sonuç", filtered.len())
                                             }),
@@ -839,6 +812,7 @@ fn person_initials(name: &str) -> String {
 /// with `44x44` circular portrait (or crisp initials fallback) opening `open_person_drawer`.
 fn render_search_people_strip(
     people: &[SearchPersonHit],
+    max_items: usize,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
@@ -878,7 +852,7 @@ fn render_search_people_strip(
                 .flex_row()
                 .flex_wrap()
                 .gap(t.s(10.0))
-                .children(people.iter().take(8).enumerate().map(|(idx, person)| {
+                .children(people.iter().take(max_items).enumerate().map(|(idx, person)| {
                     let person_name = decode_html_entities(person.name.trim());
                     let display_name = person_name.clone();
                     let initials = person_initials(&person_name);
@@ -1059,6 +1033,44 @@ fn render_search_live_results(
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
+    let people_limit = search_people_strip_limit(app.search_type_filter);
+    let is_people_only = app.search_type_filter == SearchTypeFilter::People;
+
+    if is_people_only {
+        let max_people = people_limit.unwrap_or(16);
+        return div()
+            .flex()
+            .flex_col()
+            .gap(t.s(22.0))
+            .child(if !app.search_people.is_empty() {
+                render_search_people_strip(&app.search_people, max_people, t, cx)
+            } else if app.search_loading || app.search_stage2_loading {
+                render_skeleton_row_responsive(app.viewport_width_px, t)
+            } else {
+                div()
+                    .py(t.s(56.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .text_size(t.s(15.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(format!("\"{query}\" için kişi bulunamadı")),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(12.5))
+                            .text_color(t.text_muted)
+                            .child("Oyuncu, yönetmen veya senarist adı yazarak filmografileri keşfedebilirsiniz."),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element();
+    }
+
     let local_matches = app.search_local_matches();
     let spotlight = filtered.first();
     let movies = app.filtered_search_movies();
@@ -1070,6 +1082,7 @@ fn render_search_live_results(
         .and_then(|idx| filtered.get(idx))
         .map(|item| (item.id.as_str(), item.media_type.as_str()));
     let spotlight_selected = app.search_selected_idx == Some(0);
+    let show_people = people_limit.is_some() && !app.search_people.is_empty();
 
     div()
         .flex()
@@ -1081,8 +1094,9 @@ fn render_search_live_results(
             let concept_theme = app.search_concept_theme;
             let active_mt = app
                 .search_type_filter
-                .clone()
-                .unwrap_or_else(|| "all".to_string());
+                .as_media_type()
+                .unwrap_or("all")
+                .to_string();
             el.child(
                 div()
                     .w_full()
@@ -1141,9 +1155,14 @@ fn render_search_live_results(
                     ),
             )
         })
-        // Kişiler (People) Strip from IMDb Suggestion nm* matches
-        .when(!app.search_people.is_empty(), |el| {
-            el.child(render_search_people_strip(&app.search_people, t, cx))
+        // Kişiler (People) Strip from IMDb Suggestion nm* matches (All & People tabs only)
+        .when(show_people, |el| {
+            el.child(render_search_people_strip(
+                &app.search_people,
+                people_limit.unwrap_or(8),
+                t,
+                cx,
+            ))
         })
         // Spotlight Top Match Hero Card (#1 match)
         .when_some(spotlight, |el, top| {
@@ -1296,13 +1315,10 @@ fn render_search_live_results(
         .child(
             if (app.search_loading || app.search_stage2_loading)
                 && filtered.is_empty()
-                && app.search_people.is_empty()
+                && !show_people
             {
                 render_skeleton_row_responsive(app.viewport_width_px, t)
-            } else if filtered.is_empty()
-                && local_matches.is_empty()
-                && app.search_people.is_empty()
-            {
+            } else if filtered.is_empty() && local_matches.is_empty() && !show_people {
                 div()
                     .py(t.s(56.0))
                     .flex()
@@ -1941,4 +1957,25 @@ fn render_spotlight_match_card(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{person_initials, search_people_strip_limit};
+    use crate::app::SearchTypeFilter;
+
+    #[test]
+    fn search_people_strip_gates_to_all_and_people_tabs() {
+        assert_eq!(search_people_strip_limit(SearchTypeFilter::All), Some(8));
+        assert_eq!(search_people_strip_limit(SearchTypeFilter::People), Some(16));
+        assert_eq!(search_people_strip_limit(SearchTypeFilter::Movies), None);
+        assert_eq!(search_people_strip_limit(SearchTypeFilter::Series), None);
+    }
+
+    #[test]
+    fn person_initials_handles_single_multi_and_empty_names() {
+        assert_eq!(person_initials("Denis Villeneuve"), "DV");
+        assert_eq!(person_initials("Zendaya"), "ZE");
+        assert_eq!(person_initials("   "), "?");
+    }
 }

@@ -15,8 +15,14 @@ use crate::ui::{
     compute_responsive_grid_columns, compute_responsive_poster_card_size, format_relative_time_tr,
     icon_close, icon_play_solid, icon_plus, icon_search_glass, render_active_filter_chip,
     render_cinema_poster_card_sized, render_dropdown_trigger, render_popover_item,
-    render_popover_menu, render_pro_text_input, render_text_tab, ProTextInputSpec,
+    render_popover_menu, render_pro_text_input, render_text_tab, truncate_words, ProTextInputSpec,
 };
+
+/// Formats the inline undo pill shown in the `Devam Et` tab header after removing an item.
+fn format_undo_remove_continue_pill_label(title: &str) -> String {
+    let clean = truncate_words(&decode_html_entities(title.trim()), 22);
+    format!("Kaldırıldı: {clean} · Geri Al")
+}
 
 /// Overscan rows kept mounted above and below the visible Library viewport so scrolling through
 /// 848+ entries stays 120Hz silky while keeping mounted cards far under the 260-image GPU LRU cap.
@@ -241,6 +247,7 @@ fn entry_editorial_subtitle(entry: &LibraryEntry) -> String {
 pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let counts = app.library_counts();
     let is_history_tab = app.library_filter.tab == LibraryFilterTab::History;
+    let is_continue_tab = app.library_filter.tab == LibraryFilterTab::ContinueWatching;
     let summaries = app.filtered_library_summaries();
     let entries = app.filtered_library_entries();
     let total_entries = summaries.len().min(entries.len());
@@ -703,6 +710,45 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                     }),
                             )
                         })
+                        // Quiet Header Action: `Kaldırıldı: ... · Geri Al` undo pill (visible in Devam Et tab)
+                        .when_some(
+                            if is_continue_tab {
+                                app.last_removed_continue.as_ref()
+                            } else {
+                                None
+                            },
+                            |row, (_, title, _)| {
+                                let pill_label = format_undo_remove_continue_pill_label(title);
+                                let border_strong = t.border_strong;
+                                row.child(
+                                    div()
+                                        .id("lib-cw-undo-remove-pill")
+                                        .h(t.s(30.0))
+                                        .max_w(t.s(268.0))
+                                        .px(t.s(11.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(rgba(0xffffff0d))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(hover_control)
+                                                .border_color(border_strong)
+                                                .text_color(text_primary)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.undo_remove_from_continue_watching(cx);
+                                        }))
+                                        .child(div().min_w_0().truncate().child(pill_label)),
+                                )
+                            },
+                        )
                         // Quiet Header Action: `Geçmişi Temizle` (visible in History tab when non-empty)
                         .when(is_history_tab && !app.library.watch_history.is_empty(), |row| {
                             row.child(
@@ -953,7 +999,7 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                                 let entry = &entries[idx];
                                                 let sub = entry_editorial_subtitle(entry);
                                                 let progress = entry.progress_ratio();
-                                                render_cinema_poster_card_sized(
+                                                let card = render_cinema_poster_card_sized(
                                                     &format!("lib-card-{idx}-{}", summary.id),
                                                     summary,
                                                     (progress > 0.01).then_some(progress),
@@ -962,7 +1008,72 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                                     poster_h,
                                                     t,
                                                     cx,
-                                                )
+                                                );
+                                                if is_continue_tab {
+                                                    let rm_id = entry.id.clone();
+                                                    let rm_title =
+                                                        decode_html_entities(&entry.title);
+                                                    let rm_btn_id = SharedString::from(format!(
+                                                        "lib-cw-remove-{idx}-{}",
+                                                        entry.id
+                                                    ));
+                                                    div()
+                                                        .relative()
+                                                        .w(card_w)
+                                                        .flex_shrink_0()
+                                                        .group("lib-cw-card")
+                                                        .child(card)
+                                                        .child(
+                                                            div()
+                                                                .id(rm_btn_id)
+                                                                .absolute()
+                                                                .left(px(8.0))
+                                                                .top(px(8.0))
+                                                                .w(t.s(28.0))
+                                                                .h(t.s(28.0))
+                                                                .rounded_full()
+                                                                .bg(rgba(0x09090cd9))
+                                                                .border_1()
+                                                                .border_color(rgba(0xffffff28))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .opacity(0.0)
+                                                                .group_hover("lib-cw-card", |s| {
+                                                                    s.opacity(1.0)
+                                                                })
+                                                                .hover(|s| {
+                                                                    s.bg(rgba(0x1b1d26f5))
+                                                                        .border_color(rgba(
+                                                                            0xffffff66,
+                                                                        ))
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|_, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                    }),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.remove_from_continue_watching_action(
+                                                                            &rm_id,
+                                                                            &rm_title,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(icon_close(
+                                                                    t.s(11.0),
+                                                                    rgba(0xf5f5f7f0),
+                                                                )),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    card
+                                                }
                                             })),
                                     );
                                 }
@@ -2599,7 +2710,8 @@ fn render_library_stats_modal(
 mod tests {
     use super::{
         compute_library_virtual_window, format_avg_rating_tr, format_history_episode_badge,
-        format_history_progress_tr, format_history_relative_time_tr, history_entry_matches_filters,
+        format_history_progress_tr, format_history_relative_time_tr,
+        format_undo_remove_continue_pill_label, history_entry_matches_filters,
         LIBRARY_TOOLBAR_TABS,
     };
     use crate::core::library::{LibraryFilterTab, WatchHistoryEntry};
@@ -2728,5 +2840,13 @@ mod tests {
         assert_eq!(end.first_row, total_rows - 1);
         assert_eq!(end.last_row, total_rows - 1);
         assert_eq!(end.bottom_spacer_px, 0.0);
+    }
+
+    #[test]
+    fn library_continue_undo_pill_formats_cleanly() {
+        assert_eq!(
+            format_undo_remove_continue_pill_label("Breaking &amp; Bad"),
+            "Kaldırıldı: Breaking & Bad · Geri Al"
+        );
     }
 }

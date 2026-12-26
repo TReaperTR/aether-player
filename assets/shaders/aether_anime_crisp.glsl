@@ -1,8 +1,9 @@
-//!HOOK MAIN
+//!HOOK OUTPUT
 //!BIND HOOKED
 //!DESC Aether Anime Crisp Line Darkening & Edge Sharpen
 
-// Single-pass GPU anime enhancement shader (Anime4K-inspired, <0.5ms GPU):
+// Single-pass GPU anime enhancement shader (Anime4K-inspired, <0.5ms GPU).
+// Runs at OUTPUT (post-scaling & post-HDR-tone-mapping in normalized display RGB):
 // 1. Sobel gradient isolates cel-shaded ink lines from flat color fills
 // 2. Darkens soft/compressed ink lines cleanly without muddying highlights
 // 3. Sharpens edges while suppressing flat-area ringing/mosquito artifacts

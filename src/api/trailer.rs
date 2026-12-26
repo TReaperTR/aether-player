@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::stremio::{extract_imdb_id, post_json_mirrors_with_headers_resilient, MetaDetail};
+use super::imdb_http::post_imdb_graphql;
+use super::stremio::{extract_imdb_id, MetaDetail};
 
 pub const IMDB_GRAPHQL_PRIMARY_URL: &str = "https://caching.graphql.imdb.com/";
 pub const IMDB_GRAPHQL_FALLBACK_URL: &str = "https://api.graphql.imdb.com/";
@@ -483,11 +484,27 @@ pub fn select_best_imdb_trailer(
     best.map(|(_, _, trailer)| trailer)
 }
 
+type TrailerInFlightTx =
+    tokio::sync::broadcast::Sender<std::result::Result<ResolvedTrailer, String>>;
+
+fn trailer_in_flight() -> &'static parking_lot::Mutex<HashMap<String, TrailerInFlightTx>> {
+    static MAP: OnceLock<parking_lot::Mutex<HashMap<String, TrailerInFlightTx>>> = OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+struct TrailerInFlightGuard(String);
+impl Drop for TrailerInFlightGuard {
+    fn drop(&mut self) {
+        trailer_in_flight().lock().remove(&self.0);
+    }
+}
+
 /// Resolves a real, direct-playable 1080p/720p MP4 or HLS trailer stream for in-app `libmpv` playback:
 /// 1. Returns immediately from the thread-safe 6-hour in-memory cache when already resolved (~0ms).
-/// 2. Primary engine: IMDb public GraphQL (`caching.graphql.imdb.com` with staggered failover to
-///    `api.graphql.imdb.com`, routed via Happy-Eyeballs IPv4 racing and bounded to 8s).
-/// 3. Fallback: direct `.mp4`/`.m3u8` URL if supplied by an addon in `yt_ids`.
+/// 2. Coalesces concurrent requests for the same title via single-flight deduplication.
+/// 3. Primary engine: shared pooled HTTP/2 IMDb GraphQL (`caching.graphql.imdb.com` with `+380ms`
+///    staggered failover to `api.graphql.imdb.com`, strictly bounded to 8s).
+/// 4. Fallback: direct `.mp4`/`.m3u8` URL if supplied by an addon in `yt_ids`.
 ///
 /// If all direct stream resolvers fail, callers should fall back to `youtube_watch_url` /
 /// `imdb_video_page_url` / `best_trailer_watch_url` in the system browser.
@@ -531,37 +548,77 @@ pub async fn resolve_trailer_stream(
         anyhow!("No resolvable IMDb ID for direct trailer playback (fallback browser URL available)")
     })?;
 
-    let payload = json!({
-        "operationName": "TitleTrailers",
-        "query": IMDB_TITLE_TRAILERS_QUERY,
-        "variables": { "id": clean_imdb },
-    });
-    let mirrors = [
-        IMDB_GRAPHQL_PRIMARY_URL.to_string(),
-        IMDB_GRAPHQL_FALLBACK_URL.to_string(),
-    ];
-    let headers = [
-        ("Accept".to_string(), "application/json".to_string()),
-        ("x-imdb-client-name".to_string(), "imdb-web-next".to_string()),
-    ];
-
-    let body = post_json_mirrors_with_headers_resilient(
-        &mirrors,
-        &payload,
-        &headers,
-        TRAILER_RESOLVE_TIMEOUT_SECS,
-    )
-    .await
-    .map_err(|e| anyhow!("IMDb trailer resolver failed for {clean_imdb}: {e}"))?;
-
-    let resolved = select_best_imdb_trailer(&body, &clean_imdb, yt_ids, title).ok_or_else(|| {
-        anyhow!("No playable IMDb trailer stream found for {clean_imdb}")
-    })?;
-
-    if let Some(key) = cache_key {
-        put_cached_trailer(key, resolved.clone());
+    let flight_key = clean_imdb.to_ascii_lowercase();
+    enum FlightSlot {
+        Follower(tokio::sync::broadcast::Receiver<std::result::Result<ResolvedTrailer, String>>),
+        Leader(TrailerInFlightTx),
     }
-    Ok(resolved)
+    let slot = {
+        let mut map = trailer_in_flight().lock();
+        if let Some(existing_tx) = map.get(&flight_key) {
+            FlightSlot::Follower(existing_tx.subscribe())
+        } else {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            map.insert(flight_key.clone(), tx.clone());
+            FlightSlot::Leader(tx)
+        }
+    };
+    let leader_tx = match slot {
+        FlightSlot::Follower(mut rx) => match rx.recv().await {
+            Ok(Ok(resolved)) => return Ok(resolved),
+            Ok(Err(err_msg)) => return Err(anyhow!("{err_msg}")),
+            Err(_) => {
+                // Leader dropped; check cache then fall through to fetch directly.
+                if let Some(ref key) = cache_key {
+                    if let Some(hit) =
+                        get_cached_trailer_by_key(key, Duration::from_secs(TRAILER_CACHE_TTL_SECS))
+                    {
+                        return Ok(hit);
+                    }
+                }
+                None
+            }
+        },
+        FlightSlot::Leader(tx) => Some(tx),
+    };
+    let _guard = leader_tx
+        .as_ref()
+        .map(|_| TrailerInFlightGuard(flight_key.clone()));
+
+    let outcome: Result<ResolvedTrailer> = async {
+        let body = post_imdb_graphql(
+            IMDB_TITLE_TRAILERS_QUERY,
+            json!({ "id": clean_imdb }),
+            Some("TitleTrailers"),
+            TRAILER_RESOLVE_TIMEOUT_SECS,
+        )
+        .await
+        .map_err(|e| anyhow!("IMDb trailer resolver failed for {clean_imdb}: {e}"))?;
+
+        let resolved =
+            select_best_imdb_trailer(&body, &clean_imdb, yt_ids, title).ok_or_else(|| {
+                anyhow!("No playable IMDb trailer stream found for {clean_imdb}")
+            })?;
+
+        if let Some(key) = cache_key {
+            put_cached_trailer(key, resolved.clone());
+        }
+        Ok(resolved)
+    }
+    .await;
+
+    if let Some(tx) = leader_tx {
+        match &outcome {
+            Ok(res) => {
+                let _ = tx.send(Ok(res.clone()));
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+            }
+        }
+    }
+
+    outcome
 }
 
 /// Convenience wrapper resolving an in-app trailer directly from a `MetaDetail`.

@@ -10,8 +10,8 @@ use crate::core::updater::{
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    icon_chevron, icon_close, icon_nav_addons, icon_nav_calendar, icon_nav_discover, icon_nav_home,
-    icon_nav_library, icon_nav_settings, icon_search_glass,
+    icon_chevron, icon_close, icon_nav_addons, icon_nav_calendar, icon_nav_discover,
+    icon_nav_downloads, icon_nav_home, icon_nav_library, icon_nav_settings, icon_search_glass,
 };
 
 #[derive(Clone, Copy)]
@@ -21,6 +21,7 @@ enum NavIcon {
     Search,
     Calendar,
     Library,
+    Downloads,
     Addons,
     Settings,
 }
@@ -33,6 +34,7 @@ fn render_nav_icon(kind: NavIcon, t: &ThemeTokens, color: gpui::Rgba) -> AnyElem
         NavIcon::Search => icon_search_glass(sz, color),
         NavIcon::Calendar => icon_nav_calendar(color, t.s(15.0)),
         NavIcon::Library => icon_nav_library(sz, color),
+        NavIcon::Downloads => icon_nav_downloads(sz, color),
         NavIcon::Addons => icon_nav_addons(sz, color),
         NavIcon::Settings => icon_nav_settings(sz, color),
     }
@@ -56,7 +58,7 @@ fn render_sidebar_nav_row(
     icon_kind: NavIcon,
     route: Route,
     active: bool,
-    badge_count: Option<usize>,
+    badge: Option<(String, bool)>,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
@@ -129,12 +131,17 @@ fn render_sidebar_nav_row(
                         .child(label),
                 ),
         )
-        .when_some(badge_count, |el, count| {
+        .when_some(badge, |el, (text, is_accent)| {
             el.child(
                 div()
                     .text_size(t.s(11.0))
-                    .text_color(t.text_muted)
-                    .child(count.to_string()),
+                    .font_weight(if is_accent {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_accent { t.accent } else { t.text_muted })
+                    .child(text),
             )
         })
         .into_any_element()
@@ -151,10 +158,11 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
     let is_calendar = matches!(app.route, Route::Calendar);
     let is_library = matches!(app.route, Route::Library);
     let is_library_root = is_library && app.library_filter.collection_id.is_none();
+    let is_downloads = matches!(app.route, Route::Downloads);
     let is_addons = matches!(app.route, Route::Addons);
     let is_settings = matches!(app.route, Route::Settings);
 
-    let browse_items: [(&str, &str, NavIcon, Route, bool, Option<usize>); 4] = [
+    let browse_items: [(&str, &str, NavIcon, Route, bool, Option<(String, bool)>); 4] = [
         ("nav-home", "Ana Sayfa", NavIcon::Home, Route::Home, is_home, None),
         (
             "nav-discover",
@@ -179,21 +187,21 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
             Route::Calendar,
             is_calendar,
             if calendar_unwatched > 0 {
-                Some(calendar_unwatched)
+                Some((calendar_unwatched.to_string(), false))
             } else {
                 None
             },
         ),
     ];
 
-    let system_items: [(&str, &str, NavIcon, Route, bool, Option<usize>); 2] = [
+    let system_items: [(&str, &str, NavIcon, Route, bool, Option<(String, bool)>); 2] = [
         (
             "nav-addons",
             "Eklentiler",
             NavIcon::Addons,
             Route::Addons,
             is_addons,
-            Some(app.session.addons.len()),
+            Some((app.session.addons.len().to_string(), false)),
         ),
         (
             "nav-settings",
@@ -311,7 +319,21 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                             NavIcon::Library,
                             Route::Library,
                             is_library_root,
-                            if counts.all > 0 { Some(counts.all) } else { None },
+                            if counts.all > 0 {
+                                Some((counts.all.to_string(), false))
+                            } else {
+                                None
+                            },
+                            t,
+                            cx,
+                        ))
+                        .child(render_sidebar_nav_row(
+                            "nav-downloads",
+                            "İndirilenler",
+                            NavIcon::Downloads,
+                            Route::Downloads,
+                            is_downloads,
+                            app.active_downloads_badge(),
                             t,
                             cx,
                         ))

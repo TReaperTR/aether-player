@@ -24,6 +24,8 @@ fn tokio_runtime() -> &'static tokio::runtime::Runtime {
 mod api {
     #[path = "../../src/api/discover.rs"]
     pub mod discover;
+    #[path = "../../src/api/imdb_http.rs"]
+    pub mod imdb_http;
     #[path = "../../src/api/person.rs"]
     pub mod person;
     #[path = "../../src/api/stremio.rs"]
@@ -42,6 +44,8 @@ mod core {
     pub mod calendar;
     #[path = "../../src/core/config.rs"]
     pub mod config;
+    #[path = "../../src/core/downloads.rs"]
+    pub mod downloads;
     #[path = "../../src/core/library.rs"]
     pub mod library;
     #[path = "../../src/core/local_ai.rs"]
@@ -283,8 +287,9 @@ fn all_five_themes_and_required_ui_modules_exist() {
     );
     let home_src = fs::read_to_string(root.join("src/ui/home.rs")).unwrap();
     assert!(
-        home_src.contains("İncele") && home_src.contains("render_horizontal_scroll_rail"),
-        "src/ui/home.rs must use Detail-first Hero CTA and smooth horizontal scroll rails"
+        home_src.contains("İncele")
+            && home_src.contains("render_virtualized_horizontal_scroll_rail"),
+        "src/ui/home.rs must use Detail-first Hero CTA and smooth virtualized horizontal scroll rails"
     );
 
     let theme_src = fs::read_to_string(root.join("src/ui/theme.rs")).unwrap();
@@ -1741,6 +1746,8 @@ fn cinemeta_trailer_parsing_ranking_and_cache_integration() {
         year: Some("2024".to_string()),
         imdb_rating: Some("8.5".to_string()),
         runtime: Some("166 min".to_string()),
+        awards: None,
+        country: None,
         genres: vec!["Sci-Fi".to_string()],
         director: vec![],
         writer: Vec::new(),
@@ -2514,6 +2521,7 @@ fn reviews_disk_cache_and_two_phase_progressive_turkish_reviews_speed() {
         imdb_id: "tt15239678".to_string(),
         aggregate_rating: Some(8.5),
         vote_count: Some(833_000),
+        certificate: Some("PG-13".to_string()),
         reviews: vec![UserReview {
             id: "rw-qa-1".to_string(),
             author: "CinemaCritic".to_string(),
@@ -4871,7 +4879,7 @@ fn performance_invariants_lru_cache_pooled_http_zero_wakeup_mpv_tuning_and_disk_
     let img_cache_src =
         fs::read_to_string(root.join("src/ui/image_cache.rs")).expect("read src/ui/image_cache.rs");
     for token in [
-        "pub const DEFAULT_MAX_IMAGES: usize = 260;",
+        "pub const DEFAULT_MAX_IMAGES: usize = 160;",
         "pub struct BoundedLruImageCache",
         "pub fn clear_all",
         "drop_image",
@@ -5027,7 +5035,7 @@ fn flagship_settings_tabs_palette_binge_player_and_static_hygiene_audit() {
     for token in [
         "\"Bölümler\"",
         "\"Kaynaklar\"",
-        "\"Üstte\"",
+        "\"cinema-top-pin-btn\"",
         "\"Klavye Kısayolları\"",
         "\"Sonraki Kaynağı Dene\"",
         "\"Oynatılıyor\"",
@@ -5357,6 +5365,8 @@ fn v020_calendar_taste_watch_stats_and_person_invariants() {
         year: Some("2024".to_string()),
         runtime: Some("60 min".to_string()),
         imdb_rating: Some("8.4".to_string()),
+        awards: None,
+        country: None,
         genres: vec!["Sci-Fi".to_string(), "Drama".to_string()],
         director: Vec::new(),
         writer: Vec::new(),
@@ -5470,6 +5480,8 @@ fn v020_calendar_taste_watch_stats_and_person_invariants() {
         stremio_no_notif: false,
         synced_from_stremio: false,
         watched_episodes: std::collections::HashSet::new(),
+        hidden_from_continue_at: None,
+        bookmarks: Vec::new(),
     };
 
     let mut tracked_entry = make_lib_entry("tt12637874", "series", "Fallout".to_string());
@@ -5735,7 +5747,7 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     use serde_json::json;
 
     // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
-    assert_eq!(APP_VERSION, "0.6.0");
+    assert_eq!(APP_VERSION, "0.7.0");
     assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
 
     let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
@@ -5868,7 +5880,8 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     for rel in [
         "src/main.rs",
         "src/api/stremio.rs",
-        "src/api/reviews.rs",
+        "src/core/subtitles.rs",
+        "src/core/downloads.rs",
         "src/core/ai_subtitles.rs",
         "src/core/translate.rs",
         "src/core/updater.rs",
@@ -6390,7 +6403,7 @@ fn v030_imdb_suggestion_parser_heroku_exclusion_and_circuit_breaker() {
     assert_eq!(parsed.titles[0].release_info.as_deref(), Some("2024-"));
     assert_eq!(
         parsed.titles[0].poster.as_deref(),
-        Some("https://m.media-amazon.com/images/M/MV5BFallout._V1_QL75_UX380_.jpg")
+        Some("https://m.media-amazon.com/images/M/MV5BFallout._V1_QL75_UX340_.jpg")
     );
     assert_eq!(parsed.titles[1].id, "tt15239678");
     assert_eq!(parsed.titles[1].media_type, "movie");
@@ -7265,23 +7278,23 @@ fn v040_version_sync_and_security_hygiene_invariants() {
     let root = manifest_dir();
 
     // 1. Version sync across Cargo.toml, src/main.rs, and src/core/updater.rs
-    assert_eq!(APP_VERSION, "0.6.0");
+    assert_eq!(APP_VERSION, "0.7.0");
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(
-        cargo_toml.contains("version = \"0.6.0\""),
-        "Cargo.toml must declare version = \"0.6.0\""
+        cargo_toml.contains("version = \"0.7.0\""),
+        "Cargo.toml must declare version = \"0.7.0\""
     );
     let main_rs = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
     assert!(
-        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.6.0\"))"),
-        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.6.0"
+        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.7.0\"))"),
+        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.7.0"
     );
     let updater_rs =
         fs::read_to_string(root.join("src/core/updater.rs")).expect("read src/core/updater.rs");
     assert!(
-        updater_rs.contains("assert_eq!(APP_VERSION, \"0.6.0\")")
-            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.6.0\")"),
-        "src/core/updater.rs must sync version assertions to 0.6.0"
+        updater_rs.contains("assert_eq!(APP_VERSION, \"0.7.0\")")
+            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.7.0\")"),
+        "src/core/updater.rs must sync version assertions to 0.7.0"
     );
 
     // 2. Security & Hygiene across ALL src/**/*.rs:
@@ -9174,4 +9187,443 @@ fn v060_pre_staged_updates_eight_addon_defaults_and_release_ci_invariants() {
             ".github/workflows/release.yml missing required release guard token '{token}'"
         );
     }
+}
+
+fn read_prod_normalized(root: &Path, rel: &str) -> String {
+    let raw = fs::read_to_string(root.join(rel))
+        .unwrap_or_else(|e| panic!("Failed to read {rel}: {e}"))
+        .replace("\r\n", "\n");
+    if let Some((before, _)) = raw.split_once("\n#[cfg(test)]\nmod ") {
+        before.to_string()
+    } else if let Some((before, _)) = raw.split_once("\n#[cfg(test)]\npub mod ") {
+        before.to_string()
+    } else {
+        raw.split("#[cfg(test)]").next().unwrap_or(&raw).to_string()
+    }
+}
+
+#[test]
+fn v070_offline_downloads_subs_and_sidebar_invariants() {
+    use core::downloads::{
+        DownloadItem, DownloadStatus, DownloadStore, DownloadSubtitleStatus,
+        MAX_CONCURRENT_DOWNLOADS,
+    };
+
+    assert_eq!(MAX_CONCURRENT_DOWNLOADS, 2);
+
+    // 1. Atomic DownloadStore roundtrip + reconcile + delete in an isolated temp directory
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aether-qa-v070-downloads-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let media_dir = tmp_dir.join("media");
+    fs::create_dir_all(&media_dir).expect("create temp downloads media dir");
+    let manifest_path = tmp_dir.join("downloads.json");
+    let item_id = DownloadItem::canonical_id("tt15239678", None, None);
+    let video_file = media_dir.join("tt15239678.mkv");
+    fs::write(&video_file, vec![0xABu8; 2048]).expect("write synthetic offline video");
+    let sub_tr_file = media_dir.join(format!("{item_id}.tr.vtt"));
+    fs::write(&sub_tr_file, "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nMerhaba.\n")
+        .expect("write synthetic offline TR subtitle");
+
+    let now = chrono::Utc::now();
+    let item = DownloadItem {
+        id: item_id.clone(),
+        imdb_id: "tt15239678".to_string(),
+        media_type: "movie".to_string(),
+        title: "Dune: Part Two".to_string(),
+        storage_dir: media_dir.clone(),
+        video_filename: "tt15239678.mkv".to_string(),
+        sub_tr_filename: Some(format!("{item_id}.tr.vtt")),
+        status: DownloadStatus::Completed,
+        subtitle_status: DownloadSubtitleStatus::ReadyTr {
+            source: "OpenSubtitles".to_string(),
+        },
+        downloaded_bytes: 2048,
+        total_bytes: Some(2048),
+        quality_label: "1080p".to_string(),
+        release_name: "Dune.Part.Two.2024.1080p.WEB-DL".to_string(),
+        created_at: now,
+        completed_at: Some(now),
+        ..DownloadItem::default()
+    };
+
+    let mut store = DownloadStore::default();
+    store.upsert(item);
+    store.save_to(&manifest_path).expect("atomic save_to downloads.json");
+    assert!(manifest_path.is_file(), "downloads.json must be written atomically");
+
+    let mut reloaded = DownloadStore::load_and_reconcile_from(&manifest_path);
+    assert_eq!(reloaded.completed_count(), 1);
+    let found = reloaded
+        .find_completed("tt15239678", None, None)
+        .expect("reloaded store must find completed offline item");
+    assert!(found.subtitle_status.has_turkish());
+    assert!(found.sub_tr_path().is_some_and(|p| p.is_file()));
+
+    let removed = reloaded.delete_item_and_files(&item_id);
+    assert!(removed.is_some());
+    assert!(!video_file.exists(), "delete_item_and_files must remove video file");
+    assert!(!sub_tr_file.exists(), "delete_item_and_files must remove sidecar subtitle");
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // 2. Production source invariants across Downloads backend, Win32, Server, UI & App
+    let root = manifest_dir();
+    let downloads_core = read_prod_normalized(&root, "src/core/downloads.rs");
+    for tok in [
+        "pub struct DownloadStore",
+        "pub const MAX_CONCURRENT_DOWNLOADS: usize = 2;",
+        "write_file_atomic_win32",
+        "rename_file_atomic_win32",
+        "pub fn save_to(",
+        "pub async fn execute_download_item(",
+    ] {
+        assert!(
+            downloads_core.contains(tok),
+            "src/core/downloads.rs missing required v0.7.0 token '{tok}'"
+        );
+    }
+
+    let ranker_src = read_prod_normalized(&root, "src/core/stream_ranker.rs");
+    for tok in [
+        "pub fn select_offline_download_candidates(",
+        "OFFLINE_DOWNLOAD_MAX_CANDIDATES",
+    ] {
+        assert!(
+            ranker_src.contains(tok),
+            "src/core/stream_ranker.rs missing required offline download token '{tok}'"
+        );
+    }
+
+    let win_src = read_prod_normalized(&root, "src/core/win_integration.rs");
+    for tok in ["disk_free_space_bytes", "pick_folder_dialog_async"] {
+        assert!(
+            win_src.contains(tok),
+            "src/core/win_integration.rs missing required v0.7.0 token '{tok}'"
+        );
+    }
+
+    let server_src = read_prod_normalized(&root, "src/player/server.rs");
+    assert!(
+        server_src.contains("remove_torrent_async"),
+        "src/player/server.rs missing remove_torrent_async"
+    );
+
+    let downloads_ui = read_prod_normalized(&root, "src/ui/downloads.rs");
+    for tok in ["pub fn render_downloads(", "Videolar / AetherPlayer"] {
+        assert!(
+            downloads_ui.contains(tok),
+            "src/ui/downloads.rs missing required token '{tok}'"
+        );
+    }
+
+    let shell_src = read_prod_normalized(&root, "src/ui/shell.rs");
+    for tok in ["nav-downloads", "İndirilenler", "Route::Downloads"] {
+        assert!(
+            shell_src.contains(tok),
+            "src/ui/shell.rs missing required Downloads sidebar token '{tok}'"
+        );
+    }
+
+    let detail_src = read_prod_normalized(&root, "src/ui/detail.rs");
+    assert!(
+        detail_src.contains("detail-download-cta"),
+        "src/ui/detail.rs missing detail-download-cta"
+    );
+
+    let palette_src = read_prod_normalized(&root, "src/ui/command_palette.rs");
+    assert!(
+        palette_src.contains("OpenDownloadsFolder"),
+        "src/ui/command_palette.rs missing OpenDownloadsFolder command"
+    );
+
+    let app_src = read_prod_normalized(&root, "src/app.rs");
+    for tok in [
+        "play_offline_download",
+        "now_playing_offline_id",
+        "Route::Downloads",
+    ] {
+        assert!(
+            app_src.contains(tok),
+            "src/app.rs missing required Downloads token '{tok}'"
+        );
+    }
+}
+
+#[test]
+fn v070_netflix_prime_features_bookmarks_hold2x_postplay_xray_invariants() {
+    let root = manifest_dir();
+
+    // 1. Remove from Continue Watching (`hidden_from_continue_at`) + inline Undo
+    let lib_core = read_prod_normalized(&root, "src/core/library.rs");
+    for tok in [
+        "pub hidden_from_continue_at: Option<DateTime<Utc>>",
+        "pub struct SceneBookmark",
+        "pub bookmarks: Vec<SceneBookmark>",
+    ] {
+        assert!(
+            lib_core.contains(tok),
+            "src/core/library.rs missing v0.7.0 token '{tok}'"
+        );
+    }
+
+    let app_src = read_prod_normalized(&root, "src/app.rs");
+    for tok in [
+        "remove_from_continue_watching_action",
+        "undo_remove_from_continue_watching",
+        "SceneBookmark",
+        "hold_speed_active",
+        "on_key_up",
+        "fetch_imdb_more_like_this",
+        "fetch_imdb_trivia",
+        "XrayTab",
+        "query_live_telemetry",
+    ] {
+        assert!(
+            app_src.contains(tok),
+            "src/app.rs missing required v0.7.0 Netflix/Prime feature token '{tok}'"
+        );
+    }
+
+    let home_src = read_prod_normalized(&root, "src/ui/home.rs");
+    assert!(
+        home_src.contains("Devam Et'ten Kaldır")
+            && home_src.contains("undo_remove_from_continue_watching"),
+        "src/ui/home.rs must wire Continue Watching remove + inline undo"
+    );
+
+    let lib_ui = read_prod_normalized(&root, "src/ui/library.rs");
+    assert!(
+        lib_ui.contains("lib-cw-undo-remove-pill")
+            && lib_ui.contains("undo_remove_from_continue_watching"),
+        "src/ui/library.rs must wire Devam Et inline undo pill"
+    );
+
+    // 2. Cinema Player: Bookmarks (B / Shift+B), Hold-to-2x, Movie Post-Play, X-Ray Trivia & Ctrl+Shift+I HUD
+    let player_ui = read_prod_normalized(&root, "src/ui/cinema_player.rs");
+    for tok in [
+        "SceneBookmark",
+        "cinema-bookmarks-add-btn",
+        "2× Hızlı İleri",
+        "render_movie_post_play_card",
+        "XrayTab",
+        "render_telemetry_hud_overlay",
+        "Ctrl+Shift+I",
+    ] {
+        assert!(
+            player_ui.contains(tok),
+            "src/ui/cinema_player.rs missing required v0.7.0 cinema feature token '{tok}'"
+        );
+    }
+
+    let reviews_api = read_prod_normalized(&root, "src/api/reviews.rs");
+    for tok in ["fetch_imdb_more_like_this", "fetch_imdb_trivia"] {
+        assert!(
+            reviews_api.contains(tok),
+            "src/api/reviews.rs missing required v0.7.0 IMDb GraphQL token '{tok}'"
+        );
+    }
+
+    let mpv_src = read_prod_normalized(&root, "src/player/mpv_ffi.rs");
+    assert!(
+        mpv_src.contains("pub fn query_live_telemetry("),
+        "src/player/mpv_ffi.rs missing query_live_telemetry"
+    );
+
+    // 3. Search 1-click type tabs including People
+    let search_ui = read_prod_normalized(&root, "src/ui/search.rs");
+    for tok in [
+        "SearchTypeFilter::People",
+        "Tümü",
+        "Filmler",
+        "Diziler",
+        "Kişiler",
+    ] {
+        assert!(
+            search_ui.contains(tok),
+            "src/ui/search.rs missing required 1-click tab token '{tok}'"
+        );
+    }
+
+    // 4. Detail Hero maturity, awards & tech micro-badges
+    let detail_ui = read_prod_normalized(&root, "src/ui/detail.rs");
+    for tok in [
+        "collect_hero_micro_badges",
+        "format_awards_tr",
+        "\"4K\"",
+        "\"DV\"",
+        "\"HDR\"",
+        "\"Atmos\"",
+    ] {
+        assert!(
+            detail_ui.contains(tok),
+            "src/ui/detail.rs missing required maturity/awards/tech micro-badge token '{tok}'"
+        );
+    }
+}
+
+#[test]
+fn v070_ram_image_pipeline_h2_pool_hdr_audio_and_bugfixes_invariants() {
+    use core::ai_subtitles::normalize_openai_chat_completions_url;
+
+    // 1. Offline functional check: OpenAI-compatible URL normalization
+    assert_eq!(
+        normalize_openai_chat_completions_url("http://127.0.0.1:1234"),
+        "http://127.0.0.1:1234/v1/chat/completions"
+    );
+    assert_eq!(
+        normalize_openai_chat_completions_url("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        normalize_openai_chat_completions_url("https://openrouter.ai/api/v1/chat/completions"),
+        "https://openrouter.ai/api/v1/chat/completions"
+    );
+
+    let root = manifest_dir();
+
+    // 2. Bounded dual-cap LRU image pipeline + URL canonicalization + virtualization
+    let image_cache_src = read_prod_normalized(&root, "src/ui/image_cache.rs");
+    for tok in [
+        "pub struct BoundedLruImageCache",
+        "DEFAULT_MAX_IMAGES: usize = 160",
+        "DEFAULT_MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024",
+        "pub fn decode_and_downscale_image(",
+        "pub fn canonical_resource_cache_key(",
+    ] {
+        assert!(
+            image_cache_src.contains(tok),
+            "src/ui/image_cache.rs missing v0.7.0 RAM/decode token '{tok}'"
+        );
+    }
+
+    let main_src = read_prod_normalized(&root, "src/main.rs");
+    for tok in [
+        "pub fn canonicalize_image_url(",
+        "pub fn parse_image_url_and_hint(",
+        "--updated-from",
+        "acquire_post_update_single_instance_with",
+        "UPDATED_FROM_MUTEX_RETRY_ATTEMPTS",
+    ] {
+        assert!(
+            main_src.contains(tok),
+            "src/main.rs missing required v0.7.0 canonicalization/single-instance token '{tok}'"
+        );
+    }
+
+    let home_src = read_prod_normalized(&root, "src/ui/home.rs");
+    for tok in [
+        "#w=512",
+        "render_virtualized_horizontal_scroll_rail",
+        "compute_home_vertical_window",
+    ] {
+        assert!(
+            home_src.contains(tok),
+            "src/ui/home.rs missing required v0.7.0 virtualization/hint token '{tok}'"
+        );
+    }
+
+    let detail_src = read_prod_normalized(&root, "src/ui/detail.rs");
+    assert!(
+        detail_src.contains("EPISODES_VIRTUAL_OVERSCAN_ROWS"),
+        "src/ui/detail.rs missing EPISODES_VIRTUAL_OVERSCAN_ROWS"
+    );
+
+    // 3. Shared IMDb HTTP/2 client + Stremio HTTP/2 pooling
+    let imdb_http_src = read_prod_normalized(&root, "src/api/imdb_http.rs");
+    for tok in [
+        "pub fn imdb_http2_client(",
+        "pub fn imdb_http1_client(",
+        "IMDB_GRAPHQL_PRIMARY_URL",
+        "IMDB_GRAPHQL_FALLBACK_URL",
+    ] {
+        assert!(
+            imdb_http_src.contains(tok),
+            "src/api/imdb_http.rs missing required pooled client token '{tok}'"
+        );
+    }
+    for api_file in [
+        "src/api/discover.rs",
+        "src/api/reviews.rs",
+        "src/api/person.rs",
+        "src/api/trailer.rs",
+    ] {
+        let src = read_prod_normalized(&root, api_file);
+        assert!(
+            src.contains("imdb_http::post_imdb_graphql"),
+            "{api_file} must share crate::api::imdb_http::post_imdb_graphql"
+        );
+    }
+    let stremio_src = read_prod_normalized(&root, "src/api/stremio.rs");
+    for tok in [
+        "shared_stremio_http2_client",
+        "stream_addon_pooled_http2_client",
+    ] {
+        assert!(
+            stremio_src.contains(tok),
+            "src/api/stremio.rs missing required HTTP/2 pool token '{tok}'"
+        );
+    }
+
+    // 4. All 3 bundled GLSL clarity shaders MUST hook OUTPUT (preserving HDR10/DV tone-mapping)
+    for shader in [
+        "assets/shaders/aether_cas_sharpen.glsl",
+        "assets/shaders/aether_cinema_clarity.glsl",
+        "assets/shaders/aether_anime_crisp.glsl",
+    ] {
+        let glsl = fs::read_to_string(root.join(shader))
+            .unwrap_or_else(|e| panic!("Failed to read {shader}: {e}"))
+            .replace("\r\n", "\n");
+        assert!(
+            glsl.contains("//!HOOK OUTPUT"),
+            "{shader} must use //!HOOK OUTPUT to avoid corrupting HDR/Dolby Vision pipelines"
+        );
+    }
+
+    // 5. HDR peak metering, 5.1->2.0 audio downmix fidelity & User-Agent reset in mpv_ffi.rs
+    let mpv_src = read_prod_normalized(&root, "src/player/mpv_ffi.rs");
+    for tok in [
+        "(\"hdr-compute-peak\", \"yes\")",
+        "(\"ad-lavc-downmix\", \"no\")",
+        "(\"audio-normalize-downmix\", \"yes\")",
+        "DEFAULT_MPV_USER_AGENT",
+    ] {
+        assert!(
+            mpv_src.contains(tok),
+            "src/player/mpv_ffi.rs missing required HDR/audio/UA token '{tok}'"
+        );
+    }
+    assert!(
+        !mpv_src.contains("set_property_flag(\"hdr-compute-peak\", false)")
+            && !mpv_src.contains("(\"hdr-compute-peak\", \"no\")"),
+        "src/player/mpv_ffi.rs must NEVER disable hdr-compute-peak"
+    );
+
+    // 6. DV hybrid/only ranking, OpenAI URL normalization & multi-speaker `\n- ` preservation
+    let ranker_src = read_prod_normalized(&root, "src/core/stream_ranker.rs");
+    for tok in ["is_dv_hybrid", "is_dv_only"] {
+        assert!(
+            ranker_src.contains(tok),
+            "src/core/stream_ranker.rs missing required DV token '{tok}'"
+        );
+    }
+
+    let ai_sub_src = read_prod_normalized(&root, "src/core/ai_subtitles.rs");
+    for tok in [
+        "pub fn normalize_openai_chat_completions_url(",
+        "split_cue_speaker_turns",
+        "ensure_speaker_dash_preserved",
+        "reassemble_speaker_turns",
+    ] {
+        assert!(
+            ai_sub_src.contains(tok),
+            "src/core/ai_subtitles.rs missing required v0.7.0 bugfix token '{tok}'"
+        );
+    }
+
+    let sub_src = read_prod_normalized(&root, "src/core/subtitles.rs");
+    assert!(
+        sub_src.contains("concat!(\"AetherPlayer/\", env!(\"CARGO_PKG_VERSION\"))"),
+        "src/core/subtitles.rs must sync User-Agent to CARGO_PKG_VERSION"
+    );
 }

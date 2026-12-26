@@ -8,19 +8,20 @@ use gpui::{
     Stateful, Window,
 };
 
-use crate::api::stremio::metahub_background_url;
+use crate::api::stremio::{metahub_background_url, metahub_poster_url, MetaSummary};
 use crate::app::{
     AetherApp, AiSubSource, FirstRunBootstrapState, PlayerSettingsPage, SleepTimerMode,
-    SubStudioTab, VideoZoomMode,
+    SubStudioTab, VideoZoomMode, XrayTab,
 };
+use crate::core::library::SceneBookmark;
 use crate::core::runtime_bootstrap::RuntimeComponent;
 use crate::core::stream_ranker::{RankedStream, Resolution, SpeedTier};
 use crate::core::subtitles::{active_skip_segment, SubtitleCandidate};
 use crate::core::translate::decode_html_entities;
-use crate::player::mpv_ffi::{chapter_at_time, MpvChapter, ScreenshotMode};
+use crate::player::mpv_ffi::{chapter_at_time, LivePlaybackTelemetry, MpvChapter, ScreenshotMode};
 use crate::player::{ShaderProfile, SubStylePreset};
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{format_runtime_tr, truncate_words};
+use crate::ui::{format_runtime_tr, icon_bookmark, sanitize_synopsis_source, truncate_words};
 
 // ============================================================================
 // TIMESTAMP & METADATA FORMATTING HELPERS
@@ -161,10 +162,34 @@ fn format_settings_audio_summary(base: String, night_mode: bool, audio_delay: f6
 
 fn format_seek_hover_label(
     chapters: &[MpvChapter],
+    bookmarks: &[SceneBookmark],
+    duration: f64,
     preview_secs: f64,
     force_hours: bool,
 ) -> (String, bool) {
     let ts = format_cinema_timestamp(preview_secs, force_hours);
+    if duration.is_finite() && duration > 0.0 && !bookmarks.is_empty() {
+        let tolerance = duration * 0.015;
+        let nearest = bookmarks
+            .iter()
+            .filter_map(|bm| {
+                let dist = (bm.position_sec - preview_secs).abs();
+                if dist.is_finite() && dist <= tolerance {
+                    Some((dist, bm))
+                } else {
+                    None
+                }
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b));
+        if let Some((_, bm)) = nearest {
+            let decoded = decode_html_entities(bm.label.trim());
+            let title = decoded.trim();
+            if !title.is_empty() {
+                return (format!("{ts} · {title}"), true);
+            }
+            return (format!("{ts} · Sahne İşareti"), true);
+        }
+    }
     if let Some((_, ch)) = chapter_at_time(chapters, preview_secs) {
         let decoded = decode_html_entities(ch.title.trim());
         let title = decoded.trim();
@@ -173,6 +198,85 @@ fn format_seek_hover_label(
         }
     }
     (ts, false)
+}
+
+fn format_telemetry_speed_bps(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return "0 KB/s".to_string();
+    }
+    if bps >= 1_000_000.0 {
+        format!("{:.1} MB/s", bps / 1_000_000.0)
+    } else {
+        format!("{:.0} KB/s", bps / 1_000.0)
+    }
+}
+
+fn format_telemetry_bitrate_bps(bps: f64) -> Option<String> {
+    if !bps.is_finite() || bps < 10_000.0 {
+        return None;
+    }
+    if bps >= 1_000_000.0 {
+        Some(format!("{:.1} Mbps", bps / 1_000_000.0))
+    } else {
+        Some(format!("{:.0} Kbps", bps / 1_000.0))
+    }
+}
+
+fn format_audio_channels_label(channels: u32) -> Option<String> {
+    match channels {
+        0 => None,
+        1 => Some("1.0".to_string()),
+        2 => Some("2.0".to_string()),
+        6 => Some("5.1".to_string()),
+        8 => Some("7.1".to_string()),
+        n => Some(format!("{n} kanal")),
+    }
+}
+
+fn format_telemetry_color_space(lt: &LivePlaybackTelemetry) -> String {
+    let prim = lt.video_primaries.trim();
+    let gamma = lt.video_gamma.trim();
+    match (prim.is_empty(), gamma.is_empty()) {
+        (false, false) => format!("{prim} / {gamma}"),
+        (false, true) => prim.to_string(),
+        (true, false) => gamma.to_string(),
+        (true, true) => "\u{2014}".to_string(),
+    }
+}
+
+fn icon_fast_forward(sz: Pixels, color: Rgba) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+
+            let mut t1 = PathBuilder::fill();
+            t1.move_to(pt(0.12, 0.22));
+            t1.line_to(pt(0.50, 0.50));
+            t1.line_to(pt(0.12, 0.78));
+            t1.close();
+            if let Ok(path) = t1.build() {
+                window.paint_path(path, color);
+            }
+
+            let mut t2 = PathBuilder::fill();
+            t2.move_to(pt(0.50, 0.22));
+            t2.line_to(pt(0.88, 0.50));
+            t2.line_to(pt(0.50, 0.78));
+            t2.close();
+            if let Ok(path) = t2.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(sz)
+    .h(sz)
+    .flex_shrink_0()
+    .into_any_element()
 }
 
 // ============================================================================
@@ -1468,13 +1572,28 @@ pub fn render_cinema_player(
         None
     };
 
-    // Suppress Skip Intro / Credits pill whenever the series Up-Next card is visible
+    // Netflix Post-Play Movie Recommendations check (end credits, final 25s, or EOF for movies)
+    let movie_post_play_candidates = if !pip_mode
+        && !any_popover_open
+        && !app.player_recovery_open
+        && !app.movie_post_play_dismissed
+        && up_next_info.is_none()
+        && app.is_in_movie_post_play_window(effective_time_pos, effective_duration)
+    {
+        app.movie_post_play_candidates()
+    } else {
+        Vec::new()
+    };
+    let show_movie_post_play = !movie_post_play_candidates.is_empty();
+
+    // Suppress Skip Intro / Credits pill whenever the series Up-Next or Movie Post-Play card is visible
     let active_skip = if !pip_mode
         && !app.playing_trailer
         && app.config.skip_intro_enabled
         && !any_popover_open
         && !app.player_recovery_open
         && up_next_info.is_none()
+        && !show_movie_post_play
     {
         active_skip_segment(&app.skip_segments, effective_time_pos).cloned()
     } else {
@@ -1490,7 +1609,9 @@ pub fn render_cinema_player(
 
     let show_ai_hud_pill =
         !pip_mode && app.sub_translating && !app.sub_studio_open && !app.player_recovery_open;
-    let sleep_pill_extra_offset = if up_next_info.is_some() {
+    let sleep_pill_extra_offset = if show_movie_post_play {
+        236.0_f32
+    } else if up_next_info.is_some() {
         178.0_f32
     } else if active_skip.is_some() {
         48.0_f32
@@ -1499,6 +1620,8 @@ pub fn render_cinema_player(
     };
     let ai_hud_extra_offset = if sleep_final_secs.is_some() {
         sleep_pill_extra_offset + 48.0
+    } else if show_movie_post_play {
+        236.0
     } else if up_next_info.is_some() {
         178.0
     } else if active_skip.is_some() {
@@ -1719,13 +1842,21 @@ pub fn render_cinema_player(
         .when(show_rebuffer_pill, |el| {
             el.child(render_rebuffer_pill(app, hud_visible, t, cx))
         })
-        // Layer 2b: Floating Top-Center OSD Capsule
+        // Layer 2b: Floating Top-Center Hold-for-2x Speed Pill (does NOT wake full HUD!)
+        .when(!pip_mode && app.hold_speed_active, |el| {
+            el.child(render_hold_speed_pill(hud_visible, t))
+        })
+        // Layer 2c: Floating Top-Center OSD Capsule (hidden while Hold-for-2x pill is active)
         .when_some(
             app.player_osd
                 .as_ref()
-                .filter(|_| !pip_mode && !app.player_recovery_open),
+                .filter(|_| !pip_mode && !app.player_recovery_open && !app.hold_speed_active),
             |el, msg| el.child(render_osd_capsule(msg, t)),
         )
+        // Layer 2d: Standalone Non-Blocking Ctrl+Shift+I Live Telemetry HUD (stays open during playback!)
+        .when(!pip_mode && app.telemetry_hud_open && !app.player_recovery_open, |el| {
+            el.child(render_telemetry_hud_overlay(app, hud_visible, t, cx))
+        })
         // Layer 3a: Prime Video X-Ray Overlay (Left frosted glass panel)
         .when(!pip_mode && app.xray_open, |el| {
             el.child(render_xray_overlay(app, t, cx))
@@ -1746,7 +1877,7 @@ pub fn render_cinema_player(
         .when(!pip_mode && app.sub_studio_open, |el| {
             el.child(render_subtitle_popover(app, t, cx))
         })
-        // Layer 3f: Skip Intro Pill (suppressed whenever Up-Next card is visible)
+        // Layer 3f: Skip Intro Pill (suppressed whenever Up-Next or Movie Post-Play card is visible)
         .when_some(active_skip, |el, seg| {
             el.child(render_skip_intro_pill(&seg, hud_visible, t, cx))
         })
@@ -1756,6 +1887,16 @@ pub fn render_cinema_player(
                 app,
                 &next_ep,
                 remaining,
+                hud_visible,
+                t,
+                cx,
+            ))
+        })
+        // Layer 3g1: Netflix Post-Play Movie Recommendations Card
+        .when(show_movie_post_play, |el| {
+            el.child(render_movie_post_play_card(
+                app,
+                &movie_post_play_candidates,
                 hud_visible,
                 t,
                 cx,
@@ -2000,8 +2141,11 @@ fn render_top_scrim(
             .unwrap_or_else(|| "AetherPlayer Cinema".to_string())
     };
 
-    // Single muted plain-text metadata subline: "S1 E1 · The End · 1080p · DV · HEVC · EAC3"
+    // Single muted plain-text metadata subline: "Çevrimdışı · S1 E1 · The End · 1080p · DV · HEVC · EAC3"
     let mut subline_parts: Vec<String> = Vec::new();
+    if app.now_playing_offline_id.is_some() {
+        subline_parts.push("Çevrimdışı".to_string());
+    }
     if let Some(ref ep) = app.now_playing_episode {
         subline_parts.push(format!("S{} E{}", ep.season, ep.episode));
         let ep_title = decode_html_entities(ep.title.trim());
@@ -3797,6 +3941,41 @@ fn render_recovery_overlay(
         .into_any_element()
 }
 
+fn render_hold_speed_pill(hud_visible: bool, t: &ThemeTokens) -> AnyElement {
+    let top_offset = if hud_visible { t.s(74.0) } else { t.s(26.0) };
+    div()
+        .id("cinema-hold-speed-pill")
+        .absolute()
+        .top(top_offset)
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .px(t.s(15.0))
+                .py(t.s(7.0))
+                .rounded_full()
+                .bg(rgba(0x111319eb))
+                .border_1()
+                .border_color(rgba(0xffffff21))
+                .shadow(t.modal_shadow())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(7.0))
+                .child(icon_fast_forward(t.s(12.5), rgb(0xf5f5f7)))
+                .child(
+                    div()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xf5f5f7))
+                        .child("2× Hızlı İleri"),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_osd_capsule(message: &str, t: &ThemeTokens) -> AnyElement {
     div()
         .absolute()
@@ -3830,12 +4009,257 @@ fn render_osd_capsule(message: &str, t: &ThemeTokens) -> AnyElement {
         .into_any_element()
 }
 
+/// Computes formatted live playback telemetry fields shared by X-Ray (`Akış Bilgisi`) and
+/// the standalone `Ctrl+Shift+I` non-blocking top-left overlay.
+struct FormattedTelemetrySnapshot {
+    resolution: String,
+    video_codec: String,
+    hw_decoder: String,
+    fps_line: String,
+    dropped_frames: i64,
+    color_space: String,
+    audio_line: String,
+    cache_line: String,
+    shader_line: String,
+    shader_chips: Vec<String>,
+    sub_line: String,
+}
+
+fn build_telemetry_snapshot(app: &AetherApp) -> FormattedTelemetrySnapshot {
+    let mpv = &app.mpv_state;
+    let lt = &app.live_telemetry;
+
+    let resolution = if mpv.width > 0 && mpv.height > 0 {
+        format!("{}x{}", mpv.width, mpv.height)
+    } else if let Some(ref f) = app.active_video_frame {
+        format!("{}x{}", f.width, f.height)
+    } else {
+        "Hazır".to_string()
+    };
+
+    let base_vcodec = friendly_video_codec(mpv.video_codec.as_deref())
+        .map(|c| {
+            if c == "LIBMPV" && app.demo_player_mode.is_some() {
+                "HEVC".to_string()
+            } else {
+                c
+            }
+        })
+        .unwrap_or_else(|| "\u{2014}".to_string());
+    let video_codec = match format_telemetry_bitrate_bps(lt.video_bitrate_bps) {
+        Some(br) => format!("{base_vcodec} · {br}"),
+        None => base_vcodec,
+    };
+
+    let vo_clean = if !mpv.vo_backend.trim().is_empty() {
+        mpv.vo_backend.clone()
+    } else if app.is_gpu_direct_surface() {
+        "gpu-next (d3d11)".to_string()
+    } else {
+        "libmpv (SW)".to_string()
+    };
+    let hwdec_clean = if !mpv.hwdec_active.trim().is_empty() && mpv.hwdec_active != "no" {
+        mpv.hwdec_active.clone()
+    } else if app.is_gpu_direct_surface() {
+        "d3d11va / auto".to_string()
+    } else {
+        "SW".to_string()
+    };
+    let hw_decoder = format!("{hwdec_clean} · {vo_clean}");
+
+    let vfps = if mpv.video_fps > 0.5 {
+        Some(mpv.video_fps)
+    } else if mpv.render_fps > 0.5 {
+        Some(mpv.render_fps)
+    } else {
+        None
+    };
+    let dfps = if lt.display_fps > 1.0 {
+        Some(lt.display_fps)
+    } else if mpv.render_fps > 0.5 && mpv.video_fps > 0.5 {
+        Some(mpv.render_fps)
+    } else {
+        None
+    };
+    let fps_line = match (vfps, dfps) {
+        (Some(v), Some(d)) => format!("{v:.2} / {d:.1} Hz"),
+        (Some(v), None) => format!("{v:.2} fps"),
+        (None, Some(d)) => format!("\u{2014} / {d:.1} Hz"),
+        (None, None) => "Hazır".to_string(),
+    };
+
+    let color_space = format_telemetry_color_space(lt);
+
+    let acodec_base = friendly_audio_codec(mpv.audio_codec.as_deref()).unwrap_or_else(|| {
+        if app.demo_player_mode.is_some() {
+            "EAC3".to_string()
+        } else {
+            "\u{2014}".to_string()
+        }
+    });
+    let mut audio_parts = vec![acodec_base];
+    if let Some(ch) = format_audio_channels_label(lt.audio_channels) {
+        audio_parts.push(ch);
+    }
+    if lt.audio_samplerate > 0 {
+        let khz = lt.audio_samplerate as f64 / 1000.0;
+        if khz.fract().abs() < 0.05 {
+            audio_parts.push(format!("{khz:.0} kHz"));
+        } else {
+            audio_parts.push(format!("{khz:.1} kHz"));
+        }
+    }
+    let audio_line = audio_parts.join(" · ");
+
+    let cache_line = if app.now_playing_offline_id.is_some() {
+        "Yerel Dosya (0ms)".to_string()
+    } else {
+        let dur_str = if lt.demuxer_cache_duration.is_finite() && lt.demuxer_cache_duration > 0.05 {
+            format!("{:.1} sn", lt.demuxer_cache_duration)
+        } else {
+            "0.0 sn".to_string()
+        };
+        let speed_str = format_telemetry_speed_bps(lt.cache_speed_bps);
+        format!("{dur_str} · {speed_str}")
+    };
+
+    let shader_line = format!(
+        "{} · {}",
+        mpv.shader_profile.label_tr(),
+        format_speed_label(mpv.speed)
+    );
+    let shader_chips: Vec<String> = mpv
+        .active_shader_names
+        .iter()
+        .map(|s| s.strip_suffix(".glsl").unwrap_or(s).to_string())
+        .collect();
+
+    let sub_src = active_subtitle_badge_label(app).unwrap_or_else(|| "Kapalı".to_string());
+    let delay_str = if mpv.sub_delay.is_finite() && mpv.sub_delay.abs() >= 0.005 {
+        format!("{:+.2}s", mpv.sub_delay)
+    } else {
+        "0.0s".to_string()
+    };
+    let sub_line = format!("{sub_src} ({delay_str})");
+
+    FormattedTelemetrySnapshot {
+        resolution,
+        video_codec,
+        hw_decoder,
+        fps_line,
+        dropped_frames: mpv.dropped_frames,
+        color_space,
+        audio_line,
+        cache_line,
+        shader_line,
+        shader_chips,
+        sub_line,
+    }
+}
+
+/// Standalone non-blocking top-left frosted `Akış & Codec Bilgisi` overlay (`Ctrl+Shift+I`).
+/// Stays pinned cleanly during playback even when the full Cinema HUD auto-hides.
+fn render_telemetry_hud_overlay(
+    app: &AetherApp,
+    hud_visible: bool,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let snap = build_telemetry_snapshot(app);
+    let top_offset = if hud_visible { t.s(86.0) } else { t.s(24.0) };
+    let left_offset = if app.xray_open { t.s(398.0) } else { t.s(24.0) };
+
+    div()
+        .id("cinema-telemetry-hud-overlay")
+        .absolute()
+        .left(left_offset)
+        .top(top_offset)
+        .w(t.s(302.0))
+        .max_w(gpui::relative(0.42))
+        .rounded(px(14.0))
+        .bg(rgba(0x0b0d12db))
+        .border_1()
+        .border_color(rgba(0xffffff1a))
+        .shadow(t.modal_shadow())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            div()
+                .px(t.s(13.0))
+                .py(t.s(9.0))
+                .border_b_1()
+                .border_color(rgba(0xffffff12))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(t.accent))
+                        .child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf5f5f7))
+                                .child("Akış & Codec Bilgisi"),
+                        ),
+                )
+                .child(
+                    cinema_icon_btn(
+                        "cinema-telemetry-hud-close",
+                        t.s(22.0),
+                        false,
+                        icon_close(t.s(10.5), rgba(0xf5f5f7a6)),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_telemetry_hud(cx);
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .px(t.s(13.0))
+                .py(t.s(9.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(telemetry_row("Çözünürlük", snap.resolution, t))
+                .child(telemetry_row("Video Codec", snap.video_codec, t))
+                .child(telemetry_row("HW / Motor", snap.hw_decoder, t))
+                .child(telemetry_row("Video / Ekran", snap.fps_line, t))
+                .child(telemetry_row(
+                    "Düşen Kare",
+                    snap.dropped_frames.to_string(),
+                    t,
+                ))
+                .child(telemetry_row("Renk / Gamma", snap.color_space, t))
+                .child(telemetry_row("Ses", snap.audio_line, t))
+                .child(telemetry_row("Önbellek / Hız", snap.cache_line, t))
+                .child(telemetry_row("Shader / Hız", snap.shader_line, t))
+                .child(telemetry_row("Altyazı", snap.sub_line, t)),
+        )
+        .into_any_element()
+}
+
 // ============================================================================
 // LAYER 3: ZERO-NESTED-BOX FROSTED GLASS DRAWERS & UNIFIED SETTINGS POPOVER
 // ============================================================================
 
-/// Prime Video X-Ray Overlay (`w: 356px`, `left: 24px, top: 84px`).
-/// ONE outer frosted glass container, borderless cast chips, hairline-divided flat telemetry.
+/// Prime Video X-Ray 2-Tab Overlay (`w: 364px`, `left: 24px, top: 84px`).
+/// Tab 1 (`Sahne & Trivia`): Cast, Director, Synopsis & top 4 spoiler-free Turkish IMDb Trivia.
+/// Tab 2 (`Akış Bilgisi`): Live codec, HW decoder, FPS, color space, cache, shader & pin-to-screen toggle.
 fn render_xray_overlay(
     app: &AetherApp,
     t: &ThemeTokens,
@@ -3846,7 +4270,6 @@ fn render_xray_overlay(
         .as_ref()
         .or(app.detail_meta.as_ref())
         .or(app.home_bundle.hero.as_ref());
-    let mpv = &app.mpv_state;
 
     let mut facts: Vec<String> = Vec::new();
     if let Some(m) = meta {
@@ -3879,62 +4302,12 @@ fn render_xray_overlay(
         })
         .unwrap_or_default();
 
-    let res_display = if mpv.width > 0 && mpv.height > 0 {
-        format!("{}x{}", mpv.width, mpv.height)
-    } else if let Some(ref f) = app.active_video_frame {
-        format!("{}x{}", f.width, f.height)
+    let active_tab = app.xray_tab;
+    let snap = if active_tab == XrayTab::StreamInfo {
+        Some(build_telemetry_snapshot(app))
     } else {
-        "Hazır".to_string()
+        None
     };
-    let vcodec_display = friendly_video_codec(mpv.video_codec.as_deref())
-        .map(|c| {
-            if c == "LIBMPV" && app.demo_player_mode.is_some() {
-                "HEVC".to_string()
-            } else {
-                c
-            }
-        })
-        .unwrap_or_else(|| "—".to_string());
-    let acodec_display = friendly_audio_codec(mpv.audio_codec.as_deref()).unwrap_or_else(|| {
-        if app.demo_player_mode.is_some() {
-            "EAC3 5.1".to_string()
-        } else {
-            "—".to_string()
-        }
-    });
-
-    let fps_str = if mpv.render_fps > 0.5 && mpv.video_fps > 0.5 {
-        format!(
-            "{:.1} / {:.1} fps · Düşen: {}",
-            mpv.render_fps, mpv.video_fps, mpv.dropped_frames
-        )
-    } else if mpv.render_fps > 0.5 {
-        format!("{:.1} fps · Düşen: {}", mpv.render_fps, mpv.dropped_frames)
-    } else if mpv.video_fps > 0.5 {
-        format!("{:.1} fps · Düşen: {}", mpv.video_fps, mpv.dropped_frames)
-    } else {
-        format!("Hazır · Düşen: {}", mpv.dropped_frames)
-    };
-
-    let vo_clean = if !mpv.vo_backend.trim().is_empty() {
-        mpv.vo_backend.clone()
-    } else if app.is_gpu_direct_surface() {
-        "gpu-next (d3d11)".to_string()
-    } else {
-        "vo=libmpv (SW)".to_string()
-    };
-    let hwdec_clean = if !mpv.hwdec_active.trim().is_empty() && mpv.hwdec_active != "no" {
-        mpv.hwdec_active.clone()
-    } else if app.is_gpu_direct_surface() {
-        "d3d11va / auto".to_string()
-    } else {
-        "SW".to_string()
-    };
-    let shader_chips: Vec<String> = mpv
-        .active_shader_names
-        .iter()
-        .map(|s| s.strip_suffix(".glsl").unwrap_or(s).to_string())
-        .collect();
 
     div()
         .id("cinema-xray-card")
@@ -3942,7 +4315,7 @@ fn render_xray_overlay(
         .left(t.s(24.0))
         .top(t.s(84.0))
         .max_h(t.s(620.0))
-        .w(t.s(356.0))
+        .w(t.s(364.0))
         .max_w(gpui::relative(0.42))
         .rounded(px(16.0))
         .bg(rgba(0x111319eb))
@@ -3965,9 +4338,9 @@ fn render_xray_overlay(
         .child(
             div()
                 .px(t.s(16.0))
-                .py(t.s(12.0))
+                .py(t.s(11.0))
                 .border_b_1()
-                .border_color(rgba(0xffffff12))
+                .border_color(rgba(0xffffff10))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -3989,7 +4362,7 @@ fn render_xray_overlay(
                             div()
                                 .text_size(t.s(11.5))
                                 .text_color(rgba(0xf5f5f788))
-                                .child("Sahne ve Yayın Bilgisi"),
+                                .child(active_tab.label_tr()),
                         ),
                 )
                 .child(
@@ -4005,7 +4378,56 @@ fn render_xray_overlay(
                     })),
                 ),
         )
-        // Scrollable Body
+        // 2 Quiet Borderless Underline Tabs (`Sahne & Trivia` | `Akış Bilgisi`)
+        .child(
+            div()
+                .px(t.s(16.0))
+                .border_b_1()
+                .border_color(rgba(0xffffff12))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(18.0))
+                .children(XrayTab::ALL.iter().map(|&tab| {
+                    let is_active = active_tab == tab;
+                    div()
+                        .id(SharedString::from(format!("cinema-xray-tab-{tab:?}")))
+                        .relative()
+                        .h(t.s(36.0))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(t.s(12.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            rgb(0xf5f5f7)
+                        } else {
+                            rgba(0xf5f5f785)
+                        })
+                        .hover(|s| s.text_color(rgb(0xffffff)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_xray_tab(tab, cx);
+                        }))
+                        .child(tab.label_tr())
+                        .when(is_active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xf5f5f7)),
+                            )
+                        })
+                })),
+        )
+        // Scrollable Body (Tab-switched)
         .child(
             div()
                 .id("cinema-xray-scroll")
@@ -4017,107 +4439,293 @@ fn render_xray_overlay(
                 .flex()
                 .flex_col()
                 .gap(t.s(13.0))
-                // Title + Episode + Facts
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
+                .when(active_tab == XrayTab::SceneTrivia, |body| {
+                    body
+                        // Title + Episode + Facts
                         .child(
                             div()
-                                .text_size(t.s(16.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf5f5f7))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
                                 .child(
-                                    meta.map(|m| decode_html_entities(&m.name))
-                                        .unwrap_or_else(|| "Aktif Oynatma".to_string()),
-                                ),
+                                    div()
+                                        .text_size(t.s(16.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf5f5f7))
+                                        .child(
+                                            meta.map(|m| decode_html_entities(&m.name))
+                                                .unwrap_or_else(|| "Aktif Oynatma".to_string()),
+                                        ),
+                                )
+                                .when_some(app.now_playing_episode.as_ref(), |el, ep| {
+                                    el.child(
+                                        div()
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgba(0xf5f5f7cc))
+                                            .child(format!(
+                                                "S{} E{} · {}",
+                                                ep.season,
+                                                ep.episode,
+                                                decode_html_entities(&ep.title)
+                                            )),
+                                    )
+                                })
+                                .when(!facts_line.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(t.s(11.5))
+                                            .text_color(rgba(0xf5f5f78c))
+                                            .child(facts_line.clone()),
+                                    )
+                                }),
                         )
-                        .when_some(app.now_playing_episode.as_ref(), |el, ep| {
+                        // Synopsis
+                        .when_some(
+                            app.now_playing_episode
+                                .as_ref()
+                                .and_then(|e| e.overview.as_ref())
+                                .or_else(|| meta.and_then(|m| m.description.as_ref())),
+                            |el, overview| {
+                                let cleaned = decode_html_entities(&app.display_text_tr(overview));
+                                el.child(
+                                    div()
+                                        .text_size(t.s(12.0))
+                                        .line_height(t.s(18.0))
+                                        .text_color(rgba(0xf5f5f7bf))
+                                        .child(truncate_words(&cleaned, 210)),
+                                )
+                            },
+                        )
+                        // Clickable Director trigger(s)
+                        .when(!directors.is_empty(), |el| {
+                            let dir_count = directors.len();
                             el.child(
                                 div()
-                                    .text_size(t.s(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(0xf5f5f7cc))
-                                    .child(format!(
-                                        "S{} E{} · {}",
-                                        ep.season,
-                                        ep.episode,
-                                        decode_html_entities(&ep.title)
-                                    )),
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(t.s(4.0))
+                                    .child(
+                                        div()
+                                            .mr(t.s(2.0))
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgba(0xf5f5f770))
+                                            .child("YÖNETMEN"),
+                                    )
+                                    .children(directors.iter().enumerate().map(|(idx, dir_name)| {
+                                        let click_name = dir_name.clone();
+                                        let label = if idx + 1 < dir_count {
+                                            format!("{dir_name},")
+                                        } else {
+                                            dir_name.clone()
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "cinema-xray-director-{idx}"
+                                            )))
+                                            .px(t.s(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgba(0xf5f5f7e6))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff1a)).text_color(rgb(0xffffff))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_person_drawer(click_name.clone(), cx);
+                                            }))
+                                            .child(label)
+                                    })),
                             )
                         })
-                        .when(!facts_line.is_empty(), |el| {
+                        // Clickable borderless cast chips
+                        .when_some(meta.filter(|m| !m.cast.is_empty()), |el, m| {
                             el.child(
                                 div()
-                                    .text_size(t.s(11.5))
-                                    .text_color(rgba(0xf5f5f78c))
-                                    .child(facts_line),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(t.s(7.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgba(0xf5f5f770))
+                                            .child("OYUNCULAR"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(t.s(5.0))
+                                            .children(m.cast.iter().take(8).enumerate().map(
+                                                |(idx, member)| {
+                                                    let member_name =
+                                                        decode_html_entities(&member.name);
+                                                    let click_name = member_name.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "cinema-xray-cast-{idx}"
+                                                        )))
+                                                        .px(t.s(8.5))
+                                                        .py(t.s(4.5))
+                                                        .rounded_full()
+                                                        .bg(rgba(0xffffff10))
+                                                        .text_color(rgba(0xf5f5f7e6))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(t.s(6.0))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(rgba(0xffffff22))
+                                                                .text_color(rgb(0xffffff))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_person_drawer(
+                                                                    click_name.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .w(t.s(18.0))
+                                                                .h(t.s(18.0))
+                                                                .rounded_full()
+                                                                .bg(rgba(0xffffff1a))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(t.s(8.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0xf5f5f7))
+                                                                .child(member.initials.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(t.s(11.0))
+                                                                .child(member_name),
+                                                        )
+                                                },
+                                            )),
+                                    ),
                             )
-                        }),
-                )
-                // Synopsis
-                .when_some(
-                    app.now_playing_episode
-                        .as_ref()
-                        .and_then(|e| e.overview.as_ref())
-                        .or_else(|| meta.and_then(|m| m.description.as_ref())),
-                    |el, overview| {
-                        let cleaned = decode_html_entities(&app.display_text_tr(overview));
-                        el.child(
+                        })
+                        // Hairline-divided Spoiler-Free Turkish IMDb Trivia section (top 4)
+                        .child(
                             div()
-                                .text_size(t.s(12.0))
-                                .line_height(t.s(18.0))
-                                .text_color(rgba(0xf5f5f7bf))
-                                .child(truncate_words(&cleaned, 210)),
-                        )
-                    },
-                )
-                // Clickable Director trigger(s) -> opens right-anchored Person Filmography sheet
-                .when(!directors.is_empty(), |el| {
-                    let dir_count = directors.len();
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(t.s(4.0))
-                            .child(
-                                div()
-                                    .mr(t.s(2.0))
-                                    .text_size(t.s(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgba(0xf5f5f770))
-                                    .child("YÖNETMEN"),
-                            )
-                            .children(directors.into_iter().enumerate().map(|(idx, dir_name)| {
-                                let click_name = dir_name.clone();
-                                let label = if idx + 1 < dir_count {
-                                    format!("{dir_name},")
+                                .pt(t.s(12.0))
+                                .border_t_1()
+                                .border_color(rgba(0xffffff12))
+                                .flex()
+                                .flex_col()
+                                .gap(t.s(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(t.s(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgba(0xf5f5f770))
+                                                .child("BİLİYOR MUYDUNUZ? · TRIVIA"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(10.0))
+                                                .text_color(rgba(0xf5f5f759))
+                                                .child("Spoylersiz"),
+                                        ),
+                                )
+                                .child(if app.active_imdb_trivia_loading
+                                    && app.active_imdb_trivia.is_none()
+                                {
+                                    div()
+                                        .py(px(4.0))
+                                        .text_size(t.s(11.5))
+                                        .text_color(rgba(0xf5f5f780))
+                                        .child("IMDb sahne arkası bilgileri yükleniyor...")
+                                        .into_any_element()
+                                } else if let Some(bundle) = app.active_imdb_trivia.as_ref() {
+                                    let items: Vec<String> = bundle
+                                        .trivia
+                                        .iter()
+                                        .take(4)
+                                        .map(|it| decode_html_entities(it.display_text(false)))
+                                        .filter(|s| !s.trim().is_empty())
+                                        .collect();
+                                    if items.is_empty() {
+                                        div()
+                                            .py(px(4.0))
+                                            .text_size(t.s(11.5))
+                                            .text_color(rgba(0xf5f5f778))
+                                            .child(
+                                                "Bu yapım için spoiler içermeyen trivia kaydı bulunamadı.",
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        let total_triv = items.len();
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .children(items.into_iter().enumerate().map(
+                                                |(idx, text)| {
+                                                    let is_last = idx + 1 == total_triv;
+                                                    div()
+                                                        .py(t.s(6.5))
+                                                        .when(!is_last, |row| {
+                                                            row.border_b_1()
+                                                                .border_color(rgba(0xffffff0d))
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_start()
+                                                        .gap(t.s(8.0))
+                                                        .child(
+                                                            div()
+                                                                .mt(t.s(6.0))
+                                                                .w(px(4.0))
+                                                                .h(px(4.0))
+                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .bg(t.accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(t.s(11.5))
+                                                                .line_height(t.s(17.0))
+                                                                .text_color(rgba(0xf5f5f7d4))
+                                                                .child(truncate_words(&text, 240)),
+                                                        )
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    }
                                 } else {
-                                    dir_name
-                                };
-                                div()
-                                    .id(SharedString::from(format!("cinema-xray-director-{idx}")))
-                                    .px(t.s(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .text_size(t.s(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(0xf5f5f7e6))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(0xffffff)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_person_drawer(click_name.clone(), cx);
-                                    }))
-                                    .child(label)
-                            })),
-                    )
+                                    div()
+                                        .py(px(4.0))
+                                        .text_size(t.s(11.5))
+                                        .text_color(rgba(0xf5f5f778))
+                                        .child("Sahne arkası bilgileri bu yapım için hazır değil.")
+                                        .into_any_element()
+                                }),
+                        )
                 })
-                // Clickable borderless cast chips (ZERO borders) -> opens Person Filmography sheet
-                .when_some(meta.filter(|m| !m.cast.is_empty()), |el, m| {
-                    el.child(
+                .when_some(snap, |body, snap| {
+                    let hud_pinned = app.telemetry_hud_open;
+                    body.child(
                         div()
                             .flex()
                             .flex_col()
@@ -4127,147 +4735,115 @@ fn render_xray_overlay(
                                     .text_size(t.s(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgba(0xf5f5f770))
-                                    .child("OYUNCULAR"),
+                                    .child("CANLI AKIŞ & CODEC TELEMETRİSİ"),
                             )
-                            .child(
+                            .child(telemetry_row("Çözünürlük", snap.resolution, t))
+                            .child(telemetry_row("Video Codec", snap.video_codec, t))
+                            .child(telemetry_row("Donanım Çözücü", snap.hw_decoder, t))
+                            .child(telemetry_row("Video / Ekran FPS", snap.fps_line, t))
+                            .child(telemetry_row(
+                                "Düşen Kare",
+                                snap.dropped_frames.to_string(),
+                                t,
+                            ))
+                            .child(telemetry_row("Renk / Gamma", snap.color_space, t))
+                            .child(telemetry_row("Ses", snap.audio_line, t))
+                            .child(telemetry_row("Önbellek / Hız", snap.cache_line, t))
+                            .child(telemetry_row("Shader / Hız", snap.shader_line, t))
+                            .child(telemetry_row("Altyazı / Gecikme", snap.sub_line, t))
+                            .child(if snap.shader_chips.is_empty() {
+                                telemetry_row("Aktif GLSL", "Yok (Doğal)".to_string(), t)
+                            } else {
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(t.s(5.0))
-                                    .children(m.cast.iter().take(8).enumerate().map(
-                                        |(idx, member)| {
-                                            let member_name = decode_html_entities(&member.name);
-                                            let click_name = member_name.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "cinema-xray-cast-{idx}"
-                                                )))
-                                                .px(t.s(8.5))
-                                                .py(t.s(4.5))
-                                                .rounded_full()
-                                                .bg(rgba(0xffffff10))
-                                                .text_color(rgba(0xf5f5f7e6))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(t.s(6.0))
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(rgba(0xffffff22))
-                                                        .text_color(rgb(0xffffff))
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_person_drawer(
-                                                        click_name.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .w(t.s(18.0))
-                                                        .h(t.s(18.0))
-                                                        .rounded_full()
-                                                        .bg(rgba(0xffffff1a))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(t.s(8.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0xf5f5f7))
-                                                        .child(member.initials.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(11.0))
-                                                        .child(member_name),
-                                                )
-                                        },
-                                    )),
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .pt(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .text_color(rgba(0xf5f5f780))
+                                            .child("Aktif GLSL"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(5.0))
+                                            .children(snap.shader_chips.into_iter().map(|chip| {
+                                                div()
+                                                    .px(t.s(7.5))
+                                                    .py(px(2.5))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgba(0xffffff12))
+                                                    .text_size(t.s(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgba(0xf5f5f7e6))
+                                                    .child(chip)
+                                            })),
+                                    )
+                                    .into_any_element()
+                            })
+                            // Pin-to-screen toggle CTA (`Ekrana Sabitle (Ctrl+Shift+I)`)
+                            .child(
+                                div()
+                                    .pt(t.s(10.0))
+                                    .mt(t.s(4.0))
+                                    .border_t_1()
+                                    .border_color(rgba(0xffffff12))
+                                    .child(
+                                        div()
+                                            .id("cinema-xray-pin-telemetry-btn")
+                                            .w_full()
+                                            .h(t.s(36.0))
+                                            .px(t.s(12.0))
+                                            .rounded(px(9.0))
+                                            .bg(if hud_pinned {
+                                                rgb(0xf5f5f7)
+                                            } else {
+                                                rgba(0xffffff14)
+                                            })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(t.s(7.0))
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if hud_pinned {
+                                                rgb(0x09090c)
+                                            } else {
+                                                rgb(0xf5f5f7)
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if hud_pinned {
+                                                    s.bg(rgb(0xffffff))
+                                                } else {
+                                                    s.bg(rgba(0xffffff24))
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_telemetry_hud(cx);
+                                            }))
+                                            .child(icon_pin(
+                                                t.s(13.0),
+                                                if hud_pinned {
+                                                    rgb(0x09090c)
+                                                } else {
+                                                    rgb(0xf5f5f7)
+                                                },
+                                            ))
+                                            .child(if hud_pinned {
+                                                "Ekrandan Kaldır (Ctrl+Shift+I)"
+                                            } else {
+                                                "Ekrana Sabitle (Ctrl+Shift+I)"
+                                            }),
+                                    ),
                             ),
                     )
-                })
-                // Flat hairline-divided telemetry section (ZERO nested card box!)
-                .child(
-                    div()
-                        .pt(t.s(12.0))
-                        .border_t_1()
-                        .border_color(rgba(0xffffff12))
-                        .flex()
-                        .flex_col()
-                        .gap(t.s(6.0))
-                        .child(
-                            div()
-                                .text_size(t.s(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgba(0xf5f5f770))
-                                .child("CANLI GPU & YAYIN TELEMETRİSİ"),
-                        )
-                        .child(telemetry_row("Çözünürlük", res_display, t))
-                        .child(telemetry_row(
-                            "Video / Ses",
-                            format!("{vcodec_display} · {acodec_display}"),
-                            t,
-                        ))
-                        .child(telemetry_row("Canlı FPS", fps_str, t))
-                        .child(telemetry_row(
-                            "GPU Motoru",
-                            format!("{vo_clean} · {hwdec_clean}"),
-                            t,
-                        ))
-                        .child(telemetry_row(
-                            "Shader / Hız",
-                            format!(
-                                "{} · {}",
-                                mpv.shader_profile.label_tr(),
-                                format_speed_label(mpv.speed)
-                            ),
-                            t,
-                        ))
-                        .child(telemetry_row(
-                            "Pencere",
-                            if app.always_on_top {
-                                "Üstte".to_string()
-                            } else {
-                                "Normal".to_string()
-                            },
-                            t,
-                        ))
-                        .child(if shader_chips.is_empty() {
-                            telemetry_row("Aktif GLSL", "Yok (Doğal)".to_string(), t)
-                        } else {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .pt(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(t.s(11.0))
-                                        .text_color(rgba(0xf5f5f780))
-                                        .child("Aktif GLSL"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(5.0))
-                                        .children(shader_chips.into_iter().map(|chip| {
-                                            div()
-                                                .px(t.s(7.5))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .bg(rgba(0xffffff12))
-                                                .text_size(t.s(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgba(0xf5f5f7e6))
-                                                .child(chip)
-                                        })),
-                                )
-                                .into_any_element()
-                        }),
-                ),
+                }),
         )
         .into_any_element()
 }
@@ -5181,9 +5757,15 @@ fn render_settings_display_page(
 ) -> AnyElement {
     let mpv = &app.mpv_state;
     let has_chapters = !mpv.chapters.is_empty();
+    let bookmarks = app.current_video_bookmarks();
     let (_, effective_duration) = effective_cinema_timeline(app);
     let max_chapter_time = mpv.chapters.iter().map(|c| c.time).fold(0.0_f64, f64::max);
-    let chapter_force_hours = effective_duration >= 3600.0 || max_chapter_time >= 3600.0;
+    let max_bm_time = bookmarks
+        .iter()
+        .map(|b| b.position_sec)
+        .fold(0.0_f64, f64::max);
+    let chapter_force_hours =
+        effective_duration >= 3600.0 || max_chapter_time >= 3600.0 || max_bm_time >= 3600.0;
 
     div()
         .flex()
@@ -5295,6 +5877,71 @@ fn render_settings_display_page(
                         }),
                 ),
         )
+        // Clean flat Standalone Live Telemetry HUD toggle row (`Ctrl+Shift+I`)
+        .child(
+            div()
+                .id("cinema-settings-telemetry-hud-toggle")
+                .h(t.s(42.0))
+                .px(t.s(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(8.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff12)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_telemetry_hud(cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(7.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(t.s(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf5f5f7))
+                                .truncate()
+                                .child("Akış & Codec Bilgisi"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(t.s(10.0))
+                                .text_color(rgba(0xf5f5f766))
+                                .child("Ctrl+Shift+I"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(6.0))
+                        .child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .text_color(if app.telemetry_hud_open {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgba(0xf5f5f778)
+                                })
+                                .child(if app.telemetry_hud_open {
+                                    "Aktif"
+                                } else {
+                                    "Kapalı"
+                                }),
+                        )
+                        .when(app.telemetry_hud_open, |row| {
+                            row.child(icon_check(t.s(13.0), rgb(0xffffff)))
+                        }),
+                ),
+        )
         // Clean flat Screenshot action row
         .child(
             div()
@@ -5326,6 +5973,163 @@ fn render_settings_display_page(
                         .child("F12"),
                 ),
         )
+        // Hairline-divided Scene Bookmarks section (`B` / `Shift+B`)
+        .when(!app.playing_trailer, |el| {
+            el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                .child(
+                    div()
+                        .px(t.s(14.0))
+                        .pt(t.s(9.0))
+                        .pb(t.s(5.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon_bookmark(t.s(12.5), rgba(0xf59e0bf0)))
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgba(0xf5f5f799))
+                                        .child("Sahne İşaretleri"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cinema-bookmarks-add-btn")
+                                .px(t.s(8.0))
+                                .py(px(3.5))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xffffff12))
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf5f5f7))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff22)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_current_scene_bookmark(cx);
+                                }))
+                                .child("+ Şu Anı İşaretle (B)"),
+                        ),
+                )
+                .child(if bookmarks.is_empty() {
+                    div()
+                        .px(t.s(14.0))
+                        .pb(t.s(9.0))
+                        .text_size(t.s(11.0))
+                        .text_color(rgba(0xf5f5f76e))
+                        .child("Favori sahnelerini işaretlemek için B tuşuna bas.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("cinema-bookmarks-list")
+                        .max_h(t.s(164.0))
+                        .overflow_y_scroll()
+                        .pb(t.s(4.0))
+                        .flex()
+                        .flex_col()
+                        .children(bookmarks.iter().enumerate().map(|(idx, bm)| {
+                            let ts = format_cinema_timestamp(bm.position_sec, chapter_force_hours);
+                            let decoded_lbl = decode_html_entities(bm.label.trim());
+                            let label = if decoded_lbl.trim().is_empty() {
+                                format!("Sahne · {ts}")
+                            } else {
+                                decoded_lbl.trim().to_string()
+                            };
+                            let seek_pos = bm.position_sec;
+                            let seek_lbl = label.clone();
+                            let seek_ts = ts.clone();
+                            let del_id = bm.id.clone();
+
+                            div()
+                                .id(SharedString::from(format!("cinema-bm-row-{idx}-{}", bm.id)))
+                                .group("bm-row")
+                                .min_h(t.s(34.0))
+                                .px(t.s(14.0))
+                                .py(t.s(5.5))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(8.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff16)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mpv_seek_abs(seek_pos, cx);
+                                    this.show_player_osd(format!("{seek_lbl} · {seek_ts}"), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(3.0))
+                                                .h(px(10.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(rgba(0xf59e0bf0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgba(0xf5f5f799))
+                                                .child(ts),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(t.s(12.0))
+                                                .text_color(rgba(0xf5f5f7e6))
+                                                .child(label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "cinema-bm-del-{idx}-{}",
+                                            bm.id
+                                        )))
+                                        .w(t.s(22.0))
+                                        .h(t.s(22.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.0)
+                                        .group_hover("bm-row", |s| s.opacity(1.0))
+                                        .hover(|s| s.bg(rgba(0xffffff24)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_current_scene_bookmark(&del_id, cx);
+                                        }))
+                                        .child(icon_close(t.s(10.0), rgba(0xf5f5f7bf))),
+                                )
+                        }))
+                        .into_any_element()
+                })
+        })
         // Hairline-divided Chapters section (ONLY when chapters exist -> zero footprint otherwise)
         .when(has_chapters, |el| {
             el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
@@ -6062,8 +6866,90 @@ fn render_sources_popover(
                         ),
                 ),
         )
+                // Offline Active Source Indicator Strip (when playing from local offline downloads)
+                .when(app.now_playing_offline_id.is_some(), |drawer| {
+                    let mpv = &app.mpv_state;
+                    let mut offline_specs: Vec<String> = Vec::new();
+                    if let Some(res) = resolution_tag(mpv.width, mpv.height) {
+                        offline_specs.push(res);
+                    }
+                    if let Some(vc) = friendly_video_codec(mpv.video_codec.as_deref()) {
+                        if vc != "LIBMPV" {
+                            offline_specs.push(vc);
+                        }
+                    }
+                    if let Some(ac) = friendly_audio_codec(mpv.audio_codec.as_deref()) {
+                        offline_specs.push(ac);
+                    }
+                    let offline_headline = if offline_specs.is_empty() {
+                        "Yerel Çevrimdışı Dosya".to_string()
+                    } else {
+                        format!("Yerel Çevrimdışı Dosya · {}", offline_specs.join(" · "))
+                    };
+
+                    drawer.child(
+                        div()
+                            .px(t.s(16.0))
+                            .py(t.s(9.0))
+                            .bg(rgba(0xffffff08))
+                            .border_b_1()
+                            .border_color(rgba(0xffffff12))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(t.s(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(t.status_ok),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgba(0xf5f5f780))
+                                                    .child("AKTİF KAYNAK"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xf5f5f7))
+                                            .child("Çevrimdışı"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.s(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xf5f5f7e6))
+                                    .truncate()
+                                    .child(offline_headline),
+                            ),
+                    )
+                })
                 // Active Stream Indicator Strip (hairline-separated, shows SpeedTier + dot)
-                .when_some(app.now_playing_stream.as_ref(), |drawer, active| {
+                .when_some(
+                    app.now_playing_stream
+                        .as_ref()
+                        .filter(|_| app.now_playing_offline_id.is_none()),
+                    |drawer, active| {
                     let (active_headline, active_speed, active_tail) =
                         format_ranked_stream_row_parts(active);
                     let active_dot = speed_tier_dot_color(active.meta.speed_tier, t);
@@ -6179,7 +7065,9 @@ fn render_sources_popover(
                                     .py(t.s(18.0))
                                     .text_size(t.s(12.0))
                                     .text_color(rgba(0xf5f5f780))
-                                    .child(if app.streams_loading {
+                                    .child(if app.now_playing_offline_id.is_some() {
+                                        "Yerel Çevrimdışı Dosya üzerinden oynatılıyor."
+                                    } else if app.streams_loading {
                                         "Kaynaklar taranıyor..."
                                     } else {
                                         "Bu içerik için listelenen kaynak bulunamadı."
@@ -6355,12 +7243,20 @@ fn render_sources_popover(
 /// 2-column keyboard shortcut rows displayed inside the `?` cheat-sheet overlay,
 /// accurately reflecting the bindings in `src/app.rs` (`S` = Altyazı Stüdyosu,
 /// `G / H` = Altyazı gecikmesi, `Shift + G` = GPU Shader, `Shift + D` = Gece modu ses,
+/// `B / Shift+B` = Sahne İşaretleri, `Ctrl+Shift+I` = Akış Bilgisi, Hold = 2× Hızlı İleri,
 /// `F12 / Ctrl+Shift+S` = Ekran görüntüsü, `PgUp / PgDn` = Önceki / sonraki sahne).
 const CINEMA_SHORTCUT_ROWS: &[((&str, &str), (&str, &str))] = &[
     (("Space", "Oynat / Duraklat"), ("← / →", "±10 saniye")),
-    (("Shift + ← / →", "±30 saniye"), ("0 – 9", "%0 – %90 konuma atla")),
     (
+        ("Basılı Tut (Fare / Space)", "2× Hızlı İleri"),
+        ("Shift + ← / →", "±30 saniye"),
+    ),
+    (
+        ("0 – 9", "%0 – %90 konuma atla"),
         ("R", "Ne Dedi? (-10 sn + Altyazı)"),
+    ),
+    (
+        ("B / Shift+B", "Sahne İşareti Ekle / Sonraki"),
         ("Shift+N / Shift+P", "Sonraki / Önceki Bölüm"),
     ),
     (("PgUp / PgDn", "Önceki / sonraki sahne"), ("P", "Mini Oynatıcı (PiP)")),
@@ -6374,9 +7270,10 @@ const CINEMA_SHORTCUT_ROWS: &[((&str, &str), (&str, &str))] = &[
     ),
     (("E", "Bölümler listesi"), ("Q", "Kaynak değiştirici")),
     (("F12 / Ctrl+Shift+S", "Ekran görüntüsü"), ("Shift + F12", "Altyazılı görüntü")),
+    (("X", "X-Ray bilgi paneli"), ("Ctrl+Shift+I", "Akış Bilgisi")),
     (("F", "Tam ekran"), ("T", "Her zaman üstte")),
-    (("X", "X-Ray bilgi paneli"), ("?", "Kısayolları aç / kapat")),
-    (("Esc", "Paneli / oynatıcıyı kapat"), ("Çift Tık", "Tam ekran")),
+    (("?", "Kısayolları aç / kapat"), ("Esc", "Paneli / oynatıcıyı kapat")),
+    (("Çift Tık", "Tam ekran"), ("Sürükle-Bırak", "Yerel altyazı (.srt / .vtt)")),
 ];
 
 /// Compact centered frosted keyboard shortcuts overlay (`w: 556px`, `app.player_shortcuts_open`).
@@ -6480,6 +7377,9 @@ fn render_shortcuts_overlay(t: &ThemeTokens, cx: &mut Context<AetherApp>) -> Any
                 // Flat 2-column typographic table with horizontal hairlines (ZERO row borders)
                 .child(
                     div()
+                        .id("cinema-shortcuts-body")
+                        .max_h(t.s(540.0))
+                        .overflow_y_scroll()
                         .px(t.s(18.0))
                         .py(t.s(6.0))
                         .flex()
@@ -8802,6 +9702,313 @@ fn render_up_next_card(
         .into_any_element()
 }
 
+/// Netflix-style Post-Play Movie Recommendations Card (`w: 388px`, bottom-right frosted glass).
+/// Shows the selected similar movie (`64×96` poster, title, IMDb, year/runtime, 2-line TR synopsis),
+/// optional #2 quick-swap chip calling `select_movie_post_play_index`, and `İptal` / `İncele` / `Hemen İzle`.
+fn render_movie_post_play_card(
+    app: &AetherApp,
+    candidates: &[MetaSummary],
+    hud_visible: bool,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let bottom_offset = if hud_visible { t.s(104.0) } else { t.s(36.0) };
+    let selected_idx = app
+        .movie_post_play_index
+        .min(candidates.len().saturating_sub(1));
+    let chosen = &candidates[selected_idx];
+
+    let title = decode_html_entities(chosen.name.trim());
+    let poster_url = chosen
+        .poster
+        .clone()
+        .or_else(|| metahub_poster_url(&chosen.id));
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(ref imdb) = chosen.imdb_rating {
+        let trimmed = imdb.trim();
+        if !trimmed.is_empty() {
+            meta_parts.push(format!("IMDb {trimmed}"));
+        }
+    }
+    if let Some(ref y) = chosen.release_info {
+        let short_y: String = y.trim().chars().take(4).collect();
+        if !short_y.is_empty() {
+            meta_parts.push(short_y);
+        }
+    }
+    if let Some(ref rt) = chosen.runtime {
+        let formatted = format_runtime_tr(rt);
+        if !formatted.is_empty() {
+            meta_parts.push(formatted);
+        }
+    }
+    let facts_line = meta_parts.join(" · ");
+
+    let synopsis = chosen
+        .description
+        .as_deref()
+        .map(sanitize_synopsis_source)
+        .filter(|s| !s.is_empty())
+        .map(|raw| truncate_words(&app.display_text_tr(&raw), 118));
+
+    let alt_candidate = if candidates.len() > 1 {
+        let alt_idx = (selected_idx + 1) % candidates.len();
+        let alt_title = truncate_words(&decode_html_entities(candidates[alt_idx].name.trim()), 26);
+        Some((alt_idx, alt_title))
+    } else {
+        None
+    };
+
+    let detail_mt = chosen.media_type.clone();
+    let detail_id = chosen.id.clone();
+
+    div()
+        .id("cinema-movie-post-play-card")
+        .absolute()
+        .right(t.s(26.0))
+        .bottom(bottom_offset)
+        .w(t.s(388.0))
+        .max_w(gpui::relative(0.92))
+        .p(t.s(15.0))
+        .rounded(px(16.0))
+        .bg(rgba(0x111319f0))
+        .border_1()
+        .border_color(rgba(0xffffff1a))
+        .shadow(t.modal_shadow())
+        .flex()
+        .flex_col()
+        .gap(t.s(11.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        // Eyebrow header + close button
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(t.accent))
+                        .child(
+                            div()
+                                .text_size(t.s(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(0xf5f5f799))
+                                .child("SIRADAKİ ÖNERİ"),
+                        ),
+                )
+                .child(
+                    cinema_icon_btn(
+                        "cinema-post-play-close-x",
+                        t.s(22.0),
+                        false,
+                        icon_close(t.s(10.5), rgba(0xf5f5f78c)),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismiss_movie_post_play(cx);
+                    })),
+                ),
+        )
+        // 64x96 poster + title + IMDb/year/runtime + 2-line TR synopsis
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .w(t.s(64.0))
+                        .h(t.s(96.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .bg(rgb(0x181b24))
+                        .border_1()
+                        .border_color(rgba(0xffffff14))
+                        .when_some(poster_url, |el, url| {
+                            el.child(
+                                img(url)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .with_loading(|| {
+                                        div().size_full().bg(rgb(0x181b24)).into_any_element()
+                                    })
+                                    .with_fallback(|| {
+                                        div().size_full().bg(rgb(0x181b24)).into_any_element()
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(t.s(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf5f5f7))
+                                .truncate()
+                                .child(title),
+                        )
+                        .when(!facts_line.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(t.s(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xf5f5f799))
+                                    .truncate()
+                                    .child(facts_line),
+                            )
+                        })
+                        .when_some(synopsis, |col, syn| {
+                            col.child(
+                                div()
+                                    .pt(px(2.0))
+                                    .text_size(t.s(11.5))
+                                    .line_height(t.s(16.5))
+                                    .text_color(rgba(0xf5f5f7bf))
+                                    .line_clamp(2)
+                                    .child(syn),
+                            )
+                        }),
+                ),
+        )
+        // Optional #2 quick-swap chip row
+        .when_some(alt_candidate, |card, (alt_idx, alt_title)| {
+            card.child(
+                div()
+                    .pt(t.s(8.0))
+                    .border_t_1()
+                    .border_color(rgba(0xffffff10))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .text_size(t.s(10.5))
+                            .text_color(rgba(0xf5f5f778))
+                            .child("Alternatif"),
+                    )
+                    .child(
+                        div()
+                            .id("cinema-post-play-swap-chip")
+                            .max_w(t.s(264.0))
+                            .px(t.s(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(rgba(0xffffff10))
+                            .border_1()
+                            .border_color(rgba(0xffffff18))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xffffff1f)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_movie_post_play_index(alt_idx, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.s(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xf5f5f7e0))
+                                    .child(alt_title),
+                            )
+                            .child(icon_chevron_right(t.s(10.5), rgba(0xf5f5f799))),
+                    ),
+            )
+        })
+        // Actions: İptal, İncele, Hemen İzle
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(t.s(7.0))
+                .child(
+                    div()
+                        .id("cinema-post-play-dismiss")
+                        .px(t.s(12.0))
+                        .py(t.s(6.5))
+                        .rounded_full()
+                        .bg(rgba(0x00000000))
+                        .text_color(rgba(0xf5f5f7a6))
+                        .text_size(t.s(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_movie_post_play(cx);
+                        }))
+                        .child("İptal"),
+                )
+                .child(
+                    div()
+                        .id("cinema-post-play-detail")
+                        .px(t.s(13.0))
+                        .py(t.s(6.5))
+                        .rounded_full()
+                        .bg(rgba(0xffffff14))
+                        .text_color(rgba(0xf5f5f7e6))
+                        .text_size(t.s(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff24)).text_color(rgb(0xffffff)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dismiss_movie_post_play(cx);
+                            this.exit_player_to_previous(Some(window), true, cx);
+                            this.open_detail(detail_mt.clone(), detail_id.clone(), cx);
+                        }))
+                        .child("İncele"),
+                )
+                .child(
+                    div()
+                        .id("cinema-post-play-watch-now")
+                        .px(t.s(14.5))
+                        .py(t.s(6.5))
+                        .rounded_full()
+                        .bg(rgb(0xf5f5f7))
+                        .text_color(rgb(0x09090c))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(6.0))
+                        .text_size(t.s(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0xffffff)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.play_movie_post_play_candidate(selected_idx, cx);
+                        }))
+                        .child(icon_play(t.s(10.5), rgb(0x09090c)))
+                        .child("Hemen İzle"),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Non-intrusive bottom-right final-15s Sleep Timer pill (`Uyku zamanlayıcısı · {s} sn` + `+15 dk` + `İptal`).
 fn render_sleep_timer_pill(
     remaining_secs: u64,
@@ -9038,6 +10245,23 @@ fn render_bottom_cinema_bar(
         Vec::new()
     };
 
+    let bookmarks = app.current_video_bookmarks();
+    let bookmark_ratios: Vec<f32> = if duration > 0.0 && !bookmarks.is_empty() {
+        bookmarks
+            .iter()
+            .filter_map(|bm| {
+                let r = bm.position_sec / duration;
+                if r.is_finite() && (0.0..=1.0).contains(&r) {
+                    Some(r as f32)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let scrub_active = app.seek_hover_ratio.is_some() || app.dragging_seek;
     let track_h: f32 = if scrub_active { 6.0 } else { 3.0 };
     let thumb_sz: f32 = if app.dragging_seek { 14.0 } else { 12.0 };
@@ -9209,6 +10433,18 @@ fn render_bottom_cinema_bar(
                                         .bg(rgba(0x00000099))
                                 })),
                         )
+                        // Subtle 3x8px amber/accent scene bookmark markers along the seek bar
+                        .children(bookmark_ratios.into_iter().map(|r| {
+                            div()
+                                .absolute()
+                                .left(gpui::relative(r))
+                                .ml(px(-1.5))
+                                .top(px((track_hit_h - 8.0) * 0.5))
+                                .w(px(3.0))
+                                .h(px(8.0))
+                                .rounded(px(1.5))
+                                .bg(rgba(0xf59e0bf2))
+                        }))
                         // Scrubber thumb: HIDDEN at rest, crisp 12px white circle (14px dragging) ONLY on hover/drag
                         .when(scrub_active, |el| {
                             el.child(
@@ -9224,13 +10460,18 @@ fn render_bottom_cinema_bar(
                                     .shadow(t.card_shadow()),
                             )
                         })
-                        // Hover / Drag borderless timestamp + chapter title capsule floating above cursor
+                        // Hover / Drag borderless timestamp + bookmark/chapter title capsule floating above cursor
                         .when_some(
                             hover_ratio_for_tooltip.filter(|_| duration > 0.0),
                             |el, hr| {
                                 let preview_secs = hr.clamp(0.0, 1.0) * duration;
-                                let (preview_lbl, has_chapter_title) =
-                                    format_seek_hover_label(&mpv.chapters, preview_secs, force_hours);
+                                let (preview_lbl, has_chapter_title) = format_seek_hover_label(
+                                    &mpv.chapters,
+                                    &bookmarks,
+                                    duration,
+                                    preview_secs,
+                                    force_hours,
+                                );
                                 let clamped_pos = if has_chapter_title {
                                     hr.clamp(0.08, 0.92) as f32
                                 } else {
@@ -9640,7 +10881,7 @@ mod tests {
 
     #[test]
     fn shortcuts_cheat_sheet_covers_all_pro_controls() {
-        assert_eq!(CINEMA_SHORTCUT_ROWS.len(), 14);
+        assert_eq!(CINEMA_SHORTCUT_ROWS.len(), 16);
         let keys: Vec<&str> = CINEMA_SHORTCUT_ROWS
             .iter()
             .flat_map(|&((lk, _), (rk, _))| [lk, rk])
@@ -9651,6 +10892,9 @@ mod tests {
             .collect();
         for expected in [
             "Space",
+            "Basılı Tut (Fare / Space)",
+            "B / Shift+B",
+            "Ctrl+Shift+I",
             "E",
             "Q",
             "P",
@@ -9682,6 +10926,9 @@ mod tests {
             "Ne Dedi? (-10 sn + Altyazı)",
             "En-Boy / Yakınlaştırma (5 mod)",
             "Sonraki / Önceki Bölüm",
+            "Sahne İşareti Ekle / Sonraki",
+            "Akış Bilgisi",
+            "2× Hızlı İleri",
         ] {
             assert!(
                 descs.contains(&expected_desc),
@@ -9781,16 +11028,59 @@ mod tests {
         ];
 
         assert_eq!(
-            format_seek_hover_label(&[], 125.0, false),
+            format_seek_hover_label(&[], &[], 3600.0, 125.0, false),
             ("02:05".to_string(), false)
         );
         assert_eq!(
-            format_seek_hover_label(&chapters, 430.0, false),
+            format_seek_hover_label(&chapters, &[], 3600.0, 430.0, false),
             ("07:10 · Sığınak & Düğün".to_string(), true)
         );
         assert_eq!(
-            format_seek_hover_label(&chapters, 950.0, true),
+            format_seek_hover_label(&chapters, &[], 3600.0, 950.0, true),
             ("00:15:50".to_string(), false)
+        );
+
+        let bookmarks = vec![SceneBookmark {
+            id: "bm-1".to_string(),
+            season: None,
+            episode: None,
+            position_sec: 1000.0,
+            label: "Çöl &amp; Solucan".to_string(),
+            created_at: chrono::Utc::now(),
+        }];
+        // Within +-1.5% of 2000s (+-30s) -> shows bookmark label over chapter
+        assert_eq!(
+            format_seek_hover_label(&chapters, &bookmarks, 2000.0, 1020.0, false),
+            ("17:00 · Çöl & Solucan".to_string(), true)
+        );
+        // Outside +-1.5% (1050s -> 50s away > 30s) -> falls back to chapter / bare timestamp
+        assert_eq!(
+            format_seek_hover_label(&chapters, &bookmarks, 2000.0, 1050.0, false),
+            ("17:30".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn telemetry_formatters_render_speeds_bitrates_and_color_cleanly() {
+        assert_eq!(format_telemetry_speed_bps(0.0), "0 KB/s");
+        assert_eq!(format_telemetry_speed_bps(420_000.0), "420 KB/s");
+        assert_eq!(format_telemetry_speed_bps(12_400_000.0), "12.4 MB/s");
+        assert_eq!(format_telemetry_bitrate_bps(500.0), None);
+        assert_eq!(
+            format_telemetry_bitrate_bps(14_200_000.0).as_deref(),
+            Some("14.2 Mbps")
+        );
+        assert_eq!(format_audio_channels_label(6).as_deref(), Some("5.1"));
+        assert_eq!(format_audio_channels_label(2).as_deref(), Some("2.0"));
+        let lt = LivePlaybackTelemetry {
+            video_primaries: "bt.2020".to_string(),
+            video_gamma: "pq".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(format_telemetry_color_space(&lt), "bt.2020 / pq");
+        assert_eq!(
+            format_telemetry_color_space(&LivePlaybackTelemetry::default()),
+            "\u{2014}"
         );
     }
 

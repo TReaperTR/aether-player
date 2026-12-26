@@ -117,19 +117,38 @@ pub fn catalog_cache_path() -> PathBuf {
     app_data_dir().join("catalog_cache.json")
 }
 
-/// Returns Metahub poster URL fallback (`live.metahub.space`) for standard IMDb IDs (`tt1234567`).
+/// Canonicalizes `live.metahub.space` -> `images.metahub.space` so Metahub posters/backdrops
+/// deduplicate cleanly across Cinemeta JSON, local library caches, and GPUI image caches.
+pub fn canonicalize_metahub_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.contains("://live.metahub.space/") {
+        trimmed.replace("://live.metahub.space/", "://images.metahub.space/")
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find("://live.metahub.space/") {
+        let mut out = String::with_capacity(trimmed.len() + 2);
+        out.push_str(&trimmed[..idx]);
+        out.push_str("://images.metahub.space/");
+        out.push_str(&trimmed[idx + "://live.metahub.space/".len()..]);
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns Metahub poster URL fallback (`images.metahub.space`) for standard IMDb IDs (`tt1234567`).
 pub fn metahub_poster_url(id: &str) -> Option<String> {
     if is_imdb_id(id) {
-        Some(format!("https://live.metahub.space/poster/medium/{id}/img"))
+        Some(format!("https://images.metahub.space/poster/medium/{id}/img"))
     } else {
         None
     }
 }
 
-/// Returns Metahub backdrop URL fallback (`live.metahub.space`) for standard IMDb IDs.
+/// Returns Metahub backdrop URL fallback (`images.metahub.space`) for standard IMDb IDs.
 pub fn metahub_background_url(id: &str) -> Option<String> {
     if is_imdb_id(id) {
-        Some(format!("https://live.metahub.space/background/medium/{id}/img"))
+        Some(format!(
+            "https://images.metahub.space/background/medium/{id}/img"
+        ))
     } else {
         None
     }
@@ -2058,6 +2077,102 @@ pub struct MetaDetail {
     pub trailer_yt_id: Option<String>,
     #[serde(default)]
     pub trailers: Vec<TrailerInfo>,
+    #[serde(default)]
+    pub awards: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+}
+
+/// Formats Cinemeta/OMDb `awards` strings (e.g. `"Won 2 Oscars. 126 wins & 375 nominations total"`)
+/// into a concise Turkish highlight suitable for Detail Hero metadata badges/lines.
+pub fn format_awards_tr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+
+    static RE_WON_OSCAR: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_NOM_OSCAR: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_WON_EMMY: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_NOM_EMMY: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_WON_BAFTA: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_WINS: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_NOMS: OnceLock<regex::Regex> = OnceLock::new();
+
+    let won_oscar = RE_WON_OSCAR
+        .get_or_init(|| regex::Regex::new(r"(?i)\bwon\s+(\d+)\s+oscars?\b").unwrap())
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let nom_oscar = RE_NOM_OSCAR
+        .get_or_init(|| regex::Regex::new(r"(?i)\bnominated\s+for\s+(\d+)\s+oscars?\b").unwrap())
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let won_emmy = RE_WON_EMMY
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)\bwon\s+(\d+)\s+(?:primetime\s+)?emmys?\b").unwrap()
+        })
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let nom_emmy = RE_NOM_EMMY
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)\bnominated\s+for\s+(\d+)\s+(?:primetime\s+)?emmys?\b")
+                .unwrap()
+        })
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let won_bafta = RE_WON_BAFTA
+        .get_or_init(|| regex::Regex::new(r"(?i)\bwon\s+(\d+)\s+bafta").unwrap())
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let total_wins = RE_WINS
+        .get_or_init(|| regex::Regex::new(r"(?i)\b(\d+)\s+wins?\b").unwrap())
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let total_noms = RE_NOMS
+        .get_or_init(|| regex::Regex::new(r"(?i)\b(\d+)\s+nominations?\b").unwrap())
+        .captures(trimmed)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = won_oscar {
+        parts.push(format!("{n} Oscar"));
+    } else if let Some(n) = nom_oscar {
+        parts.push(format!("{n} Oscar Adaylığı"));
+    }
+
+    if let Some(n) = won_emmy {
+        parts.push(format!("{n} Emmy"));
+    } else if let Some(n) = nom_emmy {
+        parts.push(format!("{n} Emmy Adaylığı"));
+    }
+
+    if parts.is_empty() {
+        if let Some(n) = won_bafta {
+            parts.push(format!("{n} BAFTA"));
+        }
+    }
+
+    if let Some(w) = total_wins {
+        parts.push(format!("{w} Ödül"));
+    } else if parts.is_empty() {
+        if let Some(n) = total_noms {
+            parts.push(format!("{n} Adaylık"));
+        }
+    }
+
+    if !parts.is_empty() {
+        return Some(parts.join(" · "));
+    }
+
+    // Fallback: preserve compact custom award text if non-empty and not generic "N/A".
+    Some(trimmed.to_string())
 }
 
 impl MetaDetail {
@@ -2562,6 +2677,8 @@ impl MetaSummary {
             seasons: Vec::new(),
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         }
     }
 }
@@ -4134,9 +4251,15 @@ pub fn parse_cinemeta_catalog(json: &Value, default_type: &str) -> Vec<MetaSumma
             continue;
         };
         let media_type = extract_str(m, "type").unwrap_or_else(|| default_type.to_string());
-        let poster = extract_str(m, "poster").or_else(|| metahub_poster_url(&id));
-        let background = extract_str(m, "background").or_else(|| metahub_background_url(&id));
-        let logo = extract_str(m, "logo").or_else(|| metahub_logo_url(&id));
+        let poster = extract_str(m, "poster")
+            .map(|u| canonicalize_metahub_url(&u))
+            .or_else(|| metahub_poster_url(&id));
+        let background = extract_str(m, "background")
+            .map(|u| canonicalize_metahub_url(&u))
+            .or_else(|| metahub_background_url(&id));
+        let logo = extract_str(m, "logo")
+            .map(|u| canonicalize_metahub_url(&u))
+            .or_else(|| metahub_logo_url(&id));
         let description = extract_decoded_str(m, "description");
         let release_info = extract_str(m, "releaseInfo").or_else(|| extract_str(m, "year"));
         let imdb_rating = extract_str(m, "imdbRating");
@@ -4174,14 +4297,32 @@ pub fn parse_cinemeta_detail(json: &Value, default_type: &str) -> Result<MetaDet
         .ok_or_else(|| anyhow!("missing meta.id"))?;
     let name = extract_decoded_str(m, "name").unwrap_or_else(|| id.clone());
     let media_type = extract_str(m, "type").unwrap_or_else(|| default_type.to_string());
-    let poster = extract_str(m, "poster").or_else(|| metahub_poster_url(&id));
-    let background = extract_str(m, "background").or_else(|| metahub_background_url(&id));
-    let logo = extract_str(m, "logo").or_else(|| metahub_logo_url(&id));
+    let poster = extract_str(m, "poster")
+        .map(|u| canonicalize_metahub_url(&u))
+        .or_else(|| metahub_poster_url(&id));
+    let background = extract_str(m, "background")
+        .map(|u| canonicalize_metahub_url(&u))
+        .or_else(|| metahub_background_url(&id));
+    let logo = extract_str(m, "logo")
+        .map(|u| canonicalize_metahub_url(&u))
+        .or_else(|| metahub_logo_url(&id));
     let description = extract_decoded_str(m, "description");
     let release_info = extract_str(m, "releaseInfo");
     let year = extract_str(m, "year").or_else(|| release_info.clone());
     let runtime = extract_str(m, "runtime");
     let imdb_rating = extract_str(m, "imdbRating");
+    let awards = extract_decoded_str(m, "awards")
+        .filter(|s| !s.eq_ignore_ascii_case("n/a"));
+    let country = extract_decoded_str(m, "country")
+        .filter(|s| !s.eq_ignore_ascii_case("n/a"))
+        .or_else(|| {
+            let arr = extract_decoded_string_vec(m, "country", 6);
+            if arr.is_empty() {
+                None
+            } else {
+                Some(arr.join(", "))
+            }
+        });
     let mut genres = extract_decoded_string_vec(m, "genres", 6);
     if genres.is_empty() {
         genres = extract_decoded_string_vec(m, "genre", 6);
@@ -4268,6 +4409,8 @@ pub fn parse_cinemeta_detail(json: &Value, default_type: &str) -> Result<MetaDet
         seasons,
         trailer_yt_id,
         trailers,
+        awards,
+        country,
     })
 }
 
@@ -4467,11 +4610,73 @@ impl Default for StremioClient {
     }
 }
 
-/// Happy-Eyeballs IPv4 multi-mirror & ECMP-resilient fetcher:
-/// Resolves ALL IPv4 addresses for each mirror (`tokio::net::lookup_host`) and races staggered
-/// pinned `.resolve(host, addr)` probes across independent ephemeral ports. As soon as ANY probe
-/// hits a healthy Cloudflare/CDN edge and returns 200 OK JSON (~200ms), `select_ok` immediately
-/// cancels all remaining in-flight and scheduled waves.
+const RESILIENT_FALLBACK_STAGGER_MS: u64 = 650;
+
+/// Single shared HTTP/2 + IPv4 pooled client for primary Stremio / Cinemeta / Addon requests.
+/// Eliminates throwaway cold-TLS handshake storms across Home, Detail, Addons, and Subtitles.
+pub fn shared_stremio_http2_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .pool_max_idle_per_host(12)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .gzip(true)
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(12))
+            .user_agent(AETHER_HTTP_USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Shared pooled HTTP/1.1 + IPv4 fallback client fired only when primary H2 stalls or errors.
+fn shared_stremio_http1_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .http1_only()
+            .pool_max_idle_per_host(6)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .gzip(true)
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(12))
+            .user_agent(AETHER_HTTP_USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn resolve_ipv4_addrs_for_url(raw_url: &str) -> Option<(String, Vec<SocketAddr>)> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let resolved = tokio::net::lookup_host((host.as_str(), port)).await.ok()?;
+    let mut v4_addrs = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv4() && !v4_addrs.contains(&addr) {
+            v4_addrs.push(addr);
+            if v4_addrs.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if v4_addrs.is_empty() {
+        None
+    } else {
+        Some((host, v4_addrs))
+    }
+}
+
+/// Pooled HTTP/2 primary fetcher with staggered (`+650ms` or immediate-on-error) mirror,
+/// HTTP/1.1, and pinned-IPv4 ECMP rescue:
+/// - `0ms`: sends `candidate_urls[0]` over the shared warm `pool_max_idle_per_host(12)` H2 pool
+///   (zero throwaway client allocations and zero upfront DNS scatter on healthy paths).
+/// - If primary stalls past `650ms` or errors early, wakes staggered mirror + pooled HTTP/1.1 +
+///   pinned-IPv4 ECMP fallback probes so dropped Cloudflare/ISP edge routes still recover fast.
 pub async fn fetch_json_mirrors_resilient(
     candidate_urls: &[String],
     per_probe_timeout_secs: u64,
@@ -4480,101 +4685,147 @@ pub async fn fetch_json_mirrors_resilient(
         return Err(anyhow!("no candidate URLs provided"));
     }
 
-    let mut plan: Vec<(String, Option<(String, SocketAddr)>, u64)> = Vec::new();
-    for (mirror_idx, raw_url) in candidate_urls.iter().enumerate() {
-        let base_delay = (mirror_idx as u64) * 140;
-        if let Ok(parsed) = url::Url::parse(raw_url) {
-            if let Some(host) = parsed.host_str().map(String::from) {
-                let port = parsed.port_or_known_default().unwrap_or(443);
-                let mut v4_addrs: Vec<SocketAddr> = Vec::new();
-                if let Ok(resolved) = tokio::net::lookup_host((host.as_str(), port)).await {
-                    for addr in resolved {
-                        if addr.is_ipv4() && !v4_addrs.contains(&addr) {
-                            v4_addrs.push(addr);
-                            if v4_addrs.len() >= 4 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !v4_addrs.is_empty() {
-                    // Wave 1 (immediate): 3 independent ephemeral-port probes per resolved IPv4
-                    // (beats 50-75% ECMP route drops in ~200ms while cancelling later waves)
-                    let wave1_reps = if mirror_idx == 0 { 3 } else { 2 };
-                    for rep in 0..wave1_reps {
-                        for (ip_idx, addr) in v4_addrs.iter().enumerate() {
-                            plan.push((
-                                raw_url.clone(),
-                                Some((host.clone(), *addr)),
-                                base_delay + (rep as u64) * 60 + (ip_idx as u64) * 25,
-                            ));
-                        }
-                    }
-
-                    // Staggered backup waves on primary mirror (cancelled immediately if Wave 1 wins)
-                    if mirror_idx == 0 {
-                        let backup_waves: &[u64] = if per_probe_timeout_secs >= 8 {
-                            &[750, 1750, 3100, 4600]
-                        } else {
-                            &[700, 1600, 2800]
-                        };
-                        for &wave_ms in backup_waves {
-                            for rep in 0..2u64 {
-                                for (ip_idx, addr) in v4_addrs.iter().enumerate() {
-                                    plan.push((
-                                        raw_url.clone(),
-                                        Some((host.clone(), *addr)),
-                                        wave_ms + rep * 70 + (ip_idx as u64) * 25,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-        plan.push((raw_url.clone(), None, base_delay));
-    }
-
+    let timeout = Duration::from_secs(per_probe_timeout_secs.max(1));
     let connect_secs = per_probe_timeout_secs.min(5).max(3);
-    let probes: Vec<_> = plan
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (url, pinned, delay_ms))| {
-            // Mix HTTP/1.1 & HTTP/2 across probes so middlebox/ALPN quirks never stall all waves
-            let use_http1 = idx % 2 == 1 || delay_ms >= 700;
-            Box::pin(async move {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                let mut builder = reqwest::Client::builder()
-                    .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-                    .pool_max_idle_per_host(0)
-                    .connect_timeout(Duration::from_secs(connect_secs))
-                    .timeout(Duration::from_secs(per_probe_timeout_secs))
-                    .user_agent(AETHER_HTTP_USER_AGENT);
-                if use_http1 {
-                    builder = builder.http1_only();
-                }
-                if let Some((ref host, addr)) = pinned {
-                    builder = builder.resolve(host, addr);
-                }
-                let client = builder.build()?;
-                let resp = client
-                    .get(&url)
+    let primary_url = candidate_urls[0].clone();
+    let extra_mirrors: Vec<String> = candidate_urls[1..].to_vec();
+    let primary_failed = Arc::new(tokio::sync::Notify::new());
+
+    let mut probes: Vec<futures::future::BoxFuture<'static, Result<Value>>> = Vec::new();
+
+    // 0ms primary: warm pooled HTTP/2 client
+    {
+        let u = primary_url.clone();
+        let notify = Arc::clone(&primary_failed);
+        probes.push(Box::pin(async move {
+            let res = async {
+                let resp = shared_stremio_http2_client()
+                    .get(&u)
+                    .timeout(timeout)
                     .send()
                     .await
-                    .map_err(|e| anyhow!("probe {url} ({pinned:?}) failed: {e:#}"))?;
+                    .map_err(|e| anyhow!("pooled H2 GET {u} failed: {e:#}"))?;
                 let status = resp.status();
                 if !status.is_success() {
-                    return Err(anyhow!("HTTP {} from {url}", status.as_u16()));
+                    return Err(anyhow!("HTTP {} from {u}", status.as_u16()));
                 }
                 let body: Value = resp.json().await?;
                 Ok::<Value, anyhow::Error>(body)
-            })
-        })
-        .collect();
+            }
+            .await;
+            if res.is_err() {
+                notify.notify_waiters();
+            }
+            res
+        }));
+    }
+
+    // Staggered (+650ms or immediate on primary error): secondary mirrors over pooled H2
+    for (idx, mirror_url) in extra_mirrors.into_iter().enumerate() {
+        let wait = Arc::clone(&primary_failed);
+        let extra_delay = (idx as u64) * 120;
+        probes.push(Box::pin(async move {
+            tokio::select! {
+                _ = wait.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS)) => {}
+            }
+            if extra_delay > 0 {
+                tokio::time::sleep(Duration::from_millis(extra_delay)).await;
+            }
+            let resp = shared_stremio_http2_client()
+                .get(&mirror_url)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| anyhow!("pooled H2 mirror GET {mirror_url} failed: {e:#}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(anyhow!("HTTP {} from {mirror_url}", status.as_u16()));
+            }
+            let body: Value = resp.json().await?;
+            Ok::<Value, anyhow::Error>(body)
+        }));
+    }
+
+    // Staggered (+650ms or immediate on primary error): pooled HTTP/1.1 fallback on primary
+    {
+        let u = primary_url.clone();
+        let wait = Arc::clone(&primary_failed);
+        probes.push(Box::pin(async move {
+            tokio::select! {
+                _ = wait.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS)) => {}
+            }
+            let resp = shared_stremio_http1_client()
+                .get(&u)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| anyhow!("pooled H1 GET {u} failed: {e:#}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(anyhow!("HTTP {} from {u}", status.as_u16()));
+            }
+            let body: Value = resp.json().await?;
+            Ok::<Value, anyhow::Error>(body)
+        }));
+    }
+
+    // Staggered ECMP IPv4 rescue (ONLY resolves DNS & spawns pinned clients if primary+H1 stall)
+    {
+        let u = primary_url;
+        let wait = Arc::clone(&primary_failed);
+        probes.push(Box::pin(async move {
+            tokio::select! {
+                _ = wait.notified() => {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS + 200)) => {}
+            }
+            let Some((host, v4_addrs)) = resolve_ipv4_addrs_for_url(&u).await else {
+                return Err(anyhow!("ECMP IPv4 fallback skipped: no IPv4 records for {u}"));
+            };
+            let ecmp_probes: Vec<_> = v4_addrs
+                .into_iter()
+                .enumerate()
+                .map(|(ip_idx, addr)| {
+                    let target = u.clone();
+                    let host_c = host.clone();
+                    Box::pin(async move {
+                        if ip_idx > 0 {
+                            tokio::time::sleep(Duration::from_millis((ip_idx as u64) * 40)).await;
+                        }
+                        let client = reqwest::Client::builder()
+                            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                            .http1_only()
+                            .pool_max_idle_per_host(0)
+                            .tcp_nodelay(true)
+                            .gzip(true)
+                            .connect_timeout(Duration::from_secs(connect_secs))
+                            .timeout(timeout)
+                            .user_agent(AETHER_HTTP_USER_AGENT)
+                            .resolve(&host_c, addr)
+                            .build()?;
+                        let resp = client
+                            .get(&target)
+                            .send()
+                            .await
+                            .map_err(|e| anyhow!("ECMP GET {target} ({addr}) failed: {e:#}"))?;
+                        let status = resp.status();
+                        if !status.is_success() {
+                            return Err(anyhow!("HTTP {} from {target}", status.as_u16()));
+                        }
+                        let body: Value = resp.json().await?;
+                        Ok::<Value, anyhow::Error>(body)
+                    })
+                })
+                .collect();
+            match select_ok(ecmp_probes).await {
+                Ok((val, _)) => Ok(val),
+                Err(err) => Err(err),
+            }
+        }));
+    }
 
     match select_ok(probes).await {
         Ok((val, _remaining)) => Ok(val),
@@ -4582,8 +4833,8 @@ pub async fn fetch_json_mirrors_resilient(
     }
 }
 
-/// Fetches a single JSON endpoint using Happy-Eyeballs IPv4 racing across all resolved A records
-/// plus staggered ECMP-resilient HTTP/1.1 retries, strictly bounded by `timeout_secs`.
+/// Fetches a single JSON endpoint via the shared pooled HTTP/2 client with staggered HTTP/1.1
+/// and IPv4 ECMP rescue, strictly bounded by `timeout_secs`.
 pub async fn fetch_json_single_url_resilient(url: &str, timeout_secs: u64) -> Result<Value> {
     let urls = [url.to_string()];
     tokio::time::timeout(
@@ -4595,7 +4846,8 @@ pub async fn fetch_json_single_url_resilient(url: &str, timeout_secs: u64) -> Re
 }
 
 /// Posts a JSON payload across one or more mirror URLs with optional extra HTTP headers using
-/// Happy-Eyeballs IPv4 racing across all resolved A records, strictly bounded by `timeout_secs`.
+/// the shared pooled HTTP/2 client at `0ms` and staggered (`+650ms` or immediate-on-error)
+/// mirror / HTTP/1.1 / pinned-IPv4 ECMP fallback, strictly bounded by `timeout_secs`.
 pub async fn post_json_mirrors_with_headers_resilient(
     candidate_urls: &[String],
     payload: &Value,
@@ -4606,85 +4858,27 @@ pub async fn post_json_mirrors_with_headers_resilient(
         return Err(anyhow!("no candidate POST URLs provided"));
     }
     let body_bytes = serde_json::to_vec(payload)?;
-    let urls_owned: Vec<String> = candidate_urls.to_vec();
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let connect_secs = timeout_secs.min(5).max(3);
+    let primary_url = candidate_urls[0].clone();
+    let extra_mirrors: Vec<String> = candidate_urls[1..].to_vec();
     let headers_owned: Vec<(String, String)> = extra_headers.to_vec();
 
     let inner = async move {
-        let mut plan: Vec<(String, Option<(String, SocketAddr)>, u64)> = Vec::new();
-        for (mirror_idx, raw_url) in urls_owned.iter().enumerate() {
-            let base_delay = (mirror_idx as u64) * 450;
-            if let Ok(parsed) = url::Url::parse(raw_url) {
-                if let Some(host) = parsed.host_str().map(String::from) {
-                    let port = parsed.port_or_known_default().unwrap_or(443);
-                    let mut v4_addrs: Vec<SocketAddr> = Vec::new();
-                    if let Ok(resolved) = tokio::net::lookup_host((host.as_str(), port)).await {
-                        for addr in resolved {
-                            if addr.is_ipv4() && !v4_addrs.contains(&addr) {
-                                v4_addrs.push(addr);
-                                if v4_addrs.len() >= 4 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if !v4_addrs.is_empty() {
-                        let wave1_reps = if mirror_idx == 0 { 3 } else { 2 };
-                        for rep in 0..wave1_reps {
-                            for (ip_idx, addr) in v4_addrs.iter().enumerate() {
-                                plan.push((
-                                    raw_url.clone(),
-                                    Some((host.clone(), *addr)),
-                                    base_delay + (rep as u64) * 65 + (ip_idx as u64) * 25,
-                                ));
-                            }
-                        }
-                        if mirror_idx == 0 {
-                            for &wave_ms in &[750u64, 1800, 3200] {
-                                for rep in 0..2u64 {
-                                    for (ip_idx, addr) in v4_addrs.iter().enumerate() {
-                                        plan.push((
-                                            raw_url.clone(),
-                                            Some((host.clone(), *addr)),
-                                            wave_ms + rep * 70 + (ip_idx as u64) * 25,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-            plan.push((raw_url.clone(), None, base_delay));
-        }
+        let primary_failed = Arc::new(tokio::sync::Notify::new());
+        let mut probes: Vec<futures::future::BoxFuture<'static, Result<Value>>> = Vec::new();
 
-        let connect_secs = timeout_secs.min(5).max(3);
-        let probes: Vec<_> = plan
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (u, pinned, delay_ms))| {
-                let bytes = body_bytes.clone();
-                let hdrs = headers_owned.clone();
-                let use_http1 = idx % 2 == 1 || delay_ms >= 750;
-                Box::pin(async move {
-                    if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    }
-                    let mut builder = reqwest::Client::builder()
-                        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-                        .pool_max_idle_per_host(0)
-                        .connect_timeout(Duration::from_secs(connect_secs))
-                        .timeout(Duration::from_secs(timeout_secs))
-                        .user_agent(AETHER_HTTP_USER_AGENT);
-                    if use_http1 {
-                        builder = builder.http1_only();
-                    }
-                    if let Some((ref host, addr)) = pinned {
-                        builder = builder.resolve(host, addr);
-                    }
-                    let client = builder.build()?;
-                    let mut req = client
+        // 0ms primary: warm pooled HTTP/2 client
+        {
+            let u = primary_url.clone();
+            let bytes = body_bytes.clone();
+            let hdrs = headers_owned.clone();
+            let notify = Arc::clone(&primary_failed);
+            probes.push(Box::pin(async move {
+                let res = async {
+                    let mut req = shared_stremio_http2_client()
                         .post(&u)
+                        .timeout(timeout)
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
                         .body(bytes);
                     for (k, v) in &hdrs {
@@ -4693,16 +4887,155 @@ pub async fn post_json_mirrors_with_headers_resilient(
                     let resp = req
                         .send()
                         .await
-                        .map_err(|e| anyhow!("POST {u} ({pinned:?}) failed: {e:#}"))?;
+                        .map_err(|e| anyhow!("pooled H2 POST {u} failed: {e:#}"))?;
                     let status = resp.status();
                     if !status.is_success() {
                         return Err(anyhow!("HTTP {} from POST {u}", status.as_u16()));
                     }
                     let val: Value = resp.json().await?;
                     Ok::<Value, anyhow::Error>(val)
-                })
-            })
-            .collect();
+                }
+                .await;
+                if res.is_err() {
+                    notify.notify_waiters();
+                }
+                res
+            }));
+        }
+
+        // Staggered secondary mirrors over pooled H2
+        for (idx, mirror_url) in extra_mirrors.into_iter().enumerate() {
+            let bytes = body_bytes.clone();
+            let hdrs = headers_owned.clone();
+            let wait = Arc::clone(&primary_failed);
+            let extra_delay = (idx as u64) * 150;
+            probes.push(Box::pin(async move {
+                tokio::select! {
+                    _ = wait.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS)) => {}
+                }
+                if extra_delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(extra_delay)).await;
+                }
+                let mut req = shared_stremio_http2_client()
+                    .post(&mirror_url)
+                    .timeout(timeout)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(bytes);
+                for (k, v) in &hdrs {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| anyhow!("pooled H2 mirror POST {mirror_url} failed: {e:#}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(anyhow!("HTTP {} from POST {mirror_url}", status.as_u16()));
+                }
+                let val: Value = resp.json().await?;
+                Ok::<Value, anyhow::Error>(val)
+            }));
+        }
+
+        // Staggered pooled HTTP/1.1 fallback on primary
+        {
+            let u = primary_url.clone();
+            let bytes = body_bytes.clone();
+            let hdrs = headers_owned.clone();
+            let wait = Arc::clone(&primary_failed);
+            probes.push(Box::pin(async move {
+                tokio::select! {
+                    _ = wait.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS)) => {}
+                }
+                let mut req = shared_stremio_http1_client()
+                    .post(&u)
+                    .timeout(timeout)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(bytes);
+                for (k, v) in &hdrs {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| anyhow!("pooled H1 POST {u} failed: {e:#}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(anyhow!("HTTP {} from POST {u}", status.as_u16()));
+                }
+                let val: Value = resp.json().await?;
+                Ok::<Value, anyhow::Error>(val)
+            }));
+        }
+
+        // Staggered ECMP IPv4 rescue (runs only if primary stalls/errors)
+        {
+            let u = primary_url;
+            let bytes = body_bytes;
+            let hdrs = headers_owned;
+            let wait = Arc::clone(&primary_failed);
+            probes.push(Box::pin(async move {
+                tokio::select! {
+                    _ = wait.notified() => {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS + 200)) => {}
+                }
+                let Some((host, v4_addrs)) = resolve_ipv4_addrs_for_url(&u).await else {
+                    return Err(anyhow!("ECMP IPv4 POST fallback skipped: no IPv4 records for {u}"));
+                };
+                let ecmp_probes: Vec<_> = v4_addrs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ip_idx, addr)| {
+                        let target = u.clone();
+                        let host_c = host.clone();
+                        let bytes_c = bytes.clone();
+                        let hdrs_c = hdrs.clone();
+                        Box::pin(async move {
+                            if ip_idx > 0 {
+                                tokio::time::sleep(Duration::from_millis((ip_idx as u64) * 40))
+                                    .await;
+                            }
+                            let client = reqwest::Client::builder()
+                                .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                                .http1_only()
+                                .pool_max_idle_per_host(0)
+                                .tcp_nodelay(true)
+                                .gzip(true)
+                                .connect_timeout(Duration::from_secs(connect_secs))
+                                .timeout(timeout)
+                                .user_agent(AETHER_HTTP_USER_AGENT)
+                                .resolve(&host_c, addr)
+                                .build()?;
+                            let mut req = client
+                                .post(&target)
+                                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                                .body(bytes_c);
+                            for (k, v) in &hdrs_c {
+                                req = req.header(k.as_str(), v.as_str());
+                            }
+                            let resp = req
+                                .send()
+                                .await
+                                .map_err(|e| anyhow!("ECMP POST {target} ({addr}) failed: {e:#}"))?;
+                            let status = resp.status();
+                            if !status.is_success() {
+                                return Err(anyhow!("HTTP {} from POST {target}", status.as_u16()));
+                            }
+                            let val: Value = resp.json().await?;
+                            Ok::<Value, anyhow::Error>(val)
+                        })
+                    })
+                    .collect();
+                match select_ok(ecmp_probes).await {
+                    Ok((val, _)) => Ok(val),
+                    Err(err) => Err(err),
+                }
+            }));
+        }
 
         match select_ok(probes).await {
             Ok((val, _)) => Ok(val),
@@ -4710,13 +5043,13 @@ pub async fn post_json_mirrors_with_headers_resilient(
         }
     };
 
-    tokio::time::timeout(Duration::from_secs(timeout_secs), inner)
+    tokio::time::timeout(timeout, inner)
         .await
         .map_err(|_| anyhow!("Timed out after {timeout_secs}s"))?
 }
 
-/// Posts a JSON payload to a single endpoint using Happy-Eyeballs IPv4 racing across all resolved
-/// A records (beats Cloudflare IPv4 ECMP drops on `api.strem.io` in ~150-400ms), bounded by `timeout_secs`.
+/// Posts a JSON payload to a single endpoint via the shared pooled HTTP/2 client with staggered
+/// HTTP/1.1 and IPv4 ECMP rescue, bounded by `timeout_secs`.
 pub async fn post_json_single_url_resilient(
     url: &str,
     payload: &Value,
@@ -4726,72 +5059,108 @@ pub async fn post_json_single_url_resilient(
     post_json_mirrors_with_headers_resilient(&urls, payload, &[], timeout_secs).await
 }
 
-/// Fetches raw `(status_code, body_text)` using Happy-Eyeballs IPv4 racing across all resolved
-/// A records (for Addon Health Manifest scanning so dual-IP Cloudflare addons aren't falsely
-/// penalized when Windows DNS rotates to a dropped edge IP).
+/// Fetches raw `(status_code, body_text)` via the shared pooled HTTP/2 client at `0ms`, firing
+/// staggered (`+650ms` or immediate-on-error) HTTP/1.1 + pinned-IPv4 ECMP rescue for Addon Health
+/// Manifest scanning.
 async fn fetch_text_resilient_for_health(url: &str, timeout_secs: u64) -> Result<(u16, String)> {
-    let mut plan: Vec<(Option<(String, SocketAddr)>, u64)> = Vec::new();
-    if let Ok(parsed) = url::Url::parse(url) {
-        if let Some(host) = parsed.host_str().map(String::from) {
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            let mut v4_addrs: Vec<SocketAddr> = Vec::new();
-            if let Ok(resolved) = tokio::net::lookup_host((host.as_str(), port)).await {
-                for addr in resolved {
-                    if addr.is_ipv4() && !v4_addrs.contains(&addr) {
-                        v4_addrs.push(addr);
-                        if v4_addrs.len() >= 4 {
-                            break;
-                        }
-                    }
-                }
-            }
-            for &wave_ms in &[0u64, 700, 1800] {
-                for rep in 0..2u64 {
-                    for (ip_idx, addr) in v4_addrs.iter().enumerate() {
-                        plan.push((
-                            Some((host.clone(), *addr)),
-                            wave_ms + rep * 60 + (ip_idx as u64) * 25,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if plan.is_empty() {
-        plan.push((None, 0));
-    }
-
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let connect_secs = timeout_secs.min(4).max(2);
     let url_owned = url.to_string();
-    let probes: Vec<_> = plan
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (pinned, delay_ms))| {
-            let u = url_owned.clone();
-            let use_http1 = idx % 2 == 1 || delay_ms >= 700;
-            Box::pin(async move {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                let mut builder = reqwest::Client::builder()
-                    .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-                    .pool_max_idle_per_host(0)
-                    .connect_timeout(Duration::from_secs(timeout_secs.min(4)))
-                    .timeout(Duration::from_secs(timeout_secs))
-                    .user_agent(AETHER_HTTP_USER_AGENT);
-                if use_http1 {
-                    builder = builder.http1_only();
-                }
-                if let Some((ref host, addr)) = pinned {
-                    builder = builder.resolve(host, addr);
-                }
-                let client = builder.build()?;
-                let resp = client.get(&u).send().await?;
+    let primary_failed = Arc::new(tokio::sync::Notify::new());
+
+    let mut probes: Vec<futures::future::BoxFuture<'static, Result<(u16, String)>>> = Vec::new();
+
+    // 0ms primary: warm pooled H2 client
+    {
+        let u = url_owned.clone();
+        let notify = Arc::clone(&primary_failed);
+        probes.push(Box::pin(async move {
+            let res = async {
+                let resp = shared_stremio_http2_client()
+                    .get(&u)
+                    .timeout(timeout)
+                    .send()
+                    .await?;
                 let code = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
                 Ok::<(u16, String), anyhow::Error>((code, text))
-            })
-        })
-        .collect();
+            }
+            .await;
+            if res.is_err() {
+                notify.notify_waiters();
+            }
+            res
+        }));
+    }
+
+    // Staggered (+650ms or immediate on primary error): pooled H1 client
+    {
+        let u = url_owned.clone();
+        let wait = Arc::clone(&primary_failed);
+        probes.push(Box::pin(async move {
+            tokio::select! {
+                _ = wait.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS)) => {}
+            }
+            let resp = shared_stremio_http1_client()
+                .get(&u)
+                .timeout(timeout)
+                .send()
+                .await?;
+            let code = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            Ok::<(u16, String), anyhow::Error>((code, text))
+        }));
+    }
+
+    // Staggered ECMP IPv4 rescue
+    {
+        let u = url_owned;
+        let wait = Arc::clone(&primary_failed);
+        probes.push(Box::pin(async move {
+            tokio::select! {
+                _ = wait.notified() => {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(RESILIENT_FALLBACK_STAGGER_MS + 200)) => {}
+            }
+            let Some((host, v4_addrs)) = resolve_ipv4_addrs_for_url(&u).await else {
+                return Err(anyhow!("ECMP health fallback skipped: no IPv4 records for {u}"));
+            };
+            let ecmp_probes: Vec<_> = v4_addrs
+                .into_iter()
+                .enumerate()
+                .map(|(ip_idx, addr)| {
+                    let target = u.clone();
+                    let host_c = host.clone();
+                    Box::pin(async move {
+                        if ip_idx > 0 {
+                            tokio::time::sleep(Duration::from_millis((ip_idx as u64) * 40)).await;
+                        }
+                        let client = reqwest::Client::builder()
+                            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+                            .http1_only()
+                            .pool_max_idle_per_host(0)
+                            .tcp_nodelay(true)
+                            .gzip(true)
+                            .connect_timeout(Duration::from_secs(connect_secs))
+                            .timeout(timeout)
+                            .user_agent(AETHER_HTTP_USER_AGENT)
+                            .resolve(&host_c, addr)
+                            .build()?;
+                        let resp = client.get(&target).send().await?;
+                        let code = resp.status().as_u16();
+                        let text = resp.text().await.unwrap_or_default();
+                        Ok::<(u16, String), anyhow::Error>((code, text))
+                    })
+                })
+                .collect();
+            match select_ok(ecmp_probes).await {
+                Ok((res, _)) => Ok(res),
+                Err(err) => Err(err),
+            }
+        }));
+    }
 
     match select_ok(probes).await {
         Ok((res, _)) => Ok(res),
@@ -5686,20 +6055,79 @@ pub fn stream_addon_priority_tier_full(
     }
 }
 
-impl StremioClient {
-    pub fn new() -> Self {
-        let http = Self::build_http_client(4, 12);
-        Self { http }
+type MetaDetailInFlightTx =
+    tokio::sync::broadcast::Sender<std::result::Result<MetaDetail, String>>;
+
+fn meta_detail_in_flight() -> &'static parking_lot::Mutex<HashMap<String, MetaDetailInFlightTx>> {
+    static MAP: OnceLock<parking_lot::Mutex<HashMap<String, MetaDetailInFlightTx>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+struct MetaDetailInFlightGuard(String);
+impl Drop for MetaDetailInFlightGuard {
+    fn drop(&mut self) {
+        meta_detail_in_flight().lock().remove(&self.0);
+    }
+}
+
+/// Coalesces concurrent `fetch_meta_detail_fast` calls for the same `(media_type, id)` so
+/// simultaneous Hover Preview and Detail click events never fire duplicate HTTP requests.
+async fn coalesce_meta_detail_flight<F, Fut>(key: String, loader: F) -> Result<MetaDetail>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<MetaDetail>>,
+{
+    enum FlightSlot {
+        Follower(tokio::sync::broadcast::Receiver<std::result::Result<MetaDetail, String>>),
+        Leader(MetaDetailInFlightTx),
     }
 
-    fn build_http_client(connect_secs: u64, total_secs: u64) -> reqwest::Client {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .connect_timeout(Duration::from_secs(connect_secs))
-            .timeout(Duration::from_secs(total_secs))
-            .user_agent(AETHER_HTTP_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+    let slot = {
+        let mut map = meta_detail_in_flight().lock();
+        if let Some(existing_tx) = map.get(&key) {
+            FlightSlot::Follower(existing_tx.subscribe())
+        } else {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            map.insert(key.clone(), tx.clone());
+            FlightSlot::Leader(tx)
+        }
+    };
+
+    let leader_tx = match slot {
+        FlightSlot::Follower(mut rx) => match rx.recv().await {
+            Ok(Ok(detail)) => return Ok(detail),
+            Ok(Err(msg)) => return Err(anyhow!("{msg}")),
+            Err(_) => {
+                // Leader dropped before publishing; fall through and run loader directly.
+                None
+            }
+        },
+        FlightSlot::Leader(tx) => Some(tx),
+    };
+    let _guard = leader_tx
+        .as_ref()
+        .map(|_| MetaDetailInFlightGuard(key.clone()));
+
+    let outcome = loader().await;
+    if let Some(tx) = leader_tx {
+        match &outcome {
+            Ok(detail) => {
+                let _ = tx.send(Ok(detail.clone()));
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+            }
+        }
+    }
+    outcome
+}
+
+impl StremioClient {
+    pub fn new() -> Self {
+        Self {
+            http: shared_stremio_http2_client().clone(),
+        }
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -6310,15 +6738,22 @@ impl StremioClient {
         crate::api::stremio::is_meta_detail_stale(media_type, id)
     }
 
-    /// Cache-first Quick-Preview & Detail loader with per-entry freshness TTL enforcement:
+    /// Cache-first Quick-Preview & Detail loader with per-entry freshness TTL enforcement and
+    /// single-flight in-flight coalescing (simultaneous Hover + Detail opens share 1 HTTP fetch):
     /// - Fresh in cache (`< 2h` for `series`, `< 24h` for `movie`) with rich metadata -> returns immediately (`0ms`).
-    /// - Stale or missing -> fetches fresh metadata from Cinemeta and updates both memory & disk caches
-    ///   (gracefully falling back to stale cache if offline).
+    /// - Stale or missing -> coalesces concurrent callers, fetches fresh metadata from Cinemeta,
+    ///   and updates both memory & disk caches (gracefully falling back to stale cache if offline).
     pub async fn fetch_meta_detail_fast(&self, media_type: &str, id: &str) -> Result<MetaDetail> {
         if let Some(fresh) = fresh_cached_meta_detail_for_fast(media_type, id) {
             return Ok(fresh);
         }
-        self.fetch_meta_detail(media_type, id).await
+        let mt = if media_type.eq_ignore_ascii_case("series") {
+            "series"
+        } else {
+            "movie"
+        };
+        let key = format!("{mt}:{}", id.trim().to_ascii_lowercase());
+        coalesce_meta_detail_flight(key, || self.fetch_meta_detail(mt, id)).await
     }
 
     pub async fn fetch_meta_detail(&self, media_type: &str, id: &str) -> Result<MetaDetail> {
@@ -6384,24 +6819,171 @@ impl StremioClient {
     /// Persists to `%APPDATA%\aether-gpui\catalog_cache.json` and falls back per-rail to cache!
     pub async fn fetch_home_bundle(&self) -> Result<HomeCatalogBundle> {
         let today = Utc::now().date_naive();
-        // Wave 1: Primary top, top-rated, and released new-release catalogs in parallel
-        let (
-            movies_res,
-            series_res,
-            top_rated_movies_res,
-            top_rated_series_res,
-            new_movies_res,
-            new_series_res,
-        ) = tokio::join!(
-            self.fetch_top_catalog("movie"),
-            self.fetch_top_catalog("series"),
-            self.fetch_top_rated_catalog("movie", None, 0),
-            self.fetch_top_rated_catalog("series", None, 0),
-            self.fetch_released_new_releases("movie"),
-            self.fetch_released_new_releases("series"),
-        );
+        // Shared concurrency limiter (8 in-flight max over our pooled H2 client) so the 6
+        // independent Cinemeta genre rails overlap directly with Wave 1 & Hero slide enrichment!
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
 
         let cached_home = global_catalog_cache().read().home_bundle.clone();
+
+        // Branch B: 6 independent Cinemeta genre rails launched immediately at T=0 alongside Wave 1
+        let genre_rails_fut = async {
+            let fetch_genre_bounded = |mt: &'static str, genre: &'static str| {
+                let sem = Arc::clone(&sem);
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    self.fetch_genre_catalog(mt, genre).await
+                }
+            };
+            tokio::join!(
+                fetch_genre_bounded("movie", "Sci-Fi"),
+                fetch_genre_bounded("movie", "Thriller"),
+                fetch_genre_bounded("movie", "Action"),
+                fetch_genre_bounded("series", "Crime"),
+                fetch_genre_bounded("movie", "Animation"),
+                fetch_genre_bounded("series", "Animation"),
+            )
+        };
+
+        // Branch A: Primary Wave-1 rails -> 5 Hero Slide enrichments via `fetch_meta_detail_fast`
+        let primary_and_hero_fut = async {
+            let fetch_top_bounded = |mt: &'static str| {
+                let sem = Arc::clone(&sem);
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    self.fetch_top_catalog(mt).await
+                }
+            };
+            let fetch_top_rated_bounded = |mt: &'static str| {
+                let sem = Arc::clone(&sem);
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    self.fetch_top_rated_catalog(mt, None, 0).await
+                }
+            };
+            let fetch_new_bounded = |mt: &'static str| {
+                let sem = Arc::clone(&sem);
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    self.fetch_released_new_releases(mt).await
+                }
+            };
+
+            let (
+                movies_res,
+                series_res,
+                top_rated_movies_res,
+                top_rated_series_res,
+                new_movies_res,
+                new_series_res,
+            ) = tokio::join!(
+                fetch_top_bounded("movie"),
+                fetch_top_bounded("series"),
+                fetch_top_rated_bounded("movie"),
+                fetch_top_rated_bounded("series"),
+                fetch_new_bounded("movie"),
+                fetch_new_bounded("series"),
+            );
+
+            let pick_or_cache = |res: Result<Vec<MetaSummary>>,
+                                 fallback: Option<&Vec<MetaSummary>>|
+             -> Vec<MetaSummary> {
+                match res {
+                    Ok(list) if !list.is_empty() => list,
+                    _ => fallback.cloned().unwrap_or_default(),
+                }
+            };
+
+            let trending_movies = pick_or_cache(
+                movies_res,
+                cached_home.as_ref().map(|c| &c.trending_movies),
+            );
+            let popular_series = pick_or_cache(
+                series_res,
+                cached_home.as_ref().map(|c| &c.popular_series),
+            );
+            let top_rated_movies = pick_or_cache(
+                top_rated_movies_res,
+                cached_home.as_ref().map(|c| &c.top_rated_movies),
+            );
+            let top_rated_series = pick_or_cache(
+                top_rated_series_res,
+                cached_home.as_ref().map(|c| &c.top_rated_series),
+            );
+            let cached_new_movies = cached_home
+                .as_ref()
+                .map(|c| filter_released_new_releases(c.new_releases_movies.clone(), today));
+            let cached_new_series = cached_home
+                .as_ref()
+                .map(|c| filter_released_new_releases(c.new_releases_series.clone(), today));
+            let new_releases_movies = pick_or_cache(new_movies_res, cached_new_movies.as_ref());
+            let new_releases_series = pick_or_cache(new_series_res, cached_new_series.as_ref());
+
+            if trending_movies.is_empty() && popular_series.is_empty() {
+                return Err(anyhow!(
+                    "Cinemeta kataloguna ulaşılamadı. İnternet bağlantınızı kontrol edip yeniden deneyin."
+                ));
+            }
+
+            let mut hero_candidates: Vec<MetaSummary> = Vec::new();
+            let mut hero_seen: HashSet<String> = HashSet::new();
+            for m in trending_movies
+                .iter()
+                .filter(|m| m.background.is_some() && m.imdb_rating.is_some())
+                .take(3)
+                .chain(
+                    popular_series
+                        .iter()
+                        .filter(|s| s.background.is_some() && s.imdb_rating.is_some())
+                        .take(2),
+                )
+                .chain(trending_movies.iter().take(5))
+                .chain(popular_series.iter().take(3))
+            {
+                if hero_seen.insert(format!("{}:{}", m.media_type, m.id)) {
+                    hero_candidates.push(m.clone());
+                    if hero_candidates.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+
+            let hero_futs = hero_candidates.iter().map(|cand| {
+                let sem = Arc::clone(&sem);
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    match self.fetch_meta_detail_fast(&cand.media_type, &cand.id).await {
+                        Ok(detail) => (detail, true),
+                        Err(_) => (cand.to_fallback_detail(), false),
+                    }
+                }
+            });
+            let hero_slides_fetched = join_all(hero_futs).await;
+
+            Ok((
+                trending_movies,
+                popular_series,
+                top_rated_movies,
+                top_rated_series,
+                new_releases_movies,
+                new_releases_series,
+                hero_slides_fetched,
+            ))
+        };
+
+        let (
+            primary_res,
+            (scifi_res, thriller_res, action_res, crime_res, anim_movies_res, anim_series_res),
+        ) = tokio::join!(primary_and_hero_fut, genre_rails_fut);
+
+        let (
+            trending_movies,
+            popular_series,
+            top_rated_movies,
+            top_rated_series,
+            new_releases_movies,
+            new_releases_series,
+            hero_slides_fetched,
+        ) = primary_res?;
 
         let pick_or_cache = |res: Result<Vec<MetaSummary>>,
                              fallback: Option<&Vec<MetaSummary>>|
@@ -6411,86 +6993,6 @@ impl StremioClient {
                 _ => fallback.cloned().unwrap_or_default(),
             }
         };
-
-        let trending_movies = pick_or_cache(
-            movies_res,
-            cached_home.as_ref().map(|c| &c.trending_movies),
-        );
-        let popular_series = pick_or_cache(
-            series_res,
-            cached_home.as_ref().map(|c| &c.popular_series),
-        );
-        let top_rated_movies = pick_or_cache(
-            top_rated_movies_res,
-            cached_home.as_ref().map(|c| &c.top_rated_movies),
-        );
-        let top_rated_series = pick_or_cache(
-            top_rated_series_res,
-            cached_home.as_ref().map(|c| &c.top_rated_series),
-        );
-        let cached_new_movies = cached_home
-            .as_ref()
-            .map(|c| filter_released_new_releases(c.new_releases_movies.clone(), today));
-        let cached_new_series = cached_home
-            .as_ref()
-            .map(|c| filter_released_new_releases(c.new_releases_series.clone(), today));
-        let new_releases_movies = pick_or_cache(new_movies_res, cached_new_movies.as_ref());
-        let new_releases_series = pick_or_cache(new_series_res, cached_new_series.as_ref());
-
-        if trending_movies.is_empty() && popular_series.is_empty() {
-            return Err(anyhow!(
-                "Cinemeta kataloguna ulaşılamadı. İnternet bağlantınızı kontrol edip yeniden deneyin."
-            ));
-        }
-
-        // Wave 2: Curated genre rails + up to 5 Hero Slides concurrently
-        let mut hero_candidates: Vec<MetaSummary> = Vec::new();
-        let mut hero_seen: HashSet<String> = HashSet::new();
-        for m in trending_movies
-            .iter()
-            .filter(|m| m.background.is_some() && m.imdb_rating.is_some())
-            .take(3)
-            .chain(
-                popular_series
-                    .iter()
-                    .filter(|s| s.background.is_some() && s.imdb_rating.is_some())
-                    .take(2),
-            )
-            .chain(trending_movies.iter().take(5))
-            .chain(popular_series.iter().take(3))
-        {
-            if hero_seen.insert(format!("{}:{}", m.media_type, m.id)) {
-                hero_candidates.push(m.clone());
-                if hero_candidates.len() >= 5 {
-                    break;
-                }
-            }
-        }
-
-        let hero_futs = hero_candidates.iter().map(|cand| async move {
-            match self.fetch_meta_detail(&cand.media_type, &cand.id).await {
-                Ok(detail) => (detail, true),
-                Err(_) => (cand.to_fallback_detail(), false),
-            }
-        });
-
-        let (
-            hero_slides_fetched,
-            scifi_res,
-            thriller_res,
-            action_res,
-            crime_res,
-            anim_movies_res,
-            anim_series_res,
-        ) = tokio::join!(
-            join_all(hero_futs),
-            self.fetch_genre_catalog("movie", "Sci-Fi"),
-            self.fetch_genre_catalog("movie", "Thriller"),
-            self.fetch_genre_catalog("movie", "Action"),
-            self.fetch_genre_catalog("series", "Crime"),
-            self.fetch_genre_catalog("movie", "Animation"),
-            self.fetch_genre_catalog("series", "Animation"),
-        );
 
         let interleave_dedup = |a: Vec<MetaSummary>, b: Vec<MetaSummary>| -> Vec<MetaSummary> {
             let mut out = Vec::new();
@@ -7832,6 +8334,8 @@ mod tests {
             seasons: Vec::new(),
             trailer_yt_id: Some("U2Qp5pL3ovA".to_string()),
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         // CatalogCache hydrates legacy trailer_yt_id into trailers and checks hero_slides too
@@ -8392,6 +8896,8 @@ mod tests {
             seasons: Vec::new(),
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         {
@@ -8528,7 +9034,7 @@ mod tests {
         assert!(!parsed.titles.iter().any(|t| t.id == "tt8880003"));
         assert!(!parsed.titles.iter().any(|t| t.id == "tt8880004"));
 
-        // Turkish title + UX380 poster resize + year + cast parsing
+        // Turkish title + UX340 poster resize + year + cast parsing
         let winter = &parsed.titles[0];
         assert_eq!(winter.id, "tt2758880");
         assert_eq!(winter.name, "Kış Uykusu");
@@ -8536,7 +9042,7 @@ mod tests {
         assert_eq!(winter.release_info.as_deref(), Some("2014"));
         assert_eq!(
             winter.poster.as_deref(),
-            Some("https://m.media-amazon.com/images/M/MV5BWinter._V1_QL75_UX380_.jpg")
+            Some("https://m.media-amazon.com/images/M/MV5BWinter._V1_QL75_UX340_.jpg")
         );
         assert_eq!(
             parsed.title_casts.get("tt2758880"),
@@ -8553,7 +9059,7 @@ mod tests {
         assert_eq!(parsed.titles[2].media_type, "series");
         assert_eq!(
             parsed.titles[2].poster.as_deref(),
-            Some("https://live.metahub.space/poster/medium/tt7366338/img")
+            Some("https://images.metahub.space/poster/medium/tt7366338/img")
         );
         assert_eq!(parsed.titles[3].media_type, "series");
         assert_eq!(parsed.titles[4].media_type, "movie");
@@ -9057,6 +9563,8 @@ mod tests {
             seasons: Vec::new(),
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         let base = Utc::now();
@@ -9166,6 +9674,8 @@ mod tests {
             seasons: Vec::new(),
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         // 1. Fill to META_DETAIL_MEM_CACHE_MAX (128), touch entry #0 via cached_meta_detail, then overflow
@@ -9261,6 +9771,8 @@ mod tests {
             seasons: Vec::new(),
             trailer_yt_id: None,
             trailers: Vec::new(),
+            awards: None,
+            country: None,
         };
 
         // 1. Isolated OnceLock proof: seeding before first access triggers ZERO fallback disk reads!
@@ -9846,5 +10358,112 @@ mod tests {
 
             srv.abort();
         });
+    }
+
+    #[test]
+    fn canonical_metahub_urls_and_awards_country_parsing() {
+        assert_eq!(
+            metahub_poster_url("tt15239678").as_deref(),
+            Some("https://images.metahub.space/poster/medium/tt15239678/img")
+        );
+        assert_eq!(
+            metahub_background_url("tt15239678").as_deref(),
+            Some("https://images.metahub.space/background/medium/tt15239678/img")
+        );
+        assert_eq!(
+            canonicalize_metahub_url("https://live.metahub.space/poster/medium/tt15239678/img"),
+            "https://images.metahub.space/poster/medium/tt15239678/img"
+        );
+
+        let payload = json!({
+            "meta": {
+                "id": "tt15239678",
+                "type": "movie",
+                "name": "Dune: Part Two",
+                "poster": "https://live.metahub.space/poster/medium/tt15239678/img",
+                "background": "https://live.metahub.space/background/medium/tt15239678/img",
+                "awards": "Won 2 Oscars. 126 wins &amp; 375 nominations total",
+                "country": "United States, Canada"
+            }
+        });
+        let detail = parse_cinemeta_detail(&payload, "movie").expect("parse detail");
+        assert_eq!(
+            detail.poster.as_deref(),
+            Some("https://images.metahub.space/poster/medium/tt15239678/img")
+        );
+        assert_eq!(
+            detail.background.as_deref(),
+            Some("https://images.metahub.space/background/medium/tt15239678/img")
+        );
+        assert_eq!(
+            detail.awards.as_deref(),
+            Some("Won 2 Oscars. 126 wins & 375 nominations total")
+        );
+        assert_eq!(detail.country.as_deref(), Some("United States, Canada"));
+
+        assert_eq!(
+            format_awards_tr("Won 2 Oscars. 126 wins & 375 nominations total").as_deref(),
+            Some("2 Oscar · 126 Ödül")
+        );
+        assert_eq!(
+            format_awards_tr("Nominated for 5 Oscars. 12 wins & 40 nominations total").as_deref(),
+            Some("5 Oscar Adaylığı · 12 Ödül")
+        );
+        assert_eq!(
+            format_awards_tr("Won 16 Primetime Emmys. 155 wins & 247 nominations total").as_deref(),
+            Some("16 Emmy · 155 Ödül")
+        );
+        assert_eq!(
+            format_awards_tr("18 wins & 42 nominations total").as_deref(),
+            Some("18 Ödül")
+        );
+        assert_eq!(format_awards_tr("N/A"), None);
+        assert_eq!(format_awards_tr("   "), None);
+    }
+
+    #[test]
+    fn meta_detail_single_flight_coalesces_concurrent_requests() {
+        let rt = crate::tokio_runtime();
+        let hits = Arc::new(AtomicU64::new(0));
+
+        let (r1, r2) = rt.block_on(async {
+            let key = format!("movie:tt_sf_{}", uuid::Uuid::new_v4());
+            let h1 = Arc::clone(&hits);
+            let h2 = Arc::clone(&hits);
+            let k1 = key.clone();
+            let k2 = key;
+            let f1 = coalesce_meta_detail_flight(k1, || async move {
+                h1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(MetaSummary {
+                    id: "tt15239678".to_string(),
+                    media_type: "movie".to_string(),
+                    name: "Dune: Part Two".to_string(),
+                    poster: None,
+                    background: None,
+                    logo: None,
+                    description: None,
+                    release_info: Some("2024".to_string()),
+                    imdb_rating: Some("8.5".to_string()),
+                    genres: vec!["Sci-Fi".to_string()],
+                    runtime: Some("166 min".to_string()),
+                }
+                .to_fallback_detail())
+            });
+            let f2 = coalesce_meta_detail_flight(k2, || async move {
+                h2.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Err(anyhow!("follower must never execute loader"))
+            });
+            tokio::join!(f1, f2)
+        });
+
+        assert_eq!(r1.expect("leader ok").id, "tt15239678");
+        assert_eq!(r2.expect("follower ok").id, "tt15239678");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must coalesce onto a single loader execution"
+        );
     }
 }

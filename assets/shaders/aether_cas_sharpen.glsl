@@ -1,10 +1,11 @@
-//!HOOK MAIN
+//!HOOK OUTPUT
 //!BIND HOOKED
 //!DESC Aether AMD FidelityFX CAS Sharpen
 
 // Fast single-pass Contrast Adaptive Sharpening inspired by AMD FidelityFX CAS.
-// Sharpens fine texture and soft edges while attenuating high-contrast boundaries
-// to prevent ringing/halos. Cost: 5 texture taps (<0.3ms GPU at 1080p/4K).
+// Runs at OUTPUT (post-scaling & post-HDR-tone-mapping in normalized display RGB)
+// so both SDR and HDR10/Dolby Vision streams sharpen cleanly without clipping.
+// Cost: 5 texture taps (<0.3ms GPU at 1080p/4K).
 
 vec4 hook() {
     const float SHARPNESS = 0.78;

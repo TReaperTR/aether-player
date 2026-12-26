@@ -1,14 +1,13 @@
 use anyhow::{anyhow, Result};
-use futures::future::select_ok;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::discover::resize_imdb_poster_url;
+use super::imdb_http::post_imdb_graphql;
 use super::stremio::{is_imdb_id, metahub_background_url, metahub_poster_url, MetaSummary};
 use crate::core::translate::decode_html_entities;
 
@@ -17,10 +16,6 @@ pub const IMDB_PERSON_GRAPHQL_FALLBACK_URL: &str = "https://api.graphql.imdb.com
 pub const IMDB_PERSON_TIMEOUT_SECS: u64 = 6;
 pub const IMDB_PERSON_CACHE_TTL_SECS: u64 = 30 * 60;
 const IMDB_PERSON_CACHE_MAX_ENTRIES: usize = 128;
-
-/// Browser User-Agent paired with mandatory `x-imdb-client-name: imdb-web-next` header
-/// (omitting `x-imdb-client-name` triggers CloudFront HTTP 403).
-const IMDB_PERSON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Single-round-trip IMDb GraphQL query (`mainSearch(NAME)`) fetching portrait, bio,
 /// professions, `knownFor`, and full `credits` (with `episodeCredits` inside `Cast`/`Crew`
@@ -396,65 +391,17 @@ fn put_cached_person_profile(key: String, profile: PersonProfile) {
 }
 
 // ============================================================================
-// POOLED HTTP/2 + IPv4 IMDB GRAPHQL CLIENT (SIMULTANEOUS MIRROR RACE)
+// SHARED POOLED HTTP/2 IMDB GRAPHQL DISPATCH
 // ============================================================================
 
-fn person_pooled_http2_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(IMDB_PERSON_TIMEOUT_SECS))
-            .user_agent(IMDB_PERSON_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-fn person_pooled_http1_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .http1_only()
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(IMDB_PERSON_TIMEOUT_SECS))
-            .user_agent(IMDB_PERSON_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-async fn post_single_person_graphql(
-    client: &'static reqwest::Client,
-    url: &'static str,
-    body_bytes: Vec<u8>,
-) -> Result<Value> {
-    let resp = client
-        .post(url)
-        .timeout(Duration::from_secs(IMDB_PERSON_TIMEOUT_SECS))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header("x-imdb-client-name", "imdb-web-next")
-        .body(body_bytes)
-        .send()
-        .await
-        .map_err(|e| anyhow!("IMDb PersonFilmography POST {url} failed: {e:#}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!(
-            "HTTP {} from IMDb PersonFilmography {url}",
-            status.as_u16()
-        ));
-    }
-    let val: Value = resp.json().await?;
+async fn post_imdb_person_fast(name: &str) -> Result<Value> {
+    let val = post_imdb_graphql(
+        IMDB_PERSON_FILMOGRAPHY_QUERY,
+        json!({ "term": name.trim() }),
+        Some("PersonFilmography"),
+        IMDB_PERSON_TIMEOUT_SECS,
+    )
+    .await?;
     // Ignore `extensions.entitlements.inUse: true` whenever `data.mainSearch` is populated!
     if val
         .get("data")
@@ -471,66 +418,10 @@ async fn post_single_person_graphql(
             return Err(anyhow!("IMDb PersonFilmography GraphQL error: {msg}"));
         }
         return Err(anyhow!(
-            "missing data.mainSearch in PersonFilmography response from {url}"
+            "missing data.mainSearch in PersonFilmography response"
         ));
     }
     Ok(val)
-}
-
-async fn post_imdb_person_fast(name: &str) -> Result<Value> {
-    let payload = json!({
-        "operationName": "PersonFilmography",
-        "query": IMDB_PERSON_FILMOGRAPHY_QUERY,
-        "variables": { "term": name.trim() },
-    });
-    let body_bytes = serde_json::to_vec(&payload)?;
-
-    let plan: [(&'static str, &'static reqwest::Client, u64); 4] = [
-        (
-            IMDB_PERSON_GRAPHQL_PRIMARY_URL,
-            person_pooled_http2_client(),
-            0,
-        ),
-        (
-            IMDB_PERSON_GRAPHQL_FALLBACK_URL,
-            person_pooled_http2_client(),
-            0,
-        ),
-        (
-            IMDB_PERSON_GRAPHQL_PRIMARY_URL,
-            person_pooled_http1_client(),
-            950,
-        ),
-        (
-            IMDB_PERSON_GRAPHQL_FALLBACK_URL,
-            person_pooled_http1_client(),
-            1000,
-        ),
-    ];
-
-    let probes: Vec<_> = plan
-        .into_iter()
-        .map(|(url, client, delay_ms)| {
-            let bytes = body_bytes.clone();
-            Box::pin(async move {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                post_single_person_graphql(client, url, bytes).await
-            })
-        })
-        .collect();
-
-    tokio::time::timeout(Duration::from_secs(IMDB_PERSON_TIMEOUT_SECS), async move {
-        match select_ok(probes).await {
-            Ok((val, _remaining)) => Ok(val),
-            Err(last_err) => Err(anyhow!(
-                "all IMDb PersonFilmography mirrors failed: {last_err}"
-            )),
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("IMDb PersonFilmography timed out after {IMDB_PERSON_TIMEOUT_SECS}s"))?
 }
 
 // ============================================================================
@@ -740,7 +631,7 @@ fn score_credit_candidate(c: &CreditCandidate) -> f64 {
 /// Ignores `extensions.entitlements` telemetry whenever `data.mainSearch` is populated,
 /// filters `miscellaneous`/`self`/`archive_footage` clutter, penalizes 1–2 ep TV cameos,
 /// boosts major breakout roles, deduplicates by IMDb `tt...` ID keeping the best role/character,
-/// decodes HTML entities, resizes portrait (`UX280`) and poster (`UX380`) URLs, and localizes
+/// decodes HTML entities, resizes portrait (`UX280`) and poster (`UX340`) URLs, and localizes
 /// professions to Turkish.
 pub fn parse_imdb_person_response(val: &Value) -> Result<PersonProfile> {
     let main_search = val
@@ -1227,7 +1118,7 @@ mod tests {
         assert_eq!(justified.release_info.as_deref(), Some("2010–2015"));
         assert_eq!(
             justified.poster.as_deref(),
-            Some("https://m.media-amazon.com/images/M/MV5BJustified._V1_QL75_UX380_.jpg")
+            Some("https://m.media-amazon.com/images/M/MV5BJustified._V1_QL75_UX340_.jpg")
         );
 
         // Fallout (breakout 17 ep, 310k votes, 8.3) has Metahub poster fallback and ranks ABOVE 1-ep Big Bang cameo!
@@ -1258,7 +1149,7 @@ mod tests {
         );
         assert_eq!(
             fallout.poster.as_deref(),
-            Some("https://live.metahub.space/poster/medium/tt12637874/img")
+            Some("https://images.metahub.space/poster/medium/tt12637874/img")
         );
         let summary = fallout.to_meta_summary();
         assert_eq!(summary.id, "tt12637874");
@@ -1266,7 +1157,7 @@ mod tests {
         assert_eq!(summary.name, "Fallout");
         assert_eq!(
             summary.background.as_deref(),
-            Some("https://live.metahub.space/background/medium/tt12637874/img")
+            Some("https://images.metahub.space/background/medium/tt12637874/img")
         );
 
         // HTML entities decoded in movie title

@@ -269,25 +269,74 @@ impl HoverDelayMode {
 #[serde(rename_all = "snake_case")]
 pub enum ShaderProfile {
     #[default]
+    #[serde(alias = "Off")]
     Off,
+    #[serde(rename = "pure_4k_hdr", alias = "pure4k_hdr", alias = "Pure4kHdr")]
+    Pure4kHdr,
+    #[serde(alias = "Cas", alias = "cinema_clarity", alias = "CinemaClarity")]
     Cas,
+    #[serde(
+        alias = "Anime4kFast",
+        alias = "Anime4K",
+        alias = "anime_crisp",
+        alias = "AnimeCrisp"
+    )]
     Anime4kFast,
+    #[serde(rename = "fast_1080p", alias = "fast1080p", alias = "Fast1080p")]
+    Fast1080p,
 }
 
 impl ShaderProfile {
+    pub const ALL: &'static [ShaderProfile] = &[
+        ShaderProfile::Off,
+        ShaderProfile::Pure4kHdr,
+        ShaderProfile::Cas,
+        ShaderProfile::Anime4kFast,
+        ShaderProfile::Fast1080p,
+    ];
+
+    /// Canonical config string key for lossless persistence of all 5 shader profiles.
+    pub fn as_config_key(self) -> &'static str {
+        match self {
+            ShaderProfile::Off => "off",
+            ShaderProfile::Pure4kHdr => "pure_4k_hdr",
+            ShaderProfile::Cas => "cinema_clarity",
+            ShaderProfile::Anime4kFast => "anime_crisp",
+            ShaderProfile::Fast1080p => "fast_1080p",
+        }
+    }
+
+    /// Parses any canonical or legacy config string key losslessly into a `ShaderProfile`.
+    pub fn from_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "pure_4k_hdr" | "pure4k_hdr" | "pure4khdr" | "hdr" | "4k" => Some(Self::Pure4kHdr),
+            "cas" | "cinema_clarity" | "cinemaclarity" => Some(Self::Cas),
+            "anime4k_fast" | "anime4kfast" | "anime4k" | "anime_crisp" | "animecrisp" => {
+                Some(Self::Anime4kFast)
+            }
+            "fast_1080p" | "fast1080p" | "fast" => Some(Self::Fast1080p),
+            _ => None,
+        }
+    }
+
     pub fn label_tr(self) -> &'static str {
         match self {
-            ShaderProfile::Off => "Saf 4K / HDR",
+            ShaderProfile::Off => "Kapalı",
+            ShaderProfile::Pure4kHdr => "Saf 4K / HDR",
             ShaderProfile::Cas => "AMD CAS Netleştirme",
             ShaderProfile::Anime4kFast => "Anime4K Hızlı",
+            ShaderProfile::Fast1080p => "Hızlı 1080p · CAS",
         }
     }
 
     pub fn label_en(self) -> &'static str {
         match self {
-            ShaderProfile::Off => "Pure Native 4K / HDR",
+            ShaderProfile::Off => "Off",
+            ShaderProfile::Pure4kHdr => "Pure Native 4K / HDR",
             ShaderProfile::Cas => "AMD CAS Sharpen",
             ShaderProfile::Anime4kFast => "Anime4K Fast",
+            ShaderProfile::Fast1080p => "Fast 1080p · CAS",
         }
     }
 }
@@ -776,6 +825,8 @@ pub struct AppConfig {
     pub dismissed_update_version: Option<String>,
     #[serde(default)]
     pub dismissed_ids: HashSet<String>,
+    #[serde(default)]
+    pub download_dir: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -818,6 +869,7 @@ impl Default for AppConfig {
             auto_download_updates: true,
             dismissed_update_version: None,
             dismissed_ids: HashSet::new(),
+            download_dir: None,
         }
     }
 }
@@ -867,6 +919,15 @@ impl AppConfig {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
             .collect();
+
+        if let Some(ref dir) = self.download_dir {
+            let clean = dir.trim();
+            if clean.is_empty() {
+                self.download_dir = None;
+            } else if clean.len() != dir.len() {
+                self.download_dir = Some(clean.to_string());
+            }
+        }
     }
 
     pub fn dismiss_title(&mut self, id: &str) -> bool {
@@ -952,9 +1013,9 @@ impl AppConfig {
 }
 
 /// Content-aware automatic MPV shader profile selector:
-/// - Anime / Animation -> `ShaderProfile::Anime4kFast`
-/// - Native 4K / HDR / Dolby Vision -> `ShaderProfile::Off`
-/// - 1080p / 720p live-action -> `ShaderProfile::Cas`
+/// - Native 4K / UHD / HDR / Dolby Vision (including 4K HDR/DV animation & anime) -> `ShaderProfile::Pure4kHdr`
+/// - SDR Anime / Animation (<= 1080p) -> `ShaderProfile::Anime4kFast`
+/// - SDR 1080p / 720p live-action -> `ShaderProfile::Cas`
 pub fn select_auto_shader_profile(
     media_type: &str,
     imdb_or_id: &str,
@@ -965,6 +1026,12 @@ pub fn select_auto_shader_profile(
     is_hdr: bool,
     is_dv: bool,
 ) -> ShaderProfile {
+    let res = resolution.to_ascii_lowercase();
+    let is_4k = matches!(res.as_str(), "4k" | "2160p" | "uhd") || width >= 3000 || height >= 1600;
+    if is_4k || is_hdr || is_dv {
+        return ShaderProfile::Pure4kHdr;
+    }
+
     let mt = media_type.to_ascii_lowercase();
     let id_lower = imdb_or_id.to_ascii_lowercase();
     let is_anime = id_lower.starts_with("kitsu:")
@@ -977,12 +1044,6 @@ pub fn select_auto_shader_profile(
 
     if is_anime {
         return ShaderProfile::Anime4kFast;
-    }
-
-    let res = resolution.to_ascii_lowercase();
-    let is_4k = matches!(res.as_str(), "4k" | "2160p" | "uhd") || width >= 3000 || height >= 1600;
-    if is_4k || is_hdr || is_dv {
-        return ShaderProfile::Off;
     }
 
     ShaderProfile::Cas
@@ -1110,18 +1171,111 @@ mod tests {
 
     #[test]
     fn auto_shader_classification() {
+        // SDR 1080p Animation/Anime -> Anime4kFast
         assert_eq!(
             select_auto_shader_profile("series", "tt1", &["Animation".into()], "1080p", 1920, 1080, false, false),
             ShaderProfile::Anime4kFast
         );
         assert_eq!(
-            select_auto_shader_profile("movie", "tt1", &["Sci-Fi".into()], "4k", 3840, 2160, true, false),
-            ShaderProfile::Off
+            select_auto_shader_profile("anime", "kitsu:1234", &[], "1080p", 1920, 1080, false, false),
+            ShaderProfile::Anime4kFast
         );
+        // 4K / HDR / DV live-action -> Pure4kHdr
+        assert_eq!(
+            select_auto_shader_profile("movie", "tt1", &["Sci-Fi".into()], "4k", 3840, 2160, true, false),
+            ShaderProfile::Pure4kHdr
+        );
+        // 4K HDR/DV Animation/Anime (e.g. Pixar, Spider-Verse, Arcane) MUST select Pure4kHdr AHEAD of is_anime!
+        assert_eq!(
+            select_auto_shader_profile("movie", "tt9362722", &["Animation".into(), "Action".into()], "4k", 3840, 2160, true, true),
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            select_auto_shader_profile("series", "tt11126994", &["Animation".into()], "1080p", 1920, 1080, true, false),
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            select_auto_shader_profile("series", "tt11126994", &["Animation".into()], "1080p", 1920, 1080, false, true),
+            ShaderProfile::Pure4kHdr
+        );
+        assert_eq!(
+            select_auto_shader_profile("movie", "mal:5114", &["Anime".into()], "2160p", 3840, 2160, false, false),
+            ShaderProfile::Pure4kHdr
+        );
+        // SDR 1080p live-action -> Cas
         assert_eq!(
             select_auto_shader_profile("series", "tt1", &["Crime".into()], "1080p", 1920, 1080, false, false),
             ShaderProfile::Cas
         );
+    }
+
+    #[test]
+    fn shader_profile_lossless_config_roundtrip_and_download_dir_compat() {
+        assert_eq!(ShaderProfile::ALL.len(), 5);
+        for &profile in ShaderProfile::ALL {
+            let key = profile.as_config_key();
+            assert_eq!(
+                ShaderProfile::from_config_key(key),
+                Some(profile),
+                "config key roundtrip failed for {profile:?}"
+            );
+            let encoded = serde_json::to_string(&profile).expect("serialize ShaderProfile");
+            let decoded: ShaderProfile =
+                serde_json::from_str(&encoded).expect("deserialize ShaderProfile");
+            assert_eq!(decoded, profile, "serde roundtrip failed for {profile:?}");
+
+            // Canonical config key must also deserialize directly via serde
+            let from_key_json: ShaderProfile =
+                serde_json::from_str(&format!("\"{key}\"")).expect("deserialize config key");
+            assert_eq!(from_key_json, profile);
+        }
+
+        // Specifically verify Off and Fast1080p are never coerced to Pure4kHdr or Cas
+        assert_eq!(ShaderProfile::from_config_key("off"), Some(ShaderProfile::Off));
+        assert_eq!(
+            ShaderProfile::from_config_key("fast_1080p"),
+            Some(ShaderProfile::Fast1080p)
+        );
+        assert_eq!(
+            ShaderProfile::from_config_key("pure_4k_hdr"),
+            Some(ShaderProfile::Pure4kHdr)
+        );
+        assert_eq!(ShaderProfile::from_config_key("cas"), Some(ShaderProfile::Cas));
+        assert_eq!(
+            ShaderProfile::from_config_key("anime4k_fast"),
+            Some(ShaderProfile::Anime4kFast)
+        );
+        assert_eq!(ShaderProfile::from_config_key("unknown_mode"), None);
+
+        // Legacy v0.6.0 config.json omitting download_dir loads cleanly as None
+        let legacy: AppConfig = serde_json::from_str(r#"{"theme":"fusion"}"#).unwrap();
+        assert!(legacy.download_dir.is_none());
+        assert!(AppConfig::default().download_dir.is_none());
+
+        // download_dir roundtrip + whitespace sanitization
+        let mut cfg = AppConfig {
+            download_dir: Some("  D:\\Media\\AetherDownloads  ".to_string()),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(
+            cfg.download_dir.as_deref(),
+            Some("D:\\Media\\AetherDownloads")
+        );
+        let json = serde_json::to_string(&cfg).expect("serialize AppConfig with download_dir");
+        let parsed: AppConfig =
+            serde_json::from_str(&json).expect("deserialize AppConfig with download_dir");
+        assert_eq!(
+            parsed.download_dir.as_deref(),
+            Some("D:\\Media\\AetherDownloads")
+        );
+
+        let mut blank = AppConfig {
+            download_dir: Some("   ".to_string()),
+            ..Default::default()
+        };
+        blank.sanitize();
+        assert!(blank.download_dir.is_none());
     }
 
     #[test]

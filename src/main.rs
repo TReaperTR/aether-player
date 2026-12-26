@@ -12,11 +12,11 @@ pub mod ui;
 #[cfg(has_app)]
 pub mod app;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -54,6 +54,12 @@ pub fn tokio_handle() -> tokio::runtime::Handle {
 pub const DISK_IMAGE_CACHE_MAX_FILES: usize = 500;
 /// Default disk poster cache ceiling: 200 MiB total.
 pub const DISK_IMAGE_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Trigger periodic background disk cache pruning every 100 writes during long sessions.
+pub const DISK_IMAGE_CACHE_PRUNE_INTERVAL: u64 = 100;
+/// Bounded concurrency for async image HTTP downloads (eliminates 150-thread `spawn_blocking` storms).
+pub const IMAGE_NET_MAX_CONCURRENCY: usize = 12;
+/// Hard safety cap on a single downloaded remote image payload (32 MiB).
+const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Snapshot of on-disk cached poster/backdrop image usage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,13 +215,29 @@ fn clear_disk_image_cache_in_dir(dir: &Path) -> Result<(usize, u64), String> {
     Ok((removed_files, freed_bytes))
 }
 
+static DISK_IMAGE_PRUNE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static DISK_IMAGE_CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Spawns a non-blocking background thread that prunes oldest `.img` poster cache files
 /// whenever count exceeds `max_files` or total size exceeds `max_bytes` (0ms startup impact).
 pub fn prune_disk_image_cache_if_needed(max_files: usize, max_bytes: u64) {
+    if DISK_IMAGE_PRUNE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     let dir = disk_cache_dir().clone();
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("aether-img-prune".to_string())
         .spawn(move || {
+            struct PruneGuard;
+            impl Drop for PruneGuard {
+                fn drop(&mut self) {
+                    DISK_IMAGE_PRUNE_IN_PROGRESS.store(false, Ordering::Release);
+                }
+            }
+            let _guard = PruneGuard;
             let (removed, freed) = prune_disk_image_cache_in_dir(&dir, max_files, max_bytes);
             if removed > 0 {
                 log::debug!(
@@ -224,6 +246,22 @@ pub fn prune_disk_image_cache_if_needed(max_files: usize, max_bytes: u64) {
                 );
             }
         });
+    if spawn_res.is_err() {
+        DISK_IMAGE_PRUNE_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+fn should_trigger_periodic_prune(write_count: u64, interval: u64) -> bool {
+    interval > 0 && write_count > 0 && write_count % interval == 0
+}
+
+fn record_disk_image_cache_write_and_maybe_prune() {
+    let count = DISK_IMAGE_CACHE_WRITE_COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if should_trigger_periodic_prune(count, DISK_IMAGE_CACHE_PRUNE_INTERVAL) {
+        prune_disk_image_cache_if_needed(DISK_IMAGE_CACHE_MAX_FILES, DISK_IMAGE_CACHE_MAX_BYTES);
+    }
 }
 
 /// Returns current `.img` file count, total byte usage, and directory path of the disk cache.
@@ -246,8 +284,57 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Splits an optional `#w=<px>` resize hint fragment from `raw` and canonicalizes
+/// `live.metahub.space` -> `images.metahub.space` so duplicate host aliases share one
+/// disk cache file, one HTTP download, and one decoded GPU image entry.
+pub fn parse_image_url_and_hint(raw: &str) -> (String, Option<u32>) {
+    let trimmed = raw.trim();
+    let (base_raw, frag_opt) = match trimmed.split_once('#') {
+        Some((b, f)) => (b.trim(), Some(f.trim())),
+        None => (trimmed, None),
+    };
+
+    let width_hint = frag_opt.and_then(|frag| {
+        for part in frag.split('&') {
+            let p = part.trim();
+            if let Some(val) = p.strip_prefix("w=").or_else(|| p.strip_prefix("W=")) {
+                if let Ok(px) = val.trim().parse::<u32>() {
+                    if px > 0 {
+                        return Some(px.clamp(64, 2048));
+                    }
+                }
+            }
+        }
+        None
+    });
+
+    let canonical = if base_raw.contains("://live.metahub.space/") {
+        base_raw.replace("://live.metahub.space/", "://images.metahub.space/")
+    } else if let Some(idx) = base_raw
+        .to_ascii_lowercase()
+        .find("://live.metahub.space/")
+    {
+        let mut out = String::with_capacity(base_raw.len() + 2);
+        out.push_str(&base_raw[..idx]);
+        out.push_str("://images.metahub.space/");
+        out.push_str(&base_raw[idx + "://live.metahub.space/".len()..]);
+        out
+    } else {
+        base_raw.to_string()
+    };
+
+    (canonical, width_hint)
+}
+
+/// Canonicalizes an image URI by stripping any `#...` fragment hint and rewriting
+/// `live.metahub.space` -> `images.metahub.space`.
+pub fn canonicalize_image_url(raw: &str) -> String {
+    parse_image_url_and_hint(raw).0
+}
+
 fn image_cache_path(uri: &str) -> PathBuf {
-    image_cache_dir().join(format!("{:016x}.img", fnv1a_64(uri.as_bytes())))
+    let canonical = canonicalize_image_url(uri);
+    image_cache_dir().join(format!("{:016x}.img", fnv1a_64(canonical.as_bytes())))
 }
 
 fn detect_image_content_type(bytes: &[u8]) -> &'static str {
@@ -265,11 +352,10 @@ fn detect_image_content_type(bytes: &[u8]) -> &'static str {
 }
 
 fn candidate_image_urls(uri: &str) -> Vec<String> {
-    let mut urls = vec![uri.to_string()];
-    if uri.contains("://images.metahub.space/") {
-        urls.push(uri.replace("://images.metahub.space/", "://live.metahub.space/"));
-    } else if uri.contains("://live.metahub.space/") {
-        urls.push(uri.replace("://live.metahub.space/", "://images.metahub.space/"));
+    let canonical = canonicalize_image_url(uri);
+    let mut urls = vec![canonical.clone()];
+    if canonical.contains("://images.metahub.space/") {
+        urls.push(canonical.replace("://images.metahub.space/", "://live.metahub.space/"));
     }
     urls
 }
@@ -304,88 +390,228 @@ fn write_image_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-fn shared_image_http_client() -> &'static reqwest::blocking::Client {
-    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+/// Shared async pooled HTTP client for all remote image downloads (`pool_max_idle_per_host(12)`,
+/// `tcp_nodelay(true)`, `12s` timeout). Replaces blocking `reqwest::blocking::Client` storms.
+fn shared_async_image_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
+        reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(IMAGE_NET_MAX_CONCURRENCY)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_nodelay(true)
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .user_agent(APP_USER_AGENT)
             .build()
-            .expect("failed to build reqwest HTTP client")
+            .expect("failed to build async reqwest image HTTP client")
     })
 }
 
-fn prefetch_in_flight_set() -> &'static parking_lot::Mutex<HashSet<String>> {
-    static SET: OnceLock<parking_lot::Mutex<HashSet<String>>> = OnceLock::new();
-    SET.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+fn image_net_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(IMAGE_NET_MAX_CONCURRENCY))
 }
 
-/// Prefetches a remote poster/backdrop URL into the on-disk `.img` cache on a background
-/// blocking worker (0ms UI impact). Skips immediately if the file is already cached or
-/// already in-flight, and commits via atomic temp-sibling write + `rename`.
+type ImageFetchTx =
+    tokio::sync::broadcast::Sender<std::result::Result<(Vec<u8>, String), String>>;
+
+fn image_fetch_in_flight() -> &'static parking_lot::Mutex<HashMap<String, ImageFetchTx>> {
+    static MAP: OnceLock<parking_lot::Mutex<HashMap<String, ImageFetchTx>>> = OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+struct ImageFlightGuard(String);
+impl Drop for ImageFlightGuard {
+    fn drop(&mut self) {
+        image_fetch_in_flight().lock().remove(&self.0);
+    }
+}
+
+/// Fetches remote image bytes asynchronously with:
+/// - Canonical URL normalization (`live.metahub.space` -> `images.metahub.space`) and `#...` fragment stripping
+/// - Non-blocking disk `.img` cache lookup + atomic write-through + periodic prune every 100 writes
+/// - Single-flight deduplication across concurrent `img()` loads and `prefetch_image_to_disk_cache()`
+/// - Bounded network concurrency (`Semaphore(12)`) over a single shared async `reqwest::Client`.
+pub async fn fetch_image_bytes_async(raw_uri: &str) -> anyhow::Result<(Vec<u8>, String)> {
+    let canonical = canonicalize_image_url(raw_uri);
+    if canonical.is_empty()
+        || (!canonical.starts_with("http://") && !canonical.starts_with("https://"))
+    {
+        return Err(anyhow::anyhow!("invalid image URI: {raw_uri}"));
+    }
+
+    let cache_file = image_cache_path(&canonical);
+    // 1. Fast disk cache hit (no network semaphore consumed).
+    let cache_read_path = cache_file.clone();
+    if let Ok(Ok(cached)) = tokio::task::spawn_blocking(move || std::fs::read(&cache_read_path)).await
+    {
+        if cached.len() > 64 {
+            let ct = detect_image_content_type(&cached).to_string();
+            return Ok((cached, ct));
+        }
+    }
+
+    // 2. Single-flight deduplication for concurrent loads of the same canonical image URL.
+    enum ImageFlightSlot {
+        Follower(tokio::sync::broadcast::Receiver<std::result::Result<(Vec<u8>, String), String>>),
+        Leader(ImageFetchTx),
+    }
+
+    let slot = {
+        let mut map = image_fetch_in_flight().lock();
+        if let Some(existing_tx) = map.get(&canonical) {
+            ImageFlightSlot::Follower(existing_tx.subscribe())
+        } else {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            map.insert(canonical.clone(), tx.clone());
+            ImageFlightSlot::Leader(tx)
+        }
+    };
+
+    let leader_tx = match slot {
+        ImageFlightSlot::Follower(mut rx) => match rx.recv().await {
+            Ok(Ok(res)) => return Ok(res),
+            Ok(Err(msg)) => return Err(anyhow::anyhow!("{msg}")),
+            Err(_) => None, // Leader cancelled; fall through and fetch cleanly.
+        },
+        ImageFlightSlot::Leader(tx) => Some(tx),
+    };
+    let _flight_guard = leader_tx.as_ref().map(|_| ImageFlightGuard(canonical.clone()));
+
+    let outcome: anyhow::Result<(Vec<u8>, String)> = async {
+        // 3. Acquire bounded network concurrency slot (`Semaphore(12)`).
+        let _permit = image_net_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("image network semaphore closed"))?;
+
+        // Re-check disk cache in case another task finished right before we acquired the permit.
+        let recheck_path = cache_file.clone();
+        if let Ok(Ok(cached)) =
+            tokio::task::spawn_blocking(move || std::fs::read(&recheck_path)).await
+        {
+            if cached.len() > 64 {
+                let ct = detect_image_content_type(&cached).to_string();
+                return Ok((cached, ct));
+            }
+        }
+
+        let client = shared_async_image_http_client();
+        let candidates = candidate_image_urls(&canonical);
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for target_url in candidates {
+            match client.get(&target_url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let content_type = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    if !status.is_success() {
+                        last_err = Some(anyhow::anyhow!(
+                            "HTTP {} from {}",
+                            status.as_u16(),
+                            target_url
+                        ));
+                        continue;
+                    }
+                    if let Some(len) = resp.content_length() {
+                        if len as usize > MAX_REMOTE_IMAGE_BYTES {
+                            last_err = Some(anyhow::anyhow!(
+                                "image {} exceeds {} byte cap",
+                                target_url,
+                                MAX_REMOTE_IMAGE_BYTES
+                            ));
+                            continue;
+                        }
+                    }
+                    match resp.bytes().await {
+                        Ok(raw) => {
+                            if raw.is_empty() {
+                                last_err = Some(anyhow::anyhow!("empty image from {target_url}"));
+                                continue;
+                            }
+                            if raw.len() > MAX_REMOTE_IMAGE_BYTES {
+                                last_err = Some(anyhow::anyhow!(
+                                    "image {} exceeds {} byte cap",
+                                    target_url,
+                                    MAX_REMOTE_IMAGE_BYTES
+                                ));
+                                continue;
+                            }
+                            let bytes = raw.to_vec();
+                            let ct = content_type.unwrap_or_else(|| {
+                                detect_image_content_type(&bytes).to_string()
+                            });
+                            if bytes.len() > 64 {
+                                let write_path = cache_file.clone();
+                                let write_bytes = bytes.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if write_image_cache_atomic(&write_path, &write_bytes).is_ok() {
+                                        record_disk_image_cache_write_and_maybe_prune();
+                                    }
+                                });
+                            }
+                            return Ok((bytes, ct));
+                        }
+                        Err(e) => last_err = Some(e.into()),
+                    }
+                }
+                Err(e) => last_err = Some(e.into()),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("image HTTP fetch failed: {canonical}")))
+    }
+    .await;
+
+    if let Some(tx) = leader_tx {
+        match &outcome {
+            Ok(pair) => {
+                let _ = tx.send(Ok(pair.clone()));
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+            }
+        }
+    }
+
+    outcome
+}
+
+/// Prefetches a remote poster/backdrop URL into the on-disk `.img` cache over the shared async
+/// `Semaphore(12)` + single-flight pipeline (0ms UI impact, zero extra blocking OS threads).
 pub fn prefetch_image_to_disk_cache(url: String) {
-    let trimmed = url.trim().to_string();
-    if trimmed.is_empty()
-        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+    let canonical = canonicalize_image_url(&url);
+    if canonical.is_empty()
+        || (!canonical.starts_with("http://") && !canonical.starts_with("https://"))
     {
         return;
     }
-    let cache_file = image_cache_path(&trimmed);
+    let cache_file = image_cache_path(&canonical);
     if cache_file.is_file() {
         return;
     }
-    {
-        let mut inflight = prefetch_in_flight_set().lock();
-        if !inflight.insert(trimmed.clone()) {
-            return;
-        }
-    }
 
-    let client = shared_image_http_client().clone();
-    tokio_handle().spawn_blocking(move || {
-        struct InFlightGuard(String);
-        impl Drop for InFlightGuard {
-            fn drop(&mut self) {
-                prefetch_in_flight_set().lock().remove(&self.0);
-            }
-        }
-        let _guard = InFlightGuard(trimmed.clone());
-
-        if cache_file.is_file() {
-            return;
-        }
-        for target_url in candidate_image_urls(&trimmed) {
-            if let Ok(resp) = client.get(&target_url).send() {
-                if resp.status().is_success() {
-                    if let Ok(raw) = resp.bytes() {
-                        if raw.len() > 64 {
-                            let _ = write_image_cache_atomic(&cache_file, &raw);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+    tokio_handle().spawn(async move {
+        let _ = fetch_image_bytes_async(&canonical).await;
     });
 }
 
-/// Real HTTPS client wired into `gpui::Application::with_http_client(...)` so `gpui::img(url)`
-/// automatically fetches, decodes, disk-caches, and GPU-caches remote posters & backdrops via
-/// IPv4-preferred Windows Schannel TLS (with automatic `images.metahub.space` <-> `live.metahub.space` failover).
+/// Real async HTTPS client wired into `gpui::Application::with_http_client(...)` so any GPUI
+/// resource load uses our shared async `reqwest::Client` + `Semaphore(12)` + single-flight +
+/// canonical `images.metahub.space` failover (zero blocking OS thread storms).
 struct ReqwestHttpClient {
-    client: reqwest::blocking::Client,
     user_agent: gpui::http_client::http::HeaderValue,
 }
 
 impl ReqwestHttpClient {
     fn new() -> Self {
+        let _ = shared_async_image_http_client();
         Self {
-            client: shared_image_http_client().clone(),
             user_agent: gpui::http_client::http::HeaderValue::from_static(APP_USER_AGENT),
         }
     }
@@ -405,86 +631,49 @@ impl gpui::http_client::HttpClient for ReqwestHttpClient {
         req: gpui::http_client::http::Request<gpui::http_client::AsyncBody>,
     ) -> BoxFuture<'static, anyhow::Result<gpui::http_client::Response<gpui::http_client::AsyncBody>>>
     {
-        let client = self.client.clone();
         let uri = req.uri().to_string();
         let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
             .unwrap_or(reqwest::Method::GET);
 
         Box::pin(async move {
-            let (tx, rx) = futures::channel::oneshot::channel();
-            tokio_handle().spawn_blocking(move || {
-                let mut pending_cache_write: Option<(PathBuf, Vec<u8>)> = None;
-                let res = (|| -> anyhow::Result<gpui::http_client::Response<gpui::http_client::AsyncBody>> {
-                    let is_get = method == reqwest::Method::GET;
-                    let cache_file = image_cache_path(&uri);
-                    if is_get {
-                        if let Ok(cached) = std::fs::read(&cache_file) {
-                            if cached.len() > 64 {
-                                let ct = detect_image_content_type(&cached);
-                                return Ok(gpui::http_client::Response::builder()
-                                    .status(200)
-                                    .header("content-type", ct)
-                                    .body(gpui::http_client::AsyncBody::from(cached))?);
-                            }
-                        }
+            let join_res = tokio_handle()
+                .spawn(async move {
+                    if method == reqwest::Method::GET {
+                        let (bytes, ct) = fetch_image_bytes_async(&uri).await?;
+                        return gpui::http_client::Response::builder()
+                            .status(200)
+                            .header("content-type", ct)
+                            .body(gpui::http_client::AsyncBody::from(bytes))
+                            .map_err(anyhow::Error::from);
                     }
 
-                    let candidates = if is_get {
-                        candidate_image_urls(&uri)
-                    } else {
-                        vec![uri.clone()]
-                    };
-
-                    let mut last_err: Option<anyhow::Error> = None;
-                    for target_url in candidates {
-                        match client.request(method.clone(), &target_url).send() {
-                            Ok(resp) => {
-                                let status = resp.status().as_u16();
-                                let content_type = resp
-                                    .headers()
-                                    .get(reqwest::header::CONTENT_TYPE)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(|s| s.to_string());
-                                match resp.bytes() {
-                                    Ok(raw) => {
-                                        let bytes = raw.to_vec();
-                                        if (200..300).contains(&status) && !bytes.is_empty() {
-                                            if is_get && bytes.len() > 64 {
-                                                pending_cache_write =
-                                                    Some((cache_file.clone(), bytes.clone()));
-                                            }
-                                            let mut builder =
-                                                gpui::http_client::Response::builder().status(status);
-                                            let ct = content_type.unwrap_or_else(|| {
-                                                detect_image_content_type(&bytes).to_string()
-                                            });
-                                            builder = builder.header("content-type", ct);
-                                            return Ok(builder
-                                                .body(gpui::http_client::AsyncBody::from(bytes))?);
-                                        }
-                                        last_err = Some(anyhow::anyhow!(
-                                            "HTTP {} from {}",
-                                            status,
-                                            target_url
-                                        ));
-                                    }
-                                    Err(e) => last_err = Some(e.into()),
-                                }
-                            }
-                            Err(e) => last_err = Some(e.into()),
-                        }
-                    }
-
-                    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP request failed: {}", uri)))
-                })();
-                // Deliver image bytes to GPUI immediately before touching disk cache
-                let _ = tx.send(res);
-                if let Some((path, bytes)) = pending_cache_write {
-                    let _ = write_image_cache_atomic(&path, &bytes);
-                }
-            });
-            rx.await
-                .map_err(|_| anyhow::anyhow!("image HTTP worker dropped"))?
+                    let canonical = canonicalize_image_url(&uri);
+                    let _permit = image_net_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("image network semaphore closed"))?;
+                    let resp = shared_async_image_http_client()
+                        .request(method, &canonical)
+                        .send()
+                        .await?;
+                    let status = resp.status().as_u16();
+                    let content_type = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let bytes = resp.bytes().await?.to_vec();
+                    let ct = content_type
+                        .unwrap_or_else(|| detect_image_content_type(&bytes).to_string());
+                    gpui::http_client::Response::builder()
+                        .status(status)
+                        .header("content-type", ct)
+                        .body(gpui::http_client::AsyncBody::from(bytes))
+                        .map_err(anyhow::Error::from)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("async image HTTP task failed: {e}"))?;
+            join_res
         })
     }
 }
@@ -588,23 +777,92 @@ pub fn cli_updated_from_version() -> Option<String> {
 }
 
 /// Returns `true` when single-instance Mutex acquisition/forwarding should be bypassed
-/// (automated `--smoke-test`, `--demo-showcase`, or post-self-update `--updated-from` relaunch).
+/// (ONLY automated `--smoke-test` and `--demo-showcase` runs).
+///
+/// Post-self-update `--updated-from=<ver>` launches do NOT bypass single-instance; instead
+/// they retry Mutex acquisition so the updated instance owns both the Mutex and `HWND_MESSAGE`
+/// IPC window for `stremio://` deep-links.
 pub fn should_bypass_single_instance<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let collected: Vec<String> = args
-        .into_iter()
-        .map(|a| a.as_ref().trim().to_string())
-        .collect();
-    if collected
-        .iter()
-        .any(|a| a == "--smoke-test" || a == "--demo-showcase")
-    {
-        return true;
+    args.into_iter().any(|a| {
+        let s = a.as_ref().trim();
+        s == "--smoke-test" || s == "--demo-showcase"
+    })
+}
+
+/// Returns `true` when launched via 1-click self-update (`--updated-from=<ver>`).
+pub fn is_post_update_relaunch<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_updated_from_arg(args).is_some()
+}
+
+pub const UPDATED_FROM_MUTEX_RETRY_ATTEMPTS: usize = 10;
+pub const UPDATED_FROM_MUTEX_RETRY_DELAY_MS: u64 = 100;
+
+/// Non-intrusive Win32 probe checking whether the exiting previous PID still holds the
+/// single-instance named Mutex (never forwards `WM_COPYDATA` and never exits).
+#[cfg(target_os = "windows")]
+fn probe_single_instance_mutex_held() -> bool {
+    use std::ffi::c_void;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const MUTEX_NAME: &str = r"Local\AetherPlayer_SingleInstance_v1";
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16)
+            -> *mut c_void;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
     }
-    parse_updated_from_arg(&collected).is_some()
+
+    let wide: Vec<u16> = MUTEX_NAME.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr());
+        if h.is_null() {
+            false
+        } else {
+            CloseHandle(h);
+            true
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_single_instance_mutex_held() -> bool {
+    false
+}
+
+/// Retries acquiring the single-instance Mutex during `--updated-from` relaunch while the
+/// previous PID exits (up to `max_attempts` × `retry_delay`) without forwarding or exiting,
+/// ensuring the updated instance owns both the Mutex and `HWND_MESSAGE` IPC window.
+pub fn acquire_post_update_single_instance_with<P, A, T>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut probe_mutex_held: P,
+    mut acquire: A,
+) -> Option<T>
+where
+    P: FnMut() -> bool,
+    A: FnMut() -> Option<T>,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if !probe_mutex_held() {
+            if let Some(rx) = acquire() {
+                return Some(rx);
+            }
+        }
+        if attempt + 1 < attempts && !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    acquire()
 }
 
 #[cfg(has_core)]
@@ -639,15 +897,32 @@ fn main() {
     {
         let cli_args: Vec<String> = std::env::args().collect();
         let cli_deep_link = crate::core::win_integration::parse_install_addon_arg(&cli_args);
-        if !should_bypass_single_instance(cli_args.iter().skip(1)) {
-            match crate::core::win_integration::acquire_single_instance_or_forward(
-                cli_deep_link.as_deref(),
-            ) {
-                None => return,
-                Some(rx) => {
+        let bypass = should_bypass_single_instance(cli_args.iter().skip(1));
+        let post_update = is_post_update_relaunch(cli_args.iter().skip(1));
+        if !bypass {
+            if post_update {
+                // Retry acquiring the single-instance Mutex while the exiting pre-update PID
+                // releases it, WITHOUT ever forwarding to or exiting for the old PID!
+                if let Some(rx) = acquire_post_update_single_instance_with(
+                    UPDATED_FROM_MUTEX_RETRY_ATTEMPTS,
+                    Duration::from_millis(UPDATED_FROM_MUTEX_RETRY_DELAY_MS),
+                    probe_single_instance_mutex_held,
+                    || crate::core::win_integration::acquire_single_instance_or_forward(None),
+                ) {
                     *SINGLE_INSTANCE_IPC_RX
                         .get_or_init(|| parking_lot::Mutex::new(None))
                         .lock() = Some(rx);
+                }
+            } else {
+                match crate::core::win_integration::acquire_single_instance_or_forward(
+                    cli_deep_link.as_deref(),
+                ) {
+                    None => return,
+                    Some(rx) => {
+                        *SINGLE_INSTANCE_IPC_RX
+                            .get_or_init(|| parking_lot::Mutex::new(None))
+                            .lock() = Some(rx);
+                    }
                 }
             }
         }
@@ -705,7 +980,7 @@ mod bootstrap_tests {
         let ua = gpui::http_client::HttpClient::user_agent(&client)
             .and_then(|v| v.to_str().ok());
         assert_eq!(ua, Some(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))));
-        assert_eq!(ua, Some("AetherPlayer/0.6.0"));
+        assert_eq!(ua, Some("AetherPlayer/0.7.0"));
     }
 
     #[test]
@@ -741,11 +1016,15 @@ mod bootstrap_tests {
     }
 
     #[test]
-    fn single_instance_bypass_detects_smoke_demo_and_updated_from_flags() {
+    fn single_instance_bypass_only_skips_smoke_and_demo_while_updated_from_retries_mutex() {
         assert!(should_bypass_single_instance(["--smoke-test"]));
         assert!(should_bypass_single_instance(["--demo-showcase"]));
-        assert!(should_bypass_single_instance(["--updated-from=0.5.0"]));
-        assert!(should_bypass_single_instance(["--updated-from", "0.5.0"]));
+        // v0.7.0 fix: `--updated-from` MUST NOT bypass single-instance (so IPC stays active!).
+        assert!(!should_bypass_single_instance(["--updated-from=0.6.0"]));
+        assert!(!should_bypass_single_instance(["--updated-from", "0.6.0"]));
+        assert!(is_post_update_relaunch(["--updated-from=0.6.0"]));
+        assert!(is_post_update_relaunch(["--updated-from", "0.6.0"]));
+        assert!(!is_post_update_relaunch(["--smoke-test"]));
         assert!(!should_bypass_single_instance([
             "--install-addon",
             "stremio://v3-cinemeta.strem.io/manifest.json"
@@ -753,6 +1032,82 @@ mod bootstrap_tests {
         assert!(!should_bypass_single_instance(["--windowed"]));
         let empty: [&str; 0] = [];
         assert!(!should_bypass_single_instance(empty));
+
+        // Retry helper waits until old PID releases Mutex (3 busy probes -> succeeds on 4th).
+        let mut probes = 0usize;
+        let mut acquires = 0usize;
+        let acquired = acquire_post_update_single_instance_with(
+            UPDATED_FROM_MUTEX_RETRY_ATTEMPTS,
+            Duration::ZERO,
+            || {
+                probes += 1;
+                probes <= 3
+            },
+            || {
+                acquires += 1;
+                Some("ipc-rx")
+            },
+        );
+        assert_eq!(acquired, Some("ipc-rx"));
+        assert_eq!(probes, 4);
+        assert_eq!(acquires, 1);
+
+        // Even if Mutex stays busy through all 10 retries, helper runs final acquire and returns
+        // cleanly without panicking/exiting.
+        let mut always_busy_probes = 0usize;
+        let mut final_acquires = 0usize;
+        let fallback = acquire_post_update_single_instance_with(
+            UPDATED_FROM_MUTEX_RETRY_ATTEMPTS,
+            Duration::ZERO,
+            || {
+                always_busy_probes += 1;
+                true
+            },
+            || {
+                final_acquires += 1;
+                None::<&str>
+            },
+        );
+        assert_eq!(fallback, None);
+        assert_eq!(always_busy_probes, UPDATED_FROM_MUTEX_RETRY_ATTEMPTS);
+        assert_eq!(final_acquires, 1);
+    }
+
+    #[test]
+    fn canonical_image_url_deduplicates_metahub_hosts_and_strips_resize_fragment() {
+        let live_url = "https://live.metahub.space/poster/medium/tt15239678/img";
+        let images_url = "https://images.metahub.space/poster/medium/tt15239678/img";
+        let hinted_bg = "https://live.metahub.space/background/medium/tt15239678/img#w=512";
+
+        assert_eq!(canonicalize_image_url(live_url), images_url);
+        assert_eq!(image_cache_path(live_url), image_cache_path(images_url));
+
+        let (stripped, hint) = parse_image_url_and_hint(hinted_bg);
+        assert_eq!(
+            stripped,
+            "https://images.metahub.space/background/medium/tt15239678/img"
+        );
+        assert_eq!(hint, Some(512));
+        // Hinted and unhinted variants of the same backdrop share one disk cache file!
+        assert_eq!(
+            image_cache_path(hinted_bg),
+            image_cache_path("https://images.metahub.space/background/medium/tt15239678/img")
+        );
+
+        // Failover candidates strip fragment and try images.metahub.space first, then live.metahub.space
+        assert_eq!(
+            candidate_image_urls(hinted_bg),
+            vec![
+                "https://images.metahub.space/background/medium/tt15239678/img".to_string(),
+                "https://live.metahub.space/background/medium/tt15239678/img".to_string(),
+            ]
+        );
+
+        // Periodic disk cache prune trigger fires every 100 writes
+        assert!(!should_trigger_periodic_prune(0, DISK_IMAGE_CACHE_PRUNE_INTERVAL));
+        assert!(!should_trigger_periodic_prune(99, DISK_IMAGE_CACHE_PRUNE_INTERVAL));
+        assert!(should_trigger_periodic_prune(100, DISK_IMAGE_CACHE_PRUNE_INTERVAL));
+        assert!(should_trigger_periodic_prune(200, DISK_IMAGE_CACHE_PRUNE_INTERVAL));
     }
 
     #[test]

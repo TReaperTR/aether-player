@@ -34,7 +34,7 @@ const USER_SUBTITLE_ADDON_LIMIT: usize = 8;
 
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const AETHER_SUB_USER_AGENT: &str = "AetherPlayer/0.4.0";
+const AETHER_SUB_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
 
 /// Returns `%TEMP%\aether-gpui-subs\` (created automatically) where translated / decoded `.vtt`
 /// files are stored for direct `libmpv` `sub-add` loading.
@@ -4111,6 +4111,30 @@ pub(crate) fn write_file_atomic_win32(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically renames/replaces `src` onto `dest` using Win32
+/// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows
+/// (or POSIX `rename` on Unix).
+pub(crate) fn rename_file_atomic_win32(src: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Dizin oluşturulamadı: {}", parent.display()))?;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let move_res = win_atomic::replace_file_atomic(src, dest);
+    #[cfg(not(target_os = "windows"))]
+    let move_res = fs::rename(src, dest);
+
+    move_res.map_err(|err| {
+        anyhow!(
+            "Dosya atomik olarak taşınamadı ({} -> {}): {err}",
+            src.display(),
+            dest.display()
+        )
+    })
+}
+
 pub const SUB_PREFS_MAX_ENTRIES: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6276,5 +6300,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&p2).unwrap(), "WEBVTT\n\nv2\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtitle_user_agent_matches_cargo_pkg_version() {
+        assert_eq!(
+            AETHER_SUB_USER_AGENT,
+            format!("AetherPlayer/{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!AETHER_SUB_USER_AGENT.contains("0.4.0"));
     }
 }

@@ -230,6 +230,10 @@ pub struct StreamMetadata {
     pub episode: Option<u32>,
     pub resolution: Resolution,
     pub is_dv: bool,
+    #[serde(default)]
+    pub is_dv_hybrid: bool,
+    #[serde(default)]
+    pub is_dv_only: bool,
     pub is_hdr: bool,
     pub is_hdr10_plus: bool,
     pub is_10bit: bool,
@@ -384,6 +388,8 @@ pub struct SpotlightPick {
 
 /// Maximum number of diverse candidates selected for automatic failover.
 pub const FAILOVER_MAX_CANDIDATES: usize = 5;
+/// Maximum number of diverse candidates selected for offline downloads.
+pub const OFFLINE_DOWNLOAD_MAX_CANDIDATES: usize = 3;
 
 /// Contextual hints passed to [`rank_streams_with_context`] for episode-accurate,
 /// binge-aware, session-blacklist-safe smart source selection.
@@ -534,7 +540,10 @@ struct CompiledRegexes {
     seeder_post: Regex,
     se_tag: Regex,
     se_range_tag: Regex,
+    standalone_season: Regex,
+    multi_season_range: Regex,
     season_pack: Regex,
+    magnet_btih: Regex,
     x_tag: Regex,
     file_ext_group: Regex,
     dash_group: Regex,
@@ -561,6 +570,7 @@ struct CompiledRegexes {
     res_720: Regex,
     res_480: Regex,
     dv: Regex,
+    dv_p5: Regex,
     hdr10_plus: Regex,
     hdr: Regex,
     ten_bit: Regex,
@@ -595,11 +605,17 @@ fn regexes() -> &'static CompiledRegexes {
         seeder_pre: Regex::new(r"(?i)(?:\b(?:seeders?|seeds?)\s*[:=]?\s*|\bS\s*[:=]\s*)(\d[\d.,]*)\s*([kK])?").unwrap(),
         seeder_post: Regex::new(r"(?i)\b(\d[\d.,]*)\s*([kK])?\s*(?:seeders?|seeds?)\b").unwrap(),
         se_tag: Regex::new(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b").unwrap(),
-        se_range_tag: Regex::new(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\s*[-–]\s*E?(\d{1,3})\b").unwrap(),
-        season_pack: Regex::new(
-            r"(?i)(?:\bS\d{1,2}\s*[-–]\s*S?\d{1,2}\b|\bS\d{1,2}\s*E\d{1,3}\s*[-–]\s*E?\d{1,3}\b|\b(?:complete[\s._-]+(?:series|season)|seasons?[\s._-]+\d{1,2}[\s._-]+complete|s\d{1,2}[\s._-]+complete|seasons?[\s._-]+\d{1,2}\s*[-–]\s*\d{1,2}|season[\s._-]+pack|full[\s._-]+season)\b)",
+        se_range_tag: Regex::new(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\s*[-–~]\s*E?(\d{1,3})\b").unwrap(),
+        standalone_season: Regex::new(r"(?i)(?:\bS(\d{1,2})\b|\bSeason[\s._-]+(\d{1,2})\b)").unwrap(),
+        multi_season_range: Regex::new(
+            r"(?i)(?:\bS\d{1,2}\s*(?:[-–~]|to)\s*S?\d{1,2}\b|\bSeasons?[\s._-]+\d{1,2}\s*(?:[-–~]|to)\s*\d{1,2}\b)",
         )
         .unwrap(),
+        season_pack: Regex::new(
+            r"(?i)(?:\bS\d{1,2}\s*(?:[-–~]|to)\s*S?\d{1,2}\b|\bS\d{1,2}\s*E\d{1,3}\s*[-–~]\s*E?\d{1,3}\b|\bE\d{1,3}\s*[-–~]\s*E?\d{1,3}\b|(?:^|[\s._\(\[])\d{2,3}\s*[-–~]\s*\d{2,3}(?:[\s._\)\]]|$)|\b(?:batch|all[\s._-]+seasons?|complete[\s._-]+(?:series|season)|seasons?[\s._-]+\d{1,2}[\s._-]+complete|s\d{1,2}[\s._-]+complete|seasons?[\s._-]+\d{1,2}\s*(?:[-–~]|to)\s*\d{1,2}|season[\s._-]+pack|full[\s._-]+season)\b)",
+        )
+        .unwrap(),
+        magnet_btih: Regex::new(r"(?i)xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:[&#\s]|$)").unwrap(),
         x_tag: Regex::new(r"\b(\d{1,2})x(\d{2,3})\b").unwrap(),
         file_ext_group: Regex::new(r"(?i)[-–—]([A-Za-z0-9][A-Za-z0-9._]{1,20})(?:\s*\[[^\]]*\])?\.(?:mkv|mp4|avi|m4v|mov|webm|ts)\b").unwrap(),
         dash_group: Regex::new(r"[-–—]([A-Za-z0-9][A-Za-z0-9._]{1,20})(?:\s*\[[^\]]*\])?\s*$").unwrap(),
@@ -651,6 +667,7 @@ fn regexes() -> &'static CompiledRegexes {
         res_720: Regex::new(r"(?i)\b(720p|1280x720)\b").unwrap(),
         res_480: Regex::new(r"(?i)\b(480p|576p|360p|dvdrip)\b").unwrap(),
         dv: Regex::new(r"(?i)\b(dolby\s*vision|dovi|dv)\b").unwrap(),
+        dv_p5: Regex::new(r"(?i)\b(?:dv[\s._-]?p5|dovi[\s._-]?p5|profile[\s._-]?5)\b").unwrap(),
         hdr10_plus: Regex::new(r"(?i)\bhdr10\+").unwrap(),
         hdr: Regex::new(r"(?i)\b(hdr10|hdr|hlg)\b").unwrap(),
         ten_bit: Regex::new(r"(?i)\b(10[\s.-]?bit|hi10p?)\b").unwrap(),
@@ -1362,11 +1379,34 @@ fn has_magnet_url(stream: &RawAddonStream) -> bool {
     })
 }
 
-fn has_info_hash(stream: &RawAddonStream) -> bool {
-    stream
+fn extract_magnet_info_hash(stream: &RawAddonStream) -> Option<String> {
+    let url = stream.url.as_deref()?.trim();
+    if !url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
+    {
+        return None;
+    }
+    regexes()
+        .magnet_btih
+        .captures(url)
+        .map(|c| c[1].to_ascii_lowercase())
+}
+
+fn effective_info_hash(stream: &RawAddonStream) -> Option<String> {
+    if let Some(hash) = stream
         .info_hash
         .as_deref()
-        .is_some_and(|h| !h.trim().is_empty())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        return Some(hash.to_ascii_lowercase());
+    }
+    extract_magnet_info_hash(stream)
+}
+
+fn has_info_hash(stream: &RawAddonStream) -> bool {
+    effective_info_hash(stream).is_some()
 }
 
 fn has_playable_source(stream: &RawAddonStream) -> bool {
@@ -1529,10 +1569,13 @@ pub fn parse_stream_metadata(stream: &RawAddonStream) -> StreamMetadata {
         Resolution::Unknown
     };
 
-    // HDR / DV / 10-bit
-    let is_dv = re.dv.is_match(&text_no_urls);
+    // HDR / DV / 10-bit (distinguish DV+HDR10 hybrid from DV-only / Profile 5 ICtCp)
+    let is_explicit_dv_p5 = re.dv_p5.is_match(&text_no_urls);
+    let is_dv = is_explicit_dv_p5 || re.dv.is_match(&text_no_urls);
     let is_hdr10_plus = re.hdr10_plus.is_match(&text_no_urls);
     let is_hdr = is_hdr10_plus || re.hdr.is_match(&text_no_urls);
+    let is_dv_hybrid = is_dv && !is_explicit_dv_p5 && (is_hdr || is_hdr10_plus);
+    let is_dv_only = is_dv && (is_explicit_dv_p5 || (!is_hdr && !is_hdr10_plus));
     let is_10bit = re.ten_bit.is_match(&text_no_urls);
 
     // Codec
@@ -1668,6 +1711,19 @@ pub fn parse_stream_metadata(stream: &RawAddonStream) -> StreamMetadata {
         None
     };
 
+    let extract_standalone_season = |src: &str| -> Option<(Option<u32>, Option<u32>)> {
+        if re.multi_season_range.is_match(src) {
+            return None;
+        }
+        re.standalone_season.captures(src).and_then(|c| {
+            let s = c
+                .get(1)
+                .or_else(|| c.get(2))
+                .and_then(|m| m.as_str().parse::<u32>().ok())?;
+            Some((Some(s), None))
+        })
+    };
+
     let (season, episode) = stream
         .filename
         .as_deref()
@@ -1679,6 +1735,13 @@ pub fn parse_stream_metadata(stream: &RawAddonStream) -> StreamMetadata {
                 .captures(&raw_text)
                 .map(|c| (c[1].parse().ok(), None))
         })
+        .or_else(|| stream.filename.as_deref().and_then(extract_standalone_season))
+        .or_else(|| {
+            media_lines
+                .iter()
+                .find_map(|line| extract_standalone_season(line))
+        })
+        .or_else(|| extract_standalone_season(&raw_text))
         .unwrap_or((None, None));
 
     let lang = if external {
@@ -1707,6 +1770,8 @@ pub fn parse_stream_metadata(stream: &RawAddonStream) -> StreamMetadata {
         episode,
         resolution,
         is_dv,
+        is_dv_hybrid,
+        is_dv_only,
         is_hdr,
         is_hdr10_plus,
         is_10bit,
@@ -1772,7 +1837,7 @@ fn is_unindexed_season_pack(
     if ctx.expected_episode.is_none() {
         return false;
     }
-    if !has_info_hash(stream) || stream.file_idx.is_some() {
+    if !(has_info_hash(stream) || has_magnet_url(stream)) || stream.file_idx.is_some() {
         return false;
     }
     let size_gb = meta.size_mb.map(|mb| mb / 1024.0).unwrap_or(0.0);
@@ -1889,36 +1954,56 @@ pub fn score_stream_with_context(
     };
 
     // 2. HDR / DV & modern codec
+    // Prefer DV+HDR10 hybrid > HDR10+/HDR10 > DV-only (avoids purple/green Profile 5 traps!).
+    // Check `is_dv_only` ahead of `is_hdr` so explicit `DV.P5` releases never inherit HDR10 points.
     let mut hdr_pts = match profile {
         StreamProfile::Max4k => {
-            let mut p = 0;
-            if meta.is_dv {
-                p += 6;
-            }
-            if meta.is_hdr10_plus {
-                p += 4;
+            if meta.is_dv_hybrid {
+                if meta.is_hdr10_plus { 9 } else { 8 }
+            } else if meta.is_dv_only {
+                2
+            } else if meta.is_hdr10_plus {
+                6
             } else if meta.is_hdr {
-                p += 3;
+                5
+            } else {
+                0
             }
-            p.min(9)
         }
-        StreamProfile::Fastest => i32::from(meta.is_dv || meta.is_hdr),
+        StreamProfile::Fastest => {
+            if meta.is_dv_hybrid {
+                2
+            } else if meta.is_dv_only {
+                0
+            } else if meta.is_hdr10_plus || meta.is_hdr {
+                1
+            } else {
+                0
+            }
+        }
         StreamProfile::Balanced => {
-            let mut p = 0;
-            if meta.is_dv {
-                p += 4;
-            }
-            if meta.is_hdr10_plus {
-                p += 3;
+            if meta.is_dv_hybrid {
+                if meta.is_hdr10_plus { 6 } else { 5 }
+            } else if meta.is_dv_only {
+                1
+            } else if meta.is_hdr10_plus {
+                4
             } else if meta.is_hdr {
-                p += 2;
+                3
+            } else {
+                0
             }
-            p.min(6)
         }
     };
-    if matches!(meta.codec.as_deref(), Some("HEVC") | Some("AV1")) || meta.is_10bit {
-        hdr_pts += 2;
-    }
+
+    // Codec preference: HEVC (+2) > H264/x264 (+1) > AV1 (+1 Max4k, 0 Balanced/Fastest), XviD/DivX (-3)
+    hdr_pts += match meta.codec.as_deref() {
+        Some("HEVC") => 2,
+        Some("x264") => 1,
+        Some("AV1") => if profile == StreamProfile::Max4k { 1 } else { 0 },
+        Some("XviD") => -3,
+        _ => if meta.is_10bit { 1 } else { 0 },
+    };
     bd.hdr_codec = hdr_pts;
 
     // 3. Source authenticity & Audio
@@ -2342,13 +2427,19 @@ fn fast_rank_metric(item: &RankedStream) -> i64 {
 fn quality_rank_metric(item: &RankedStream) -> i64 {
     let m = &item.meta;
     let mut q: i64 = (m.resolution.rank() as i64) * 350;
-    if m.is_dv {
+    if m.is_dv_hybrid {
         q += 120;
+    } else if m.is_dv_only {
+        q += 30;
+    } else if m.is_dv {
+        q += 90;
     }
-    if m.is_hdr10_plus {
-        q += 80;
-    } else if m.is_hdr {
-        q += 60;
+    if !m.is_dv_only {
+        if m.is_hdr10_plus {
+            q += 80;
+        } else if m.is_hdr {
+            q += 60;
+        }
     }
     q += match m.source {
         SourceType::Remux => 140,
@@ -2414,13 +2505,8 @@ fn normalize_canonical_url(raw_url: &str) -> String {
 }
 
 fn canonical_stream_key(stream: &RawAddonStream, fallback_idx: usize) -> CanonicalStreamKey {
-    if let Some(hash) = stream
-        .info_hash
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        return CanonicalStreamKey::Torrent(hash.to_ascii_lowercase(), stream.file_idx);
+    if let Some(hash) = effective_info_hash(stream) {
+        return CanonicalStreamKey::Torrent(hash, stream.file_idx);
     }
     if let Some(raw_url) = stream
         .url
@@ -2612,12 +2698,7 @@ fn stream_host_lower(item: &RankedStream) -> Option<String> {
 }
 
 fn stream_hash_lower(item: &RankedStream) -> Option<String> {
-    item.stream
-        .info_hash
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(|h| h.to_ascii_lowercase())
+    effective_info_hash(&item.stream)
 }
 
 fn stream_addon_key(item: &RankedStream) -> String {
@@ -3000,6 +3081,296 @@ pub fn rank_streams_with_context(
         failover_queue,
         hidden_debrid_count,
     }
+}
+
+fn offline_download_score(item: &RankedStream, is_episode: bool) -> i32 {
+    let m = &item.meta;
+    let mut pts: i32 = 0;
+
+    // Resolution: prefer compact 1080p / compact 4K for local storage
+    pts += match m.resolution {
+        Resolution::Fhd1080 => 28,
+        Resolution::Uhd4k => 26,
+        Resolution::Hd720 => 14,
+        Resolution::Sd480 => 2,
+        Resolution::Unknown => 8,
+    };
+
+    // Source type: suppress huge Remux unless explicitly picked by the user
+    pts += match m.source {
+        SourceType::Remux => -45,
+        SourceType::CamTs => -60,
+        SourceType::WebDl => 8,
+        SourceType::BluRay | SourceType::WebRip => 4,
+        SourceType::Hdtv => 1,
+        SourceType::Unknown => 0,
+    };
+
+    // Storage size sweet spot
+    if let Some(mb) = m.size_mb {
+        let gb = mb / 1024.0;
+        if is_episode {
+            if (0.4..=2.5).contains(&gb) {
+                pts += 14;
+            } else if gb > 2.5 && gb <= 4.5 {
+                pts += 4;
+            } else if gb > 12.0 {
+                pts -= 48;
+            } else if gb > 6.0 {
+                pts -= 25;
+            }
+        } else if (1.5..=8.0).contains(&gb) {
+            pts += 14;
+        } else if gb > 8.0 && gb <= 15.0 {
+            pts += 4;
+        } else if gb > 35.0 {
+            pts -= 50;
+        } else if gb > 20.0 {
+            pts -= 28;
+        }
+    }
+
+    // Modern efficient codecs save ~50% disk space
+    pts += match m.codec.as_deref() {
+        Some("HEVC") | Some("AV1") => 6,
+        Some("x264") => 2,
+        Some("XviD") => -10,
+        _ => 0,
+    };
+
+    // Avoid DV-only Profile 5 traps in offline picks
+    if m.is_dv_only {
+        pts -= 10;
+    }
+
+    // Availability & download speed
+    if m.speed_tier == SpeedTier::InstantHttp || m.is_cached {
+        pts += 36;
+    } else if let Some(s) = m.seeders {
+        if s == 0 {
+            pts -= 60;
+        } else if s >= 100 {
+            pts += 26;
+        } else if s >= 40 {
+            pts += 18;
+        } else if s >= 15 {
+            pts += 8;
+        } else {
+            pts -= 18;
+        }
+    }
+
+    // Language safety
+    if m.has_tr {
+        pts += 14;
+    }
+    if !m.is_foreign_primary && m.foreign_langs.is_empty() {
+        pts += 8;
+    }
+    if m.is_foreign_only {
+        pts -= 60;
+    } else if m.is_foreign_primary {
+        pts -= 24;
+    }
+
+    pts
+}
+
+/// Selects up to 3 diverse offline download candidates from a [`StreamRankResult`].
+///
+/// - If `preferred_explicit` is `Some(stream)`, pins it as Candidate #1 (honoring explicit
+///   4K / Remux choices) and appends up to 2 compact, distinct-source failover backups.
+/// - Otherwise prefers compact 1080p / compact 4K with high seeders or direct HTTP while
+///   penalizing oversized files (`> 20 GB` movie / `> 6 GB` episode) and `Remux` releases.
+pub fn select_offline_download_candidates(
+    rank: &StreamRankResult,
+    is_episode: bool,
+    preferred_explicit: Option<RankedStream>,
+) -> Vec<RankedStream> {
+    let playable_clean: Vec<&RankedStream> = rank
+        .ranked
+        .iter()
+        .filter(|x| {
+            x.meta.is_playable
+                && !x.meta.is_external
+                && !x.meta.is_junk
+                && !x.meta.is_foreign_only
+                && !is_dead_p2p_torrent(x)
+        })
+        .collect();
+
+    let non_foreign_primary: Vec<&RankedStream> = playable_clean
+        .iter()
+        .copied()
+        .filter(|x| !x.meta.is_foreign_primary)
+        .collect();
+
+    let mut pool: Vec<&RankedStream> = if !non_foreign_primary.is_empty() {
+        non_foreign_primary
+    } else if !playable_clean.is_empty() {
+        playable_clean
+    } else {
+        rank.ranked
+            .iter()
+            .filter(|x| x.meta.is_playable && !x.meta.is_external)
+            .collect()
+    };
+
+    pool.sort_by(|a, b| {
+        offline_download_score(b, is_episode)
+            .cmp(&offline_download_score(a, is_episode))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.meta.seeders.unwrap_or(0).cmp(&a.meta.seeders.unwrap_or(0)))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+
+    let mut out: Vec<RankedStream> = Vec::with_capacity(OFFLINE_DOWNLOAD_MAX_CANDIDATES);
+    let mut used_keys: HashSet<String> = HashSet::new();
+    let mut used_hashes: HashSet<String> = HashSet::new();
+    let mut used_hosts: HashSet<String> = HashSet::new();
+    let mut used_addons: HashSet<String> = HashSet::new();
+
+    let record_item = |item: &RankedStream,
+                       out: &mut Vec<RankedStream>,
+                       used_keys: &mut HashSet<String>,
+                       used_hashes: &mut HashSet<String>,
+                       used_hosts: &mut HashSet<String>,
+                       used_addons: &mut HashSet<String>| {
+        let key = stream_blacklist_key(&item.stream);
+        if used_keys.insert(key) {
+            if let Some(h) = stream_hash_lower(item) {
+                used_hashes.insert(h);
+            }
+            if let Some(host) = stream_host_lower(item) {
+                used_hosts.insert(host);
+            }
+            used_addons.insert(stream_addon_key(item));
+            out.push(item.clone());
+        }
+    };
+
+    if let Some(explicit) = preferred_explicit {
+        record_item(
+            &explicit,
+            &mut out,
+            &mut used_keys,
+            &mut used_hashes,
+            &mut used_hosts,
+            &mut used_addons,
+        );
+    }
+
+    if out.is_empty() {
+        if let Some(&first) = pool.first() {
+            record_item(
+                first,
+                &mut out,
+                &mut used_keys,
+                &mut used_hashes,
+                &mut used_hosts,
+                &mut used_addons,
+            );
+        }
+    }
+
+    // Slot #2: highest offline-scored candidate with distinct hash AND distinct host/addon
+    if out.len() < OFFLINE_DOWNLOAD_MAX_CANDIDATES {
+        let next = pool
+            .iter()
+            .copied()
+            .find(|c| {
+                !used_keys.contains(&stream_blacklist_key(&c.stream))
+                    && stream_hash_lower(c).is_none_or(|h| !used_hashes.contains(&h))
+                    && (stream_host_lower(c).is_some_and(|h| !used_hosts.contains(&h))
+                        || !used_addons.contains(&stream_addon_key(c)))
+            })
+            .or_else(|| {
+                pool.iter().copied().find(|c| {
+                    !used_keys.contains(&stream_blacklist_key(&c.stream))
+                        && stream_hash_lower(c).is_none_or(|h| !used_hashes.contains(&h))
+                })
+            });
+        if let Some(c) = next {
+            record_item(
+                c,
+                &mut out,
+                &mut used_keys,
+                &mut used_hashes,
+                &mut used_hosts,
+                &mut used_addons,
+            );
+        }
+    }
+
+    // Slot #3: fast 1080p/720p safety fallback with distinct hash/host
+    if out.len() < OFFLINE_DOWNLOAD_MAX_CANDIDATES {
+        let mut fast_fallback: Vec<&RankedStream> = pool
+            .iter()
+            .copied()
+            .filter(|c| {
+                !used_keys.contains(&stream_blacklist_key(&c.stream))
+                    && matches!(c.meta.resolution, Resolution::Fhd1080 | Resolution::Hd720)
+                    && stream_hash_lower(c).is_none_or(|h| !used_hashes.contains(&h))
+            })
+            .collect();
+        fast_fallback.sort_by(|a, b| {
+            let a_distinct_host = stream_host_lower(a).is_none_or(|h| !used_hosts.contains(&h));
+            let b_distinct_host = stream_host_lower(b).is_none_or(|h| !used_hosts.contains(&h));
+            b_distinct_host
+                .cmp(&a_distinct_host)
+                .then_with(|| fast_rank_metric(b).cmp(&fast_rank_metric(a)))
+                .then_with(|| {
+                    offline_download_score(b, is_episode)
+                        .cmp(&offline_download_score(a, is_episode))
+                })
+        });
+        if let Some(&c) = fast_fallback.first() {
+            record_item(
+                c,
+                &mut out,
+                &mut used_keys,
+                &mut used_hashes,
+                &mut used_hosts,
+                &mut used_addons,
+            );
+        }
+    }
+
+    // Backfill up to 3 from distinct hashes, then remaining distinct keys
+    for &c in &pool {
+        if out.len() >= OFFLINE_DOWNLOAD_MAX_CANDIDATES {
+            break;
+        }
+        if !used_keys.contains(&stream_blacklist_key(&c.stream))
+            && stream_hash_lower(c).is_none_or(|h| !used_hashes.contains(&h))
+        {
+            record_item(
+                c,
+                &mut out,
+                &mut used_keys,
+                &mut used_hashes,
+                &mut used_hosts,
+                &mut used_addons,
+            );
+        }
+    }
+    for &c in &pool {
+        if out.len() >= OFFLINE_DOWNLOAD_MAX_CANDIDATES {
+            break;
+        }
+        if !used_keys.contains(&stream_blacklist_key(&c.stream)) {
+            record_item(
+                c,
+                &mut out,
+                &mut used_keys,
+                &mut used_hashes,
+                &mut used_hosts,
+                &mut used_addons,
+            );
+        }
+    }
+
+    out
 }
 
 /// Ranks streams with explicit Debrid visibility control (`include_debrid`).
@@ -4289,5 +4660,301 @@ mod tests {
             ..Default::default()
         };
         assert!(!has_magnet_url(&short_url));
+    }
+
+    #[test]
+    fn select_offline_download_candidates_prefers_compact_penalizes_remux_and_pins_explicit() {
+        let huge_remux = RawAddonStream {
+            addon_id: "tio-remux".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K".into(),
+            description: "Dune.2024.2160p.UHD.BluRay.REMUX.HDR.Atmos.HEVC-FraMeSToR.mkv\n220 seeds 62.0 GB".into(),
+            info_hash: Some("5000000000000000000000000000000000000001".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let huge_4k = RawAddonStream {
+            addon_id: "tio-huge-4k".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K".into(),
+            description: "Dune.2024.2160p.WEB-DL.HDR.HEVC-FLUX.mkv\n190 seeds 26.0 GB".into(),
+            info_hash: Some("5000000000000000000000000000000000000002".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let compact_1080 = RawAddonStream {
+            addon_id: "tio-1080".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 1080p".into(),
+            description: "Dune.2024.1080p.WEB-DL.DDP5.1.HEVC-NTb.mkv\n320 seeds 3.2 GB".into(),
+            info_hash: Some("5000000000000000000000000000000000000003".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let direct_http = RawAddonStream {
+            addon_id: "webstreamr".into(),
+            addon_name: "WebStreamr".into(),
+            name: "WebStreamr 1080p".into(),
+            description: "Dune 2024 1080p WEB-DL HEVC\n2.8 GB".into(),
+            url: Some("https://cdn.webstreamr.example/dune-1080p.mp4".into()),
+            ..Default::default()
+        };
+        let compact_720 = RawAddonStream {
+            addon_id: "comet-720".into(),
+            addon_name: "Comet".into(),
+            name: "Comet 720p".into(),
+            description: "Dune.2024.720p.WEB-DL.HEVC-CAKES.mkv\n410 seeds 1.6 GB".into(),
+            info_hash: Some("5000000000000000000000000000000000000005".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+
+        let rank = rank_streams_with_options(
+            &[huge_remux, huge_4k, compact_1080, direct_http, compact_720],
+            StreamProfile::Max4k,
+            PreferredLang::Tr,
+            false,
+        );
+
+        // Auto-select for movie: skips 62 GB Remux & 26 GB 4K, returns 3 diverse compact picks!
+        let picks = select_offline_download_candidates(&rank, false, None);
+        assert_eq!(picks.len(), 3);
+        assert!(
+            picks.iter().all(|p| p.stream.addon_id != "tio-remux"),
+            "62 GB Remux must not be auto-selected when compact streams exist: {:?}",
+            picks.iter().map(|p| &p.stream.addon_id).collect::<Vec<_>>()
+        );
+        assert_eq!(picks[0].stream.addon_id, "webstreamr");
+        assert_eq!(picks[1].stream.addon_id, "tio-1080");
+
+        // Explicit user pick pins Remux as #1 and still supplies 2 compact backups
+        let remux_ranked = rank
+            .ranked
+            .iter()
+            .find(|r| r.stream.addon_id == "tio-remux")
+            .cloned()
+            .expect("remux present");
+        let explicit_picks =
+            select_offline_download_candidates(&rank, false, Some(remux_ranked));
+        assert_eq!(explicit_picks.len(), 3);
+        assert_eq!(explicit_picks[0].stream.addon_id, "tio-remux");
+        assert_ne!(explicit_picks[1].stream.addon_id, "tio-remux");
+        assert_ne!(explicit_picks[2].stream.addon_id, "tio-remux");
+
+        // Episode check: > 6 GB episode penalized vs compact 1.4 GB 1080p episode
+        let bloated_ep = RawAddonStream {
+            addon_id: "ep-8gb".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K".into(),
+            description: "Show.S01E01.2160p.WEB-DL.HEVC.mkv\n200 seeds 8.2 GB".into(),
+            info_hash: Some("5000000000000000000000000000000000000011".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let compact_ep = RawAddonStream {
+            addon_id: "ep-1gb".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 1080p".into(),
+            description: "Show.S01E01.1080p.WEB-DL.HEVC.mkv\n180 seeds 1.4 GB".into(),
+            info_hash: Some("5000000000000000000000000000000000000012".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let ep_rank = rank_streams_with_options(
+            &[bloated_ep, compact_ep],
+            StreamProfile::Max4k,
+            PreferredLang::Tr,
+            false,
+        );
+        let ep_picks = select_offline_download_candidates(&ep_rank, true, None);
+        assert_eq!(ep_picks[0].stream.addon_id, "ep-1gb");
+    }
+
+    #[test]
+    fn dv_profile5_vs_hybrid_and_codec_hevc_h264_av1_xvid_scoring() {
+        let mk_stream = |id: &str, desc: &str, hash: &str| RawAddonStream {
+            addon_id: id.into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K".into(),
+            description: desc.into(),
+            info_hash: Some(hash.into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+
+        let dv_hybrid = mk_stream(
+            "dv-hybrid",
+            "Movie.2024.2160p.WEB-DL.DV.HDR10.HEVC-FLUX.mkv\n200 seeds 8.0 GB",
+            "6000000000000000000000000000000000000001",
+        );
+        let hdr10 = mk_stream(
+            "hdr10",
+            "Movie.2024.2160p.WEB-DL.HDR10.HEVC-FLUX.mkv\n200 seeds 8.0 GB",
+            "6000000000000000000000000000000000000002",
+        );
+        let dv_only = mk_stream(
+            "dv-only",
+            "Movie.2024.2160p.WEB-DL.DV.HEVC-FLUX.mkv\n200 seeds 8.0 GB",
+            "6000000000000000000000000000000000000003",
+        );
+        let dv_p5_explicit = mk_stream(
+            "dv-p5",
+            "Movie.2024.2160p.WEB-DL.DV.P5.HDR.HEVC-FLUX.mkv\n200 seeds 8.0 GB",
+            "6000000000000000000000000000000000000004",
+        );
+
+        for profile in [StreamProfile::Balanced, StreamProfile::Fastest] {
+            let s_hyb = score_stream_with_options(0, &dv_hybrid, profile, PreferredLang::Tr, false);
+            let s_hdr = score_stream_with_options(1, &hdr10, profile, PreferredLang::Tr, false);
+            let s_dvo = score_stream_with_options(2, &dv_only, profile, PreferredLang::Tr, false);
+            let s_p5 = score_stream_with_options(3, &dv_p5_explicit, profile, PreferredLang::Tr, false);
+
+            assert!(s_hyb.meta.is_dv_hybrid && !s_hyb.meta.is_dv_only);
+            assert!(!s_hdr.meta.is_dv_hybrid && !s_hdr.meta.is_dv_only);
+            assert!(s_dvo.meta.is_dv_only && !s_dvo.meta.is_dv_hybrid);
+            assert!(s_p5.meta.is_dv_only && !s_p5.meta.is_dv_hybrid);
+
+            assert!(
+                s_hyb.breakdown.hdr_codec > s_hdr.breakdown.hdr_codec
+                    && s_hdr.breakdown.hdr_codec > s_dvo.breakdown.hdr_codec
+                    && s_hdr.breakdown.hdr_codec > s_p5.breakdown.hdr_codec,
+                "expected DV+HDR10 ({}) > HDR10 ({}) > DV-only ({}) / P5 ({}) on {profile:?}",
+                s_hyb.breakdown.hdr_codec,
+                s_hdr.breakdown.hdr_codec,
+                s_dvo.breakdown.hdr_codec,
+                s_p5.breakdown.hdr_codec
+            );
+        }
+
+        // Codec ordering: HEVC (+2) > H264 (+1) > AV1 (+1 Max4k, 0 Fastest/Balanced) > XviD (-3)
+        let hevc = mk_stream(
+            "hevc",
+            "Movie.2024.1080p.WEB-DL.HEVC.mkv\n100 seeds 2.0 GB",
+            "6000000000000000000000000000000000000010",
+        );
+        let h264 = mk_stream(
+            "h264",
+            "Movie.2024.1080p.WEB-DL.H264.mkv\n100 seeds 2.0 GB",
+            "6000000000000000000000000000000000000011",
+        );
+        let av1 = mk_stream(
+            "av1",
+            "Movie.2024.1080p.WEB-DL.AV1.10bit.mkv\n100 seeds 2.0 GB",
+            "6000000000000000000000000000000000000012",
+        );
+        let xvid = mk_stream(
+            "xvid",
+            "Movie.2024.1080p.WEB-DL.XviD.avi\n100 seeds 2.0 GB",
+            "6000000000000000000000000000000000000013",
+        );
+
+        let f_hevc = score_stream_with_options(0, &hevc, StreamProfile::Fastest, PreferredLang::Tr, false);
+        let f_h264 = score_stream_with_options(1, &h264, StreamProfile::Fastest, PreferredLang::Tr, false);
+        let f_av1 = score_stream_with_options(2, &av1, StreamProfile::Fastest, PreferredLang::Tr, false);
+        let f_xvid = score_stream_with_options(3, &xvid, StreamProfile::Fastest, PreferredLang::Tr, false);
+        assert_eq!(f_hevc.breakdown.hdr_codec, 2);
+        assert_eq!(f_h264.breakdown.hdr_codec, 1);
+        assert_eq!(f_av1.breakdown.hdr_codec, 0);
+        assert_eq!(f_xvid.breakdown.hdr_codec, -3);
+
+        let m_av1 = score_stream_with_options(2, &av1, StreamProfile::Max4k, PreferredLang::Tr, false);
+        assert_eq!(m_av1.breakdown.hdr_codec, 1);
+    }
+
+    #[test]
+    fn magnet_info_hash_anime_batch_packs_and_wrong_season_standalone_packs_are_rejected() {
+        let magnet_batch = RawAddonStream {
+            addon_id: "mag-batch".into(),
+            addon_name: "Nyaa".into(),
+            name: "1080p".into(),
+            description: "Frieren [Batch] 01-28 1080p HEVC\n900 seeds 18.0 GB".into(),
+            url: Some(
+                "magnet:?xt=urn:btih:7000000000000000000000000000000000000001&dn=Frieren".into(),
+            ),
+            file_idx: None,
+            ..Default::default()
+        };
+        let magnet_tilde_batch = RawAddonStream {
+            addon_id: "mag-tilde".into(),
+            addon_name: "Nyaa".into(),
+            name: "1080p".into(),
+            description: "Anime (01~24) E01-E24 1080p WEB-DL\n600 seeds 9.5 GB".into(),
+            url: Some(
+                "magnet:?xt=urn:btih:7000000000000000000000000000000000000002&dn=Anime".into(),
+            ),
+            file_idx: None,
+            ..Default::default()
+        };
+        let all_seasons_pack = RawAddonStream {
+            addon_id: "all-seasons".into(),
+            addon_name: "Torrentio".into(),
+            name: "1080p".into(),
+            description: "Show S01 to S05 All Seasons 1080p WEB-DL\n700 seeds 45.0 GB".into(),
+            info_hash: Some("7000000000000000000000000000000000000003".into()),
+            file_idx: None,
+            ..Default::default()
+        };
+        // Indexed pack (`file_idx: Some(2)`) but WRONG season (`S01` when requesting `S02E03`)!
+        let wrong_season_indexed = RawAddonStream {
+            addon_id: "wrong-s01".into(),
+            addon_name: "Torrentio".into(),
+            name: "1080p".into(),
+            description: "Severance.S01.Complete.1080p.ATVP.WEB-DL.HEVC\n850 seeds 11.0 GB".into(),
+            info_hash: Some("7000000000000000000000000000000000000004".into()),
+            file_idx: Some(2),
+            ..Default::default()
+        };
+        let correct_ep = RawAddonStream {
+            addon_id: "good-s02e03".into(),
+            addon_name: "Torrentio".into(),
+            name: "1080p".into(),
+            description: "Severance.S02E03.1080p.ATVP.WEB-DL.HEVC-FLUX.mkv\n160 seeds 1.8 GB".into(),
+            info_hash: Some("7000000000000000000000000000000000000005".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+
+        assert!(has_info_hash(&magnet_batch));
+        assert!(has_info_hash(&magnet_tilde_batch));
+        let wrong_meta = parse_stream_metadata(&wrong_season_indexed);
+        assert_eq!(wrong_meta.season, Some(1));
+        assert_eq!(wrong_meta.episode, None);
+
+        let ctx = RankContext {
+            expected_season: Some(2),
+            expected_episode: Some(3),
+            prefer_binge_group: None,
+            blacklisted_keys: HashSet::new(),
+        };
+
+        let res = rank_streams_with_context(
+            &[
+                magnet_batch,
+                magnet_tilde_batch,
+                all_seasons_pack,
+                wrong_season_indexed,
+                correct_ep,
+            ],
+            StreamProfile::Balanced,
+            PreferredLang::Tr,
+            false,
+            &ctx,
+        );
+
+        assert_eq!(res.best.as_ref().unwrap().stream.addon_id, "good-s02e03");
+        assert_eq!(res.failover_queue.len(), 1);
+        assert_eq!(res.failover_queue[0].stream.addon_id, "good-s02e03");
+        for rejected_id in ["mag-batch", "mag-tilde", "all-seasons", "wrong-s01"] {
+            let item = res
+                .ranked
+                .iter()
+                .find(|r| r.stream.addon_id == rejected_id)
+                .expect("rejected stream present in ranked");
+            assert!(
+                item.score <= 35,
+                "{rejected_id} must be rejected with score <= 35, got {}",
+                item.score
+            );
+        }
     }
 }

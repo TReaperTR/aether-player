@@ -698,6 +698,8 @@ mod tests {
             stremio_no_notif: false,
             synced_from_stremio: false,
             watched_episodes: HashSet::new(),
+            hidden_from_continue_at: None,
+            bookmarks: Vec::new(),
         }
     }
 
