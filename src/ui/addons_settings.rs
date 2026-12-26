@@ -7,14 +7,16 @@ use crate::api::stremio::{
     extract_url_host, AddonCatalogCategory, AddonCatalogEntry, AddonCatalogTab, AddonHealthStatus,
     InstalledAddon,
 };
-use crate::app::{ActiveInput, AetherApp, SettingsTab};
+use crate::app::{ActiveInput, AetherApp, FirstRunBootstrapState, SettingsTab};
 use crate::core::config::{
     AiSubtitleProvider, AiSubtitleTone, HoverDelayMode, LocalAiModelPreset, PreferredLang,
     StreamProfile, SubtitleStylePreset, ThemeId, UiScale,
 };
+use crate::core::runtime_bootstrap::{RuntimeComponent, RuntimeHealthSnapshot};
 use crate::core::updater::{
     UpdateCheckOutcome, UpdateProgress, APP_VERSION, GITHUB_RELEASES_URL,
 };
+use crate::core::win_integration::{ProtocolHandlerStatus, ShortcutStatus};
 use crate::ui::image_cache::DEFAULT_MAX_IMAGES;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
@@ -1933,17 +1935,19 @@ fn render_addons_stremio_account_bar(
                 .flex_row()
                 .items_center()
                 .gap(t.s(9.0))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.accent))
+                .child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.accent))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(t.s(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
-                        .truncate()
                         .child("Stremio hesabı bağlı değil"),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(t.s(12.0))
                         .text_color(t.text_muted)
                         .truncate()
@@ -3192,6 +3196,69 @@ fn format_settings_update_progress(progress: Option<&UpdateProgress>) -> (String
     (phase, fill, stats)
 }
 
+fn sanitize_runtime_source_label(raw: &str, demo_showcase: bool, fallback: &'static str) -> String {
+    let trimmed = raw.trim();
+    if demo_showcase
+        || trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Kontrol ediliyor...")
+        || trimmed.eq_ignore_ascii_case("Eksik")
+        || trimmed.contains('\\')
+        || trimmed.contains(":/")
+        || trimmed.contains("/Users/")
+        || trimmed.contains("/home/")
+    {
+        return fallback.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn protocol_handler_ui_labels(
+    status: &ProtocolHandlerStatus,
+) -> (Option<&'static str>, &'static str, bool) {
+    match status {
+        ProtocolHandlerStatus::RegisteredToSelf => (Some("Aktif"), "Kaldır", true),
+        ProtocolHandlerStatus::RegisteredToOther(_) => {
+            (Some("Başka Uygulama"), "AetherPlayer Yap", false)
+        }
+        ProtocolHandlerStatus::NotRegistered => (None, "Etkinleştir", false),
+    }
+}
+
+fn shortcut_status_ui_labels(
+    status: ShortcutStatus,
+) -> (&'static str, Option<&'static str>, &'static str) {
+    match (status.desktop_exists, status.start_menu_exists) {
+        (true, true) => (
+            "Masaüstü ve Başlat Menüsü kısayolları oluşturuldu",
+            Some("Kurulu"),
+            "Yenile",
+        ),
+        (true, false) => (
+            "Masaüstü kısayolu mevcut; Başlat Menüsü kısayolu eklenebilir",
+            None,
+            "Kısayol Oluştur",
+        ),
+        (false, true) => (
+            "Başlat Menüsü kısayolu mevcut; Masaüstü kısayolu eklenebilir",
+            None,
+            "Kısayol Oluştur",
+        ),
+        (false, false) => (
+            "Tek tıkla Masaüstü ve Başlat Menüsü'ne AetherPlayer kısayolu ekler",
+            None,
+            "Kısayol Oluştur",
+        ),
+    }
+}
+
+fn should_show_bootstrap_all_cta(
+    health: &RuntimeHealthSnapshot,
+    starter_installed: usize,
+    starter_total: usize,
+) -> bool {
+    !health.all_ready() || (starter_total > 0 && starter_installed < starter_total)
+}
+
 fn render_settings_backup_system_tab(
     app: &AetherApp,
     t: &ThemeTokens,
@@ -3199,32 +3266,23 @@ fn render_settings_backup_system_tab(
 ) -> AnyElement {
     let hover_bg = t.bg_surface_hover;
     let cta_hover = t.cta_bg_hover;
-    let text_primary = t.text_primary;
     let accent = t.accent;
     let ram_summary = format_ram_cache_summary(app.ram_image_cache_len(cx));
     let disk_summary = format_disk_cache_summary(app.disk_cache_stats.as_ref());
 
-    let mpv_ready = app.libmpv_available;
-    let mpv_path_label = if app.demo_showcase {
-        if mpv_ready {
-            "libmpv-2.dll (Sistem kurulumu · Hazır)"
-        } else {
-            "libmpv-2.dll sistem yolunda bulunamadı"
-        }
-    } else {
-        app.libmpv_path
-            .as_deref()
-            .unwrap_or("libmpv-2.dll sistem yolunda bulunamadı")
-    };
-    let ffmpeg_ready = app.ffmpeg_available;
     let update_busy = app.update_check_busy;
     let update_downloading = app.update_downloading;
+    let staged_update = app.update_staged.as_ref();
     let avail_release = app.update_available.as_ref().or_else(|| {
         match app.update_check_outcome.as_ref() {
             Some(UpdateCheckOutcome::UpdateAvailable(info)) => Some(info),
             _ => None,
         }
     });
+    let show_standard_install_cta = !update_downloading
+        && avail_release.is_some_and(|info| {
+            staged_update.is_none_or(|staged| staged.version != info.version)
+        });
     let fallback_release_url = avail_release
         .map(|r| r.html_url.clone())
         .filter(|u| !u.trim().is_empty())
@@ -3234,9 +3292,10 @@ fn render_settings_backup_system_tab(
         .flex()
         .flex_col()
         .gap(t.s(20.0))
-        // 1. Sleek AetherPlayer Brand, 1-Click Auto-Updater & Engine Card
+        // 1. Sleek AetherPlayer Brand & Akıllı Güncelleyici Card
         .child(
             div()
+                .id("settings-updater-card")
                 .p(t.s(20.0))
                 .rounded(t.panel_radius())
                 .bg(t.bg_elevated)
@@ -3244,7 +3303,7 @@ fn render_settings_backup_system_tab(
                 .border_color(t.border_hairline)
                 .flex()
                 .flex_col()
-                .gap(t.s(16.0))
+                .gap(t.s(14.0))
                 .child(
                     div()
                         .flex()
@@ -3264,11 +3323,13 @@ fn render_settings_backup_system_tab(
                                         .flex_row()
                                         .items_center()
                                         .gap(t.s(14.0))
+                                        .min_w_0()
                                         .child(if let Some(logo) = app.brand_logo.clone() {
                                             img(logo)
                                                 .w(t.s(44.0))
                                                 .h(t.s(44.0))
                                                 .rounded(px(11.0))
+                                                .flex_shrink_0()
                                                 .object_fit(ObjectFit::Cover)
                                                 .into_any_element()
                                         } else {
@@ -3276,6 +3337,7 @@ fn render_settings_backup_system_tab(
                                                 .w(t.s(44.0))
                                                 .h(t.s(44.0))
                                                 .rounded(px(11.0))
+                                                .flex_shrink_0()
                                                 .bg(t.bg_surface)
                                                 .border_1()
                                                 .border_color(t.border_strong)
@@ -3293,6 +3355,7 @@ fn render_settings_backup_system_tab(
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(2.0))
+                                                .min_w_0()
                                                 .child(
                                                     div()
                                                         .text_size(t.s(16.0))
@@ -3310,7 +3373,7 @@ fn render_settings_backup_system_tab(
                                                 ),
                                         ),
                                 )
-                                // Right-aligned 1-Click Auto-Updater controls
+                                // Right-aligned Akıllı Güncelleyici controls
                                 .child(
                                     div()
                                         .flex()
@@ -3318,7 +3381,65 @@ fn render_settings_backup_system_tab(
                                         .flex_wrap()
                                         .items_center()
                                         .gap(t.s(8.0))
-                                        .when(avail_release.is_some() && !update_downloading, |row| {
+                                        .when_some(
+                                            staged_update.filter(|_| !update_downloading),
+                                            |row, staged| {
+                                                row.child(
+                                                    div()
+                                                        .px(t.s(10.0))
+                                                        .h(t.s(30.0))
+                                                        .rounded(t.pill_radius())
+                                                        .bg(t.status_ok_bg)
+                                                        .border_1()
+                                                        .border_color(t.border_hairline)
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(t.status_ok),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(t.s(11.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.status_ok)
+                                                                .child(format!(
+                                                                    "v{} İndirildi ve Doğrulandı",
+                                                                    staged.version
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("settings-apply-staged-update-btn")
+                                                        .h(t.s(32.0))
+                                                        .px(t.s(15.0))
+                                                        .rounded(t.pill_radius())
+                                                        .bg(t.cta_bg)
+                                                        .text_color(t.cta_text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(t.s(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(cta_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_ready_staged_update(cx);
+                                                        }))
+                                                        .child(
+                                                            "Yeniden Başlat ve Güncelle (<1 sn)",
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .when(show_standard_install_cta, |row| {
                                             row.child(
                                                 div()
                                                     .id("settings-install-update-btn")
@@ -3561,7 +3682,82 @@ fn render_settings_backup_system_tab(
                         )
                         // Clean inline update check status when idle (not downloading and no error)
                         .when(!update_downloading && app.update_error.is_none(), |col| {
-                            if let Some(info) = avail_release {
+                            if let Some(staged) = staged_update {
+                                let dl_url = fallback_release_url.clone();
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(t.s(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(t.status_ok),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(t.text_primary)
+                                                        .child(format!(
+                                                            "v{} arka planda indirildi ve SHA-256 doğrulandı — tek tıkla <1 sn'de geçiş hazır",
+                                                            staged.version
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-update-download-link")
+                                                .text_size(t.s(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.text_color(accent).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_release_download_url(
+                                                        dl_url.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("GitHub'dan İndir"),
+                                        ),
+                                )
+                            } else if app.update_silent_staging {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child("Yeni sürüm arka planda sessizce indiriliyor ve doğrulanıyor..."),
+                                        ),
+                                )
+                            } else if let Some(info) = avail_release {
                                 let dl_url = fallback_release_url.clone();
                                 col.child(
                                     div()
@@ -3661,172 +3857,42 @@ fn render_settings_backup_system_tab(
                                     cx,
                                 );
                             }),
+                        ))
+                        // Pre-stage updates silently in background
+                        .child(render_toggle_row(
+                            "tog-auto-download-updates",
+                            "Güncellemeleri Arka Planda Hazırla",
+                            "Yeni sürümleri arka planda indirip SHA-256 doğrulamasını yapar; tek tıkla <1 sn'de güncellersiniz",
+                            app.config.auto_download_updates,
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_config(
+                                    |c| c.auto_download_updates = !c.auto_download_updates,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        // Zero-touch automatic runtime bootstrap toggle
+                        .child(render_toggle_row(
+                            "tog-auto-bootstrap-runtimes",
+                            "Eksik Motorları Otomatik Kur",
+                            "Açılışta veya oynatmada eksik libmpv / P2P sunucu / FFmpeg motorlarını sessizce tamamlar",
+                            app.config.auto_bootstrap_runtimes,
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_config(
+                                    |c| c.auto_bootstrap_runtimes = !c.auto_bootstrap_runtimes,
+                                    cx,
+                                );
+                            }),
                         )),
-                )
-                .child(
-                    div()
-                        .pt(t.s(14.0))
-                        .border_t_1()
-                        .border_color(t.border_hairline)
-                        .flex()
-                        .flex_col()
-                        .gap(t.s(10.0))
-                        // libmpv engine row + fresh-PC inline setup helper when missing
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(t.s(7.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(t.s(12.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(12.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(t.text_primary)
-                                                        .child("libmpv Video Motoru"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(11.0))
-                                                        .text_color(t.text_muted)
-                                                        .truncate()
-                                                        .child(mpv_path_label.to_string()),
-                                                ),
-                                        )
-                                        .child(render_readiness_tag(mpv_ready, t)),
-                                )
-                                .when(!mpv_ready, |col| {
-                                    col.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .text_size(t.s(11.5))
-                                                    .text_color(t.text_muted)
-                                                    .child("libmpv-2.dll dosyasını indirip aether-gpui.exe yanına kopyalayın veya Stremio kurun."),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(t.s(14.0))
-                                                    .child(
-                                                        div()
-                                                            .id("settings-libmpv-download")
-                                                            .text_size(t.s(11.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(t.text_primary)
-                                                            .cursor_pointer()
-                                                            .hover(move |s| {
-                                                                s.text_color(accent).underline()
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.open_libmpv_download_page(
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("libmpv İndir →"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("settings-libmpv-open-dir")
-                                                            .text_size(t.s(11.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(t.text_secondary)
-                                                            .cursor_pointer()
-                                                            .hover(move |s| {
-                                                                s.text_color(text_primary)
-                                                                    .underline()
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.open_app_install_dir(cx);
-                                                                },
-                                                            ))
-                                                            .child("Klasörü Aç"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("settings-libmpv-rescan")
-                                                            .text_size(t.s(11.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(t.text_secondary)
-                                                            .cursor_pointer()
-                                                            .hover(move |s| {
-                                                                s.text_color(text_primary)
-                                                                    .underline()
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.refresh_libmpv_status(cx);
-                                                                },
-                                                            ))
-                                                            .child("Yeniden Tara"),
-                                                    ),
-                                            ),
-                                    )
-                                }),
-                        )
-                        // FFmpeg engine row
-                        .child(
-                            div()
-                                .pt(t.s(10.0))
-                                .border_t_1()
-                                .border_color(t.border_hairline)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(t.s(12.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(t.s(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text_primary)
-                                                .child("FFmpeg Altyazı Çıkarıcı"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(t.s(11.0))
-                                                .text_color(t.text_muted)
-                                                .child(if ffmpeg_ready {
-                                                    "Gömülü MKV/MP4 altyazı çıkarma ve AI çeviri köprüsü aktif"
-                                                } else {
-                                                    "Gömülü altyazı çıkarma için sistem PATH dizininde ffmpeg.exe aranır"
-                                                }),
-                                        ),
-                                )
-                                .child(render_readiness_tag(ffmpeg_ready, t)),
-                        ),
                 ),
         )
-        // 2. Görsel Önbelleği (VRAM & Disk) Card
+        // 2. Unified "Otomatik Kurulum & Motor Sağlığı" 4-Engine Dashboard + System Integration
+        .child(render_runtime_health_dashboard_card(app, t, cx))
+        // 3. Görsel Önbelleği (VRAM & Disk) Card
         .child(
             div()
                 .p(t.s(20.0))
@@ -4278,25 +4344,1132 @@ fn render_data_durability_card(
         .into_any_element()
 }
 
-fn render_readiness_tag(ready: bool, t: &ThemeTokens) -> AnyElement {
-    let fg = if ready { t.status_ok } else { t.status_warn };
+fn render_engine_status_tag(
+    label: String,
+    dot_color: gpui::Rgba,
+    text_color: gpui::Rgba,
+    t: &ThemeTokens,
+) -> AnyElement {
     div()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(fg))
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
         .child(
             div()
                 .text_size(t.s(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if ready {
-                    t.text_secondary
-                } else {
-                    t.status_warn
-                })
-                .child(if ready { "Hazır" } else { "Bulunamadı" }),
+                .text_color(text_color)
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn render_runtime_inline_progress(label: String, percent: u8, t: &ThemeTokens) -> AnyElement {
+    let pct = percent.min(100);
+    let fill = (pct as f32 / 100.0).clamp(0.03, 1.0);
+    let status_text = if label.trim().is_empty() {
+        format!("Kuruluyor... %{pct}")
+    } else {
+        format!("{} · %{pct}", label.trim())
+    };
+    div()
+        .pt(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(t.s(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .child(status_text),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(t.s(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child(format!("%{pct}")),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .bg(t.bg_base)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fill))
+                        .rounded_full()
+                        .bg(t.accent),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders the unified "Otomatik Kurulum & Motor Sağlığı" 4-engine dashboard + zero-UAC OS integration footer.
+fn render_runtime_health_dashboard_card(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_bg = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
+    let text_primary = t.text_primary;
+    let accent = t.accent;
+
+    let health = &app.runtime_health;
+    let mpv_ready = health.libmpv_ready || app.libmpv_available;
+    let server_online = app.server_health.as_ref().map(|h| h.online).unwrap_or(false);
+    let server_ready = health.server_binary_ready || server_online;
+    let ffmpeg_ready = health.ffmpeg_ready || app.ffmpeg_available;
+
+    let starter_entries: Vec<&AddonCatalogEntry> = app
+        .addons_catalog_bundle
+        .featured
+        .iter()
+        .filter(|e| e.starter_pack)
+        .collect();
+    let (starter_installed, starter_total) = if !starter_entries.is_empty() {
+        let installed = starter_entries
+            .iter()
+            .filter(|e| e.is_installed_in(&app.session.addons))
+            .count();
+        (installed, starter_entries.len())
+    } else {
+        (
+            health.starter_addons_installed,
+            health.starter_addons_total.max(8),
+        )
+    };
+    let starter_complete = starter_total > 0 && starter_installed >= starter_total;
+    let starter_missing = !starter_complete;
+
+    let (running_active, running_percent, running_label) = match &app.bootstrap_state {
+        FirstRunBootstrapState::Running {
+            active,
+            percent,
+            label,
+            ..
+        } => (Some(*active), *percent, label.clone()),
+        _ => (None, 0, String::new()),
+    };
+    let is_running = running_active.is_some();
+    let is_probing = matches!(app.bootstrap_state, FirstRunBootstrapState::Probing);
+    let failed_info = match &app.bootstrap_state {
+        FirstRunBootstrapState::Failed { component, message } => {
+            Some((*component, message.clone()))
+        }
+        _ => None,
+    };
+
+    let any_missing = should_show_bootstrap_all_cta(health, starter_installed, starter_total);
+
+    let mpv_source = sanitize_runtime_source_label(
+        &health.libmpv_source,
+        app.demo_showcase,
+        "Sistem kurulumu",
+    );
+    let server_source = sanitize_runtime_source_label(
+        &health.server_source,
+        app.demo_showcase,
+        "Yerel P2P akış motoru",
+    );
+    let ffmpeg_source = sanitize_runtime_source_label(
+        &health.ffmpeg_source,
+        app.demo_showcase,
+        "Sistem / PATH",
+    );
+
+    let mpv_sub = if mpv_ready {
+        format!("Hazır · {mpv_source}")
+    } else {
+        "Donanım hızlandırmalı 4K/HDR oynatma motoru eksik (~54 MB)".to_string()
+    };
+
+    let server_sub = if server_online {
+        if app.demo_showcase {
+            "Çevrimiçi · Yerel P2P akış köprüsü (11470)".to_string()
+        } else {
+            format!("Çevrimiçi · {server_source} · 127.0.0.1:11470")
+        }
+    } else if app.server_starting {
+        "Yerel akış sunucusu başlatılıyor...".to_string()
+    } else if server_ready {
+        format!("Hazır (Beklemede) · {server_source}")
+    } else {
+        "Torrent ve magnet kaynakları için yerel P2P akış sunucusu".to_string()
+    };
+
+    let ffmpeg_sub = if ffmpeg_ready {
+        if app.demo_showcase {
+            "Hazır · Gömülü MKV/MP4 altyazı çıkarma ve AI çeviri köprüsü aktif".to_string()
+        } else {
+            format!("Hazır · {ffmpeg_source}")
+        }
+    } else {
+        "İsteğe bağlı · Gömülü MKV/MP4 altyazı çıkarma ve AI çeviri köprüsü".to_string()
+    };
+
+    let addons_sub = format!(
+        "{starter_installed}/{starter_total} Kurulu · Torrentio, Comet, MediaFusion, TMDB, OpenSubtitles v3"
+    );
+
+    let (proto_pill, proto_btn_label, proto_ok) =
+        protocol_handler_ui_labels(&app.protocol_status);
+    let (shortcut_desc, shortcut_pill, shortcut_btn_label) =
+        shortcut_status_ui_labels(app.shortcut_status);
+
+    div()
+        .id("settings-runtime-health-card")
+        .p(t.s(20.0))
+        .rounded(t.panel_radius())
+        .bg(t.bg_elevated)
+        .border_1()
+        .border_color(t.border_hairline)
+        .flex()
+        .flex_col()
+        .gap(t.s(14.0))
+        // Header: Title + Subtitle + Primary CTA + Yeniden Tara
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(t.s(240.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(t.s(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child("Otomatik Kurulum & Motor Sağlığı"),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .text_color(t.text_muted)
+                                .child("Video, P2P akış, altyazı ve eklenti motorları tek tıkla otomatik hazırlanır"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(8.0))
+                        .child(if is_running {
+                            div()
+                                .id("settings-bootstrap-cancel-btn")
+                                .h(t.s(32.0))
+                                .px(t.s(14.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.bg_surface)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_runtime_bootstrap(cx);
+                                }))
+                                .child("Kurulumu İptal Et")
+                                .into_any_element()
+                        } else if any_missing {
+                            div()
+                                .id("settings-bootstrap-all-btn")
+                                .h(t.s(32.0))
+                                .px(t.s(15.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.cta_bg)
+                                .text_color(t.cta_text)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(cta_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.demo_showcase {
+                                        this.bootstrap_all_missing_runtimes(cx);
+                                    } else if !this.runtime_health.all_ready() {
+                                        this.bootstrap_all_missing_runtimes(cx);
+                                        if starter_missing && !this.starter_pack_installing {
+                                            this.install_starter_addon_pack(cx);
+                                        }
+                                    } else if starter_missing && !this.starter_pack_installing {
+                                        this.install_starter_addon_pack(cx);
+                                    }
+                                }))
+                                .child("Tüm Eksikleri Otomatik Kur")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .h(t.s(30.0))
+                                .px(t.s(11.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.status_ok_bg)
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(t.status_ok),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.status_ok)
+                                        .child("Tüm Motorlar Hazır"),
+                                )
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .id("settings-runtime-rescan-btn")
+                                .h(t.s(32.0))
+                                .px(t.s(13.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.bg_surface)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_probing {
+                                    t.text_muted
+                                } else {
+                                    t.text_primary
+                                })
+                                .when(!is_probing, |btn| {
+                                    btn.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_runtime_health_async(cx);
+                                }))
+                                .child(if is_probing {
+                                    "Taranıyor..."
+                                } else {
+                                    "Yeniden Tara"
+                                }),
+                        ),
+                ),
+        )
+        // Optional failed bootstrap callout with direct retry
+        .when_some(failed_info, |card, (comp, err_msg)| {
+            card.child(
+                div()
+                    .p(t.s(11.0))
+                    .rounded(px(9.0))
+                    .bg(t.status_err_bg)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(t.s(200.0))
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.status_err)
+                            .child(format!("{}: {err_msg}", comp.label_tr())),
+                    )
+                    .child(
+                        div()
+                            .id("settings-bootstrap-retry-btn")
+                            .h(t.s(28.0))
+                            .px(t.s(12.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.cta_bg)
+                            .text_color(t.cta_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cta_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bootstrap_single_runtime(comp, false, cx);
+                            }))
+                            .child("Tekrar Dene"),
+                    ),
+            )
+        })
+        // 4 Clean Hairline Runtime Rows
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                // Row 1: Video Motoru (libmpv)
+                .child(
+                    div()
+                        .pt(t.s(12.0))
+                        .pb(t.s(12.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(t.s(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(t.s(220.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .child("Video Motoru (libmpv)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.0))
+                                                .text_color(t.text_muted)
+                                                .truncate()
+                                                .child(mpv_sub),
+                                        ),
+                                )
+                                .child(if running_active == Some(RuntimeComponent::Libmpv) {
+                                    render_engine_status_tag(
+                                        format!("Kuruluyor %{running_percent}"),
+                                        t.accent,
+                                        t.text_primary,
+                                        t,
+                                    )
+                                } else if mpv_ready {
+                                    render_engine_status_tag(
+                                        "Hazır".to_string(),
+                                        t.status_ok,
+                                        t.text_secondary,
+                                        t,
+                                    )
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(10.0))
+                                        .child(render_engine_status_tag(
+                                            "Eksik".to_string(),
+                                            t.status_warn,
+                                            t.status_warn,
+                                            t,
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("settings-runtime-install-libmpv")
+                                                .h(t.s(28.0))
+                                                .px(t.s(12.0))
+                                                .rounded(t.pill_radius())
+                                                .bg(t.bg_surface)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(t.s(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bootstrap_single_runtime(
+                                                        RuntimeComponent::Libmpv,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Otomatik Kur"),
+                                        )
+                                        .into_any_element()
+                                }),
+                        )
+                        .when(running_active == Some(RuntimeComponent::Libmpv), |row| {
+                            row.child(render_runtime_inline_progress(
+                                running_label.clone(),
+                                running_percent,
+                                t,
+                            ))
+                        })
+                        .when(
+                            !mpv_ready && running_active != Some(RuntimeComponent::Libmpv),
+                            |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(t.s(14.0))
+                                        .child(
+                                            div()
+                                                .id("settings-libmpv-download")
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.text_color(accent).underline())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_libmpv_download_page(cx);
+                                                }))
+                                                .child("Manuel İndir"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-libmpv-open-dir")
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.text_color(text_primary).underline()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_app_install_dir(cx);
+                                                }))
+                                                .child("Uygulama Klasörünü Aç"),
+                                        ),
+                                )
+                            },
+                        ),
+                )
+                // Row 2: P2P Akış Sunucusu (11470)
+                .child(
+                    div()
+                        .pt(t.s(12.0))
+                        .pb(t.s(12.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(t.s(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(t.s(220.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .child("P2P Akış Sunucusu (11470)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.0))
+                                                .text_color(t.text_muted)
+                                                .truncate()
+                                                .child(server_sub),
+                                        ),
+                                )
+                                .child(
+                                    if running_active == Some(RuntimeComponent::StreamingServer) {
+                                        render_engine_status_tag(
+                                            format!("Kuruluyor %{running_percent}"),
+                                            t.accent,
+                                            t.text_primary,
+                                            t,
+                                        )
+                                    } else if server_online {
+                                        render_engine_status_tag(
+                                            "Çevrimiçi".to_string(),
+                                            t.status_ok,
+                                            t.status_ok,
+                                            t,
+                                        )
+                                    } else if app.server_starting {
+                                        render_engine_status_tag(
+                                            "Başlatılıyor...".to_string(),
+                                            t.status_warn,
+                                            t.text_secondary,
+                                            t,
+                                        )
+                                    } else if server_ready {
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(t.s(10.0))
+                                            .child(render_engine_status_tag(
+                                                "Hazır (Beklemede)".to_string(),
+                                                t.status_ok,
+                                                t.text_secondary,
+                                                t,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .id("settings-runtime-start-server")
+                                                    .h(t.s(28.0))
+                                                    .px(t.s(12.0))
+                                                    .rounded(t.pill_radius())
+                                                    .bg(t.bg_surface)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(t.s(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.ensure_streaming_server_ready_interactive(
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Başlat"),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(t.s(10.0))
+                                            .child(render_engine_status_tag(
+                                                "Eksik".to_string(),
+                                                t.status_warn,
+                                                t.status_warn,
+                                                t,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .id("settings-runtime-install-server")
+                                                    .h(t.s(28.0))
+                                                    .px(t.s(12.0))
+                                                    .rounded(t.pill_radius())
+                                                    .bg(t.bg_surface)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(t.s(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.bootstrap_single_runtime(
+                                                            RuntimeComponent::StreamingServer,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Otomatik Kur"),
+                                            )
+                                            .into_any_element()
+                                    },
+                                ),
+                        )
+                        .when(
+                            running_active == Some(RuntimeComponent::StreamingServer),
+                            |row| {
+                                row.child(render_runtime_inline_progress(
+                                    running_label.clone(),
+                                    running_percent,
+                                    t,
+                                ))
+                            },
+                        ),
+                )
+                // Row 3: Altyazı / FFmpeg
+                .child(
+                    div()
+                        .pt(t.s(12.0))
+                        .pb(t.s(12.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(t.s(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(t.s(220.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .child("Altyazı / FFmpeg"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.0))
+                                                .text_color(t.text_muted)
+                                                .truncate()
+                                                .child(ffmpeg_sub),
+                                        ),
+                                )
+                                .child(if running_active == Some(RuntimeComponent::Ffmpeg) {
+                                    render_engine_status_tag(
+                                        format!("Kuruluyor %{running_percent}"),
+                                        t.accent,
+                                        t.text_primary,
+                                        t,
+                                    )
+                                } else if ffmpeg_ready {
+                                    render_engine_status_tag(
+                                        "Hazır".to_string(),
+                                        t.status_ok,
+                                        t.text_secondary,
+                                        t,
+                                    )
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(10.0))
+                                        .child(render_engine_status_tag(
+                                            "İsteğe Bağlı · Eksik".to_string(),
+                                            t.status_warn,
+                                            t.text_muted,
+                                            t,
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("settings-runtime-install-ffmpeg")
+                                                .h(t.s(28.0))
+                                                .px(t.s(12.0))
+                                                .rounded(t.pill_radius())
+                                                .bg(t.bg_surface)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(t.s(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bootstrap_single_runtime(
+                                                        RuntimeComponent::Ffmpeg,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Otomatik Kur"),
+                                        )
+                                        .into_any_element()
+                                }),
+                        )
+                        .when(running_active == Some(RuntimeComponent::Ffmpeg), |row| {
+                            row.child(render_runtime_inline_progress(
+                                running_label.clone(),
+                                running_percent,
+                                t,
+                            ))
+                        }),
+                )
+                // Row 4: Ücretsiz Eklenti Paketi
+                .child(
+                    div()
+                        .pt(t.s(12.0))
+                        .pb(t.s(4.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(t.s(220.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child("Ücretsiz Eklenti Paketi"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.0))
+                                        .text_color(t.text_muted)
+                                        .truncate()
+                                        .child(addons_sub),
+                                ),
+                        )
+                        .child(if app.starter_pack_installing {
+                            render_engine_status_tag(
+                                "Kuruluyor...".to_string(),
+                                t.accent,
+                                t.text_primary,
+                                t,
+                            )
+                        } else if starter_complete {
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(format!("{starter_installed}/{starter_total} Kurulu")),
+                                )
+                                .child(render_engine_status_tag(
+                                    "Hazır".to_string(),
+                                    t.status_ok,
+                                    t.status_ok,
+                                    t,
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(10.0))
+                                .child(render_engine_status_tag(
+                                    format!("{starter_installed}/{starter_total} Kurulu"),
+                                    t.status_warn,
+                                    t.text_secondary,
+                                    t,
+                                ))
+                                .child(
+                                    div()
+                                        .id("settings-runtime-install-addons")
+                                        .h(t.s(28.0))
+                                        .px(t.s(12.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.demo_showcase {
+                                                this.bootstrap_all_missing_runtimes(cx);
+                                            } else if !this.starter_pack_installing {
+                                                this.install_starter_addon_pack(cx);
+                                            }
+                                        }))
+                                        .child("Eksikleri Kur"),
+                                )
+                                .into_any_element()
+                        }),
+                ),
+        )
+        // System Integration Footer (hairline separated, zero UAC)
+        .child(
+            div()
+                .pt(t.s(14.0))
+                .border_t_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .text_size(t.s(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child("SİSTEM ENTEGRASYONU · YÖNETİCİ İZNİ GEREKTİRMEZ"),
+                )
+                // Row A: stremio:// Protocol Handler
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(t.s(240.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child("stremio:// Bağlantılarını AetherPlayer ile Aç"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.0))
+                                        .text_color(t.text_muted)
+                                        .child("Tarayıcıdaki eklenti kurulum linklerine (Torrentio, Comet, SubDL vb.) tıkladığınızda AetherPlayer otomatik kurar"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .when_some(proto_pill, |row, pill_lbl| {
+                                    row.child(
+                                        div()
+                                            .h(t.s(26.0))
+                                            .px(t.s(9.0))
+                                            .rounded(t.pill_radius())
+                                            .bg(if proto_ok {
+                                                t.status_ok_bg
+                                            } else {
+                                                t.status_warn_bg
+                                            })
+                                            .border_1()
+                                            .border_color(t.border_hairline)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if proto_ok {
+                                                        t.status_ok
+                                                    } else {
+                                                        t.status_warn
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if proto_ok {
+                                                        t.status_ok
+                                                    } else {
+                                                        t.status_warn
+                                                    })
+                                                    .child(pill_lbl),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("settings-protocol-toggle-btn")
+                                        .h(t.s(28.0))
+                                        .px(t.s(12.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_stremio_protocol_handler(cx);
+                                        }))
+                                        .child(proto_btn_label),
+                                ),
+                        ),
+                )
+                // Row B: Desktop & Start Menu Shortcuts
+                .child(
+                    div()
+                        .pt(t.s(12.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(t.s(240.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child("Masaüstü & Başlat Menüsü Kısayolu"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(shortcut_desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .when_some(shortcut_pill, |row, pill_lbl| {
+                                    row.child(
+                                        div()
+                                            .h(t.s(26.0))
+                                            .px(t.s(9.0))
+                                            .rounded(t.pill_radius())
+                                            .bg(t.status_ok_bg)
+                                            .border_1()
+                                            .border_color(t.border_hairline)
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(t.status_ok),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.status_ok)
+                                                    .child(pill_lbl),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("settings-shortcuts-action-btn")
+                                        .h(t.s(28.0))
+                                        .px(t.s(12.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.create_windows_shortcuts_action(cx);
+                                        }))
+                                        .child(shortcut_btn_label),
+                                ),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -5586,10 +6759,14 @@ fn render_toggle_row(
 mod tests {
     use super::{
         addon_entry_micro_tags, addon_monogram, format_disk_cache_summary, format_ram_cache_summary,
-        format_settings_update_progress, is_raster_logo_url, settings_tab_slug,
+        format_settings_update_progress, is_raster_logo_url, protocol_handler_ui_labels,
+        sanitize_runtime_source_label, settings_tab_slug, shortcut_status_ui_labels,
+        should_show_bootstrap_all_cta,
     };
     use crate::app::SettingsTab;
+    use crate::core::runtime_bootstrap::RuntimeHealthSnapshot;
     use crate::core::updater::UpdateProgress;
+    use crate::core::win_integration::{ProtocolHandlerStatus, ShortcutStatus};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
@@ -5637,5 +6814,74 @@ mod tests {
         assert_eq!(phase, "Doğrulanıyor...");
         assert!((fill - 0.5).abs() < 0.02);
         assert_eq!(stats, "50% · 10.0 / 20.0 MB");
+    }
+
+    #[test]
+    fn runtime_dashboard_helpers_enforce_zero_pii_and_exact_states() {
+        assert_eq!(
+            sanitize_runtime_source_label("Sistem / Stremio", false, "Sistem"),
+            "Sistem / Stremio"
+        );
+        assert_eq!(
+            sanitize_runtime_source_label(
+                concat!("C:\\", "Users\\alice\\AppData\\libmpv-2.dll"),
+                false,
+                "Sistem"
+            ),
+            "Sistem"
+        );
+        assert_eq!(
+            sanitize_runtime_source_label("AetherPlayer Otomatik Kurulum", true, "Sistem kurulumu"),
+            "Sistem kurulumu"
+        );
+        assert_eq!(
+            sanitize_runtime_source_label("Kontrol ediliyor...", false, "Yerel"),
+            "Yerel"
+        );
+
+        assert_eq!(
+            protocol_handler_ui_labels(&ProtocolHandlerStatus::RegisteredToSelf),
+            (Some("Aktif"), "Kaldır", true)
+        );
+        assert_eq!(
+            protocol_handler_ui_labels(&ProtocolHandlerStatus::RegisteredToOther(
+                concat!("C:\\", "Users\\secret\\Stremio\\stremio.exe").to_string()
+            )),
+            (Some("Başka Uygulama"), "AetherPlayer Yap", false)
+        );
+        assert_eq!(
+            protocol_handler_ui_labels(&ProtocolHandlerStatus::NotRegistered),
+            (None, "Etkinleştir", false)
+        );
+
+        let (_, pill_both, btn_both) = shortcut_status_ui_labels(ShortcutStatus {
+            desktop_exists: true,
+            start_menu_exists: true,
+        });
+        assert_eq!(pill_both, Some("Kurulu"));
+        assert_eq!(btn_both, "Yenile");
+
+        let (_, pill_none, btn_none) = shortcut_status_ui_labels(ShortcutStatus::default());
+        assert_eq!(pill_none, None);
+        assert_eq!(btn_none, "Kısayol Oluştur");
+
+        let ready_health = RuntimeHealthSnapshot {
+            libmpv_ready: true,
+            server_binary_ready: true,
+            ffmpeg_ready: true,
+            starter_addons_installed: 8,
+            starter_addons_total: 8,
+            ..Default::default()
+        };
+        assert!(!should_show_bootstrap_all_cta(&ready_health, 8, 8));
+        assert!(should_show_bootstrap_all_cta(&ready_health, 6, 8));
+
+        let missing_health = RuntimeHealthSnapshot {
+            libmpv_ready: false,
+            server_binary_ready: true,
+            ffmpeg_ready: true,
+            ..Default::default()
+        };
+        assert!(should_show_bootstrap_all_cta(&missing_health, 8, 8));
     }
 }

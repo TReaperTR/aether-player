@@ -4027,15 +4027,42 @@ pub async fn download_and_parse_subtitle_cues(
 /// 3. `%LOCALAPPDATA%\Programs\Stremio\ffmpeg.exe`
 /// 4. `%LOCALAPPDATA%\Programs\stremio-enhanced\ffmpeg.exe`
 /// 5. `PATH`
+/// 6. `%APPDATA%\aether-gpui\runtime\ffmpeg.exe` (AetherPlayer managed runtime)
 pub fn discover_ffmpeg_path() -> Option<PathBuf> {
+    let explicit = std::env::var_os("AETHER_FFMPEG_PATH");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local_app_data =
+        dirs::data_local_dir().or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    let path_var = std::env::var_os("PATH");
+    let managed_runtime_dir = app_data_dir().join("runtime");
+
+    discover_ffmpeg_path_in(
+        explicit.as_deref(),
+        exe_dir.as_deref(),
+        local_app_data.as_deref(),
+        path_var.as_deref(),
+        Some(&managed_runtime_dir),
+    )
+}
+
+fn discover_ffmpeg_path_in(
+    explicit_env: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    managed_runtime_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
         "ffmpeg.exe"
     } else {
         "ffmpeg"
     };
 
-    if let Ok(explicit) = std::env::var("AETHER_FFMPEG_PATH") {
-        let trimmed = explicit.trim();
+    if let Some(explicit) = explicit_env {
+        let s = explicit.to_string_lossy();
+        let trimmed = s.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             if p.is_file() {
@@ -4044,34 +4071,37 @@ pub fn discover_ffmpeg_path() -> Option<PathBuf> {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join(exe_name);
-            if p.is_file() {
-                return Some(p);
-            }
+    if let Some(dir) = exe_dir {
+        let p = dir.join(exe_name);
+        if p.is_file() {
+            return Some(p);
         }
     }
 
-    if let Some(local_app_data) =
-        dirs::data_local_dir().or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-    {
+    if let Some(local) = local_app_data {
         for folder in ["Stremio", "stremio-enhanced"] {
-            let p = local_app_data.join("Programs").join(folder).join(exe_name);
+            let p = local.join("Programs").join(folder).join(exe_name);
             if p.is_file() {
                 return Some(p);
             }
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
             if !dir.as_os_str().is_empty() {
                 let p = dir.join(exe_name);
                 if p.is_file() {
                     return Some(p);
                 }
             }
+        }
+    }
+
+    if let Some(managed_dir) = managed_runtime_dir {
+        let p = managed_dir.join(exe_name);
+        if p.is_file() {
+            return Some(p);
         }
     }
 
@@ -7242,5 +7272,96 @@ mod tests {
         });
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_ffmpeg_path_checks_managed_runtime_as_priority_6() {
+        let root = std::env::temp_dir().join(format!(
+            "aether-ffmpeg-discover-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let exe_dir = root.join("exe");
+        let local = root.join("local");
+        let path_dir = root.join("path");
+        let managed_dir = root.join("roaming").join("aether-gpui").join("runtime");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&managed_dir).unwrap();
+
+        let exe_name = if cfg!(target_os = "windows") {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+
+        // Empty -> None
+        assert!(discover_ffmpeg_path_in(
+            None,
+            Some(&exe_dir),
+            Some(&local),
+            Some(path_dir.as_os_str()),
+            Some(&managed_dir),
+        )
+        .is_none());
+
+        // Priority 6: managed runtime ffmpeg.exe discovered when Priorities 1..5 are absent
+        let managed_ff = managed_dir.join(exe_name);
+        fs::write(&managed_ff, b"stub-managed").unwrap();
+        assert_eq!(
+            discover_ffmpeg_path_in(
+                None,
+                Some(&exe_dir),
+                Some(&local),
+                Some(path_dir.as_os_str()),
+                Some(&managed_dir),
+            ),
+            Some(managed_ff.clone())
+        );
+
+        // Priority 5 (PATH) beats Priority 6
+        let path_ff = path_dir.join(exe_name);
+        fs::write(&path_ff, b"stub-path").unwrap();
+        assert_eq!(
+            discover_ffmpeg_path_in(
+                None,
+                Some(&exe_dir),
+                Some(&local),
+                Some(path_dir.as_os_str()),
+                Some(&managed_dir),
+            ),
+            Some(path_ff)
+        );
+
+        // Priority 3 (Programs\Stremio) beats PATH & managed
+        let stremio_dir = local.join("Programs").join("Stremio");
+        fs::create_dir_all(&stremio_dir).unwrap();
+        let stremio_ff = stremio_dir.join(exe_name);
+        fs::write(&stremio_ff, b"stub-stremio").unwrap();
+        assert_eq!(
+            discover_ffmpeg_path_in(
+                None,
+                Some(&exe_dir),
+                Some(&local),
+                Some(path_dir.as_os_str()),
+                Some(&managed_dir),
+            ),
+            Some(stremio_ff)
+        );
+
+        // Priority 1 (explicit env override) wins over all
+        let explicit_ff = root.join("explicit-ffmpeg.exe");
+        fs::write(&explicit_ff, b"stub-explicit").unwrap();
+        assert_eq!(
+            discover_ffmpeg_path_in(
+                Some(explicit_ff.as_os_str()),
+                Some(&exe_dir),
+                Some(&local),
+                Some(path_dir.as_os_str()),
+                Some(&managed_dir),
+            ),
+            Some(explicit_ff)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

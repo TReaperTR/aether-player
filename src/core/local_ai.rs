@@ -1277,7 +1277,7 @@ pub(crate) fn extract_zip_entry_bytes(
     bail!("ZIP arşivinde '{target}' bulunamadı.")
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut t = [0u32; 256];
@@ -1477,7 +1477,19 @@ impl FastHuffman {
     }
 }
 
-fn inflate_rfc1951_fast(input: &[u8], size_hint: usize, max_bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn inflate_rfc1951_fast(
+    input: &[u8],
+    size_hint: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    inflate_rfc1951_fast_with_consumed(input, size_hint, max_bytes).map(|(out, _)| out)
+}
+
+fn inflate_rfc1951_fast_with_consumed(
+    input: &[u8],
+    size_hint: usize,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, usize)> {
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -1620,6 +1632,150 @@ fn inflate_rfc1951_fast(input: &[u8], size_hint: usize, max_bytes: usize) -> Res
         }
     }
 
+    reader.align_to_byte();
+    Ok((out, reader.pos))
+}
+
+/// Fast pure-Rust RFC 1952 GZIP decompressor reusing the 64-bit Huffman `inflate_rfc1951_fast`
+/// engine and IEEE CRC32 verifier, strictly enforcing `max_bytes`.
+///
+/// Validates GZIP magic/method (`1F 8B 08`), reserved flag bits, optional `FEXTRA`/`FNAME`/
+/// `FCOMMENT`/`FHCRC` headers, trailing IEEE CRC32, and `ISIZE mod 2^32`.
+pub(crate) fn gunzip_bytes_with_limit(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if max_bytes == 0 {
+        bail!("GZIP açma boyut sınırı sıfır olamaz.");
+    }
+    if data.len() < 18 {
+        bail!("GZIP arşivi geçersiz (çok kısa).");
+    }
+
+    let mut out = Vec::new();
+    let mut member_start = 0usize;
+
+    while member_start < data.len() {
+        let rem = &data[member_start..];
+        if rem.len() < 18 {
+            bail!("GZIP üyesi eksik (çok kısa).");
+        }
+        if rem[0] != 0x1F || rem[1] != 0x8B {
+            bail!("Geçersiz GZIP imzası (1F 8B bekleniyordu).");
+        }
+        if rem[2] != 0x08 {
+            bail!("Desteklenmeyen GZIP sıkıştırma yöntemi: {}", rem[2]);
+        }
+        let flg = rem[3];
+        if (flg & 0xE0) != 0 {
+            bail!("Geçersiz GZIP bayrakları (ayrılmış bitler dolu): {flg:#04x}");
+        }
+
+        let mut pos = 10usize;
+        let max_hdr_end = rem.len() - 8;
+
+        // FEXTRA (0x04)
+        if (flg & 0x04) != 0 {
+            if pos + 2 > max_hdr_end {
+                bail!("GZIP FEXTRA uzunluğu eksik.");
+            }
+            let xlen = u16::from_le_bytes([rem[pos], rem[pos + 1]]) as usize;
+            pos = pos
+                .checked_add(2)
+                .and_then(|v| v.checked_add(xlen))
+                .ok_or_else(|| anyhow!("GZIP FEXTRA uzunluğu taşmış."))?;
+            if pos > max_hdr_end {
+                bail!("GZIP FEXTRA alanı dosya sınırını aşıyor.");
+            }
+        }
+
+        // FNAME (0x08): NUL-terminated original filename
+        if (flg & 0x08) != 0 {
+            let Some(nul_rel) = rem[pos..max_hdr_end].iter().position(|&b| b == 0) else {
+                bail!("GZIP FNAME sonlandırıcı NUL baytı eksik.");
+            };
+            pos += nul_rel + 1;
+        }
+
+        // FCOMMENT (0x10): NUL-terminated comment
+        if (flg & 0x10) != 0 {
+            let Some(nul_rel) = rem[pos..max_hdr_end].iter().position(|&b| b == 0) else {
+                bail!("GZIP FCOMMENT sonlandırıcı NUL baytı eksik.");
+            };
+            pos += nul_rel + 1;
+        }
+
+        // FHCRC (0x02): 16-bit CRC of header bytes 0..pos
+        if (flg & 0x02) != 0 {
+            if pos + 2 > max_hdr_end {
+                bail!("GZIP FHCRC alanı eksik.");
+            }
+            let expected_hcrc = u16::from_le_bytes([rem[pos], rem[pos + 1]]);
+            let actual_hcrc = (crc32_ieee(&rem[..pos]) & 0xFFFF) as u16;
+            if actual_hcrc != expected_hcrc {
+                bail!(
+                    "GZIP FHCRC başlık doğrulaması başarısız: beklenen {expected_hcrc:#06x}, gerçek {actual_hcrc:#06x}"
+                );
+            }
+            pos += 2;
+        }
+
+        let remaining_cap = max_bytes.saturating_sub(out.len());
+        let isize_hint = u32::from_le_bytes([
+            rem[rem.len() - 4],
+            rem[rem.len() - 3],
+            rem[rem.len() - 2],
+            rem[rem.len() - 1],
+        ]) as usize;
+        let safe_hint = isize_hint
+            .min(rem.len().saturating_mul(4).max(4096))
+            .min(remaining_cap);
+
+        let (member_bytes, consumed) =
+            inflate_rfc1951_fast_with_consumed(&rem[pos..], safe_hint, remaining_cap)
+                .context("GZIP DEFLATE akışı açılamadı")?;
+
+        let trailer_pos = pos
+            .checked_add(consumed)
+            .ok_or_else(|| anyhow!("GZIP son bilgi ofseti taşmış."))?;
+        if trailer_pos + 8 > rem.len() {
+            bail!("GZIP CRC32/ISIZE son bilgisi eksik.");
+        }
+
+        let expected_crc = u32::from_le_bytes([
+            rem[trailer_pos],
+            rem[trailer_pos + 1],
+            rem[trailer_pos + 2],
+            rem[trailer_pos + 3],
+        ]);
+        let expected_isize = u32::from_le_bytes([
+            rem[trailer_pos + 4],
+            rem[trailer_pos + 5],
+            rem[trailer_pos + 6],
+            rem[trailer_pos + 7],
+        ]);
+
+        let actual_crc = crc32_ieee(&member_bytes);
+        if actual_crc != expected_crc {
+            bail!(
+                "GZIP CRC32 doğrulaması başarısız: beklenen {expected_crc:#010x}, gerçek {actual_crc:#010x}"
+            );
+        }
+        let actual_isize = (member_bytes.len() as u64 & 0xFFFF_FFFF) as u32;
+        if actual_isize != expected_isize {
+            bail!(
+                "GZIP ISIZE boyut doğrulaması başarısız: beklenen {expected_isize}, gerçek {actual_isize}"
+            );
+        }
+
+        if member_start == 0 && trailer_pos + 8 == rem.len() {
+            return Ok(member_bytes);
+        }
+
+        if out.len().saturating_add(member_bytes.len()) > max_bytes {
+            bail!("Açılan GZIP verisi boyut sınırını aştı.");
+        }
+        out.extend_from_slice(&member_bytes);
+        member_start += trailer_pos + 8;
+    }
+
     Ok(out)
 }
 
@@ -1735,6 +1891,19 @@ pub(crate) fn deflate_fixed_huffman_for_crate(data: &[u8]) -> Vec<u8> {
     }
     bw.write_huff_msb(0, 7);
     bw.finish()
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_gzip_for_crate(raw: &[u8]) -> Vec<u8> {
+    let deflated = deflate_fixed_huffman_for_crate(raw);
+    let crc = crc32_ieee(raw);
+    let isize = (raw.len() as u64 & 0xFFFF_FFFF) as u32;
+    let mut gz = Vec::with_capacity(10 + deflated.len() + 8);
+    gz.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
+    gz.extend_from_slice(&deflated);
+    gz.extend_from_slice(&crc.to_le_bytes());
+    gz.extend_from_slice(&isize.to_le_bytes());
+    gz
 }
 
 #[cfg(test)]
@@ -2099,5 +2268,86 @@ mod tests {
             srv.abort();
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[test]
+    fn gunzip_bytes_with_limit_handles_headers_multimember_crc_isize_and_cap() {
+        let payload = b"MZ-FFMPEG-STATIC-PE64-PAYLOAD-0123456789ABCDEF".repeat(128);
+
+        // 1. Standard minimal RFC 1952 GZIP roundtrip
+        let simple_gz = build_test_gzip_for_crate(&payload);
+        let decoded =
+            gunzip_bytes_with_limit(&simple_gz, 1024 * 1024).expect("simple gunzip succeeds");
+        assert_eq!(decoded, payload);
+
+        // 2. All optional header flags set: FTEXT | FHCRC | FEXTRA | FNAME | FCOMMENT
+        let deflated = deflate_fixed_huffman(&payload);
+        let crc = crc32_ieee(&payload);
+        let isize = payload.len() as u32;
+        let mut rich_gz = Vec::new();
+        let flg: u8 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10;
+        rich_gz.extend_from_slice(&[0x1F, 0x8B, 0x08, flg, 1, 2, 3, 4, 0x02, 0x03]);
+        // FEXTRA (len=4, data="AETH")
+        rich_gz.extend_from_slice(&4u16.to_le_bytes());
+        rich_gz.extend_from_slice(b"AETH");
+        // FNAME ("ffmpeg.exe\0")
+        rich_gz.extend_from_slice(b"ffmpeg.exe\0");
+        // FCOMMENT ("static build\0")
+        rich_gz.extend_from_slice(b"static build\0");
+        // FHCRC (lower 16 bits of CRC32 of header bytes so far)
+        let hcrc = (crc32_ieee(&rich_gz) & 0xFFFF) as u16;
+        rich_gz.extend_from_slice(&hcrc.to_le_bytes());
+        rich_gz.extend_from_slice(&deflated);
+        rich_gz.extend_from_slice(&crc.to_le_bytes());
+        rich_gz.extend_from_slice(&isize.to_le_bytes());
+
+        let rich_decoded =
+            gunzip_bytes_with_limit(&rich_gz, 1024 * 1024).expect("rich header gunzip succeeds");
+        assert_eq!(rich_decoded, payload);
+
+        // 3. Concatenated multi-member GZIP
+        let mut multi_gz = simple_gz.clone();
+        multi_gz.extend_from_slice(&build_test_gzip_for_crate(b"-TAIL"));
+        let multi_decoded =
+            gunzip_bytes_with_limit(&multi_gz, 1024 * 1024).expect("multi-member gunzip succeeds");
+        let mut expected_multi = payload.clone();
+        expected_multi.extend_from_slice(b"-TAIL");
+        assert_eq!(multi_decoded, expected_multi);
+
+        // 4. Rejects bad magic, reserved flag bits, bad FHCRC, bad CRC32, bad ISIZE, and max_bytes
+        let mut bad_magic = simple_gz.clone();
+        bad_magic[0] = 0x00;
+        assert!(gunzip_bytes_with_limit(&bad_magic, 1024 * 1024).is_err());
+
+        let mut bad_flg = simple_gz.clone();
+        bad_flg[3] = 0x20;
+        assert!(gunzip_bytes_with_limit(&bad_flg, 1024 * 1024).is_err());
+
+        let mut bad_hcrc = rich_gz.clone();
+        // Flip FHCRC byte right before deflated payload
+        let hcrc_pos = rich_gz.len() - deflated.len() - 8 - 2;
+        bad_hcrc[hcrc_pos] ^= 0xFF;
+        assert!(gunzip_bytes_with_limit(&bad_hcrc, 1024 * 1024).is_err());
+
+        let mut bad_crc = simple_gz.clone();
+        let crc_pos = bad_crc.len() - 8;
+        bad_crc[crc_pos] ^= 0xFF;
+        assert!(
+            gunzip_bytes_with_limit(&bad_crc, 1024 * 1024).is_err(),
+            "corrupted trailing CRC32 must fail"
+        );
+
+        let mut bad_isize = simple_gz.clone();
+        let isize_pos = bad_isize.len() - 4;
+        bad_isize[isize_pos] ^= 0x01;
+        assert!(
+            gunzip_bytes_with_limit(&bad_isize, 1024 * 1024).is_err(),
+            "corrupted trailing ISIZE must fail"
+        );
+
+        assert!(
+            gunzip_bytes_with_limit(&simple_gz, payload.len() - 1).is_err(),
+            "max_bytes cap must be strictly enforced"
+        );
     }
 }

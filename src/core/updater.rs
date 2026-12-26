@@ -19,7 +19,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -52,10 +52,13 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
 ];
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
+const MAX_STAGED_META_BYTES: usize = 64 * 1024;
 const MAX_UPDATE_ZIP_BYTES: usize = 100 * 1024 * 1024;
 const MAX_EXTRACTED_EXE_BYTES: usize = 128 * 1024 * 1024;
 const STAGED_EXE_FILENAME: &str = "aether-gpui.new.exe";
 const STAGED_EXE_PART_FILENAME: &str = "aether-gpui.new.exe.part";
+const STAGED_META_FILENAME: &str = "aether-gpui.new.json";
+const STAGED_META_PART_FILENAME: &str = "aether-gpui.new.json.part";
 const BACKUP_EXE_FILENAME: &str = "aether-gpui.old.exe";
 const TARGET_EXE_ENTRY_NAME: &str = "aether-gpui.exe";
 
@@ -155,6 +158,23 @@ pub struct StagedUpdate {
     pub version: String,
     pub staged_exe_path: PathBuf,
     pub target_exe_path: PathBuf,
+}
+
+/// Sidecar metadata persisted atomically next to `aether-gpui.new.exe` (`aether-gpui.new.json`)
+/// so background pre-staged updates survive app restarts and can be applied instantaneously.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedUpdateMeta {
+    pub version: String,
+    pub sha256: String,
+    pub staged_from_version: String,
+}
+
+/// Returns the staged update sidecar path (`<exe_dir>\aether-gpui.new.json`) for `target_exe`.
+pub fn staged_meta_path_for(target_exe: &Path) -> PathBuf {
+    match target_exe.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(STAGED_META_FILENAME),
+        _ => PathBuf::from(STAGED_META_FILENAME),
+    }
 }
 
 // ============================================================================
@@ -514,12 +534,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Parses a GNU `sha256sum` formatted `SHA256SUMS.txt` file into `filename -> lowercase_hex`.
 ///
-/// Accepts both `<64-hex>  filename` and `<64-hex> *filename`, strips optional leading `./`,
-/// ignores blank lines and `#` comments, and rejects digests that are not strictly 64 hex chars.
+/// Strips optional UTF-8 BOM (`\u{FEFF}`), accepts both `<64-hex>  filename` and
+/// `<64-hex> *filename`, strips optional leading `./`, ignores blank lines and `#` comments,
+/// and rejects digests that are not strictly 64 hex chars.
 pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{FEFF}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -1140,11 +1162,135 @@ async fn download_and_stage_update_inner(
         return Err(err).context("Hazırlanan güncelleme dosyası yerleştirilemedi");
     }
 
+    // 5. Write <exe_dir>\aether-gpui.new.json sidecar atomically with sync_all()
+    let meta = StagedUpdateMeta {
+        version: info.version.clone(),
+        sha256: actual_exe_hash,
+        staged_from_version: APP_VERSION.to_string(),
+    };
+    let meta_path = staged_meta_path_for(target_exe);
+    let meta_part_path = exe_dir.join(STAGED_META_PART_FILENAME);
+    let meta_bytes =
+        serde_json::to_vec_pretty(&meta).context("Güncelleme yan verisi serileştirilemedi")?;
+
+    let meta_write_res = (|| -> Result<()> {
+        let mut file = File::create(&meta_part_path).with_context(|| {
+            format!(
+                "Geçici güncelleme yan verisi oluşturulamadı: {}",
+                meta_part_path.display()
+            )
+        })?;
+        file.write_all(&meta_bytes).with_context(|| {
+            format!(
+                "Güncelleme yan verisi yazılamadı: {}",
+                meta_part_path.display()
+            )
+        })?;
+        file.sync_all().with_context(|| {
+            format!(
+                "Güncelleme yan verisi diske eşitlenemedi: {}",
+                meta_part_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = meta_write_res {
+        let _ = fs::remove_file(&meta_part_path);
+        let _ = fs::remove_file(&staged_exe_path);
+        return Err(err);
+    }
+
+    if let Err(err) = atomic_replace_file(&meta_part_path, &meta_path) {
+        let _ = fs::remove_file(&meta_part_path);
+        let _ = fs::remove_file(&staged_exe_path);
+        return Err(err).context("Güncelleme yan verisi yerleştirilemedi");
+    }
+
     Ok(StagedUpdate {
         version: info.version.clone(),
         staged_exe_path,
         target_exe_path: target_exe.to_path_buf(),
     })
+}
+
+/// Inspects `target_exe`'s directory for a valid, restart-persistent pre-staged update
+/// (`aether-gpui.new.exe` + `aether-gpui.new.json`).
+///
+/// Verifies:
+/// 1. Both `aether-gpui.new.exe` and `aether-gpui.new.json` exist on disk.
+/// 2. Sidecar JSON parses cleanly and reports a SemVer strictly newer than `current_version`.
+/// 3. Streaming SHA-256 of `aether-gpui.new.exe` matches `meta.sha256` exactly.
+/// 4. `aether-gpui.new.exe` passes Windows x64 GUI PE32+ verification.
+pub fn detect_valid_staged_update_in_dir(
+    target_exe: &Path,
+    current_version: &str,
+) -> Option<StagedUpdate> {
+    let exe_dir = target_exe.parent()?;
+    if exe_dir.as_os_str().is_empty() || !exe_dir.is_dir() {
+        return None;
+    }
+
+    let staged_exe_path = exe_dir.join(STAGED_EXE_FILENAME);
+    let meta_path = staged_meta_path_for(target_exe);
+    if !staged_exe_path.is_file() || !meta_path.is_file() {
+        return None;
+    }
+
+    let meta_len = fs::metadata(&meta_path).ok()?.len();
+    if meta_len == 0 || meta_len > MAX_STAGED_META_BYTES as u64 {
+        return None;
+    }
+    let meta_raw = fs::read_to_string(&meta_path).ok()?;
+    let meta: StagedUpdateMeta = serde_json::from_str(&meta_raw).ok()?;
+
+    let expected_sha = meta.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    if !is_newer_version(current_version, &meta.version) {
+        return None;
+    }
+    let normalized_version = parse_semver(&meta.version)?.to_string();
+
+    let mut file = File::open(&staged_exe_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 || file_len > MAX_EXTRACTED_EXE_BYTES as u64 {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    let mut chunk_buf = [0u8; 64 * 1024];
+    let mut header_buf = Vec::with_capacity((file_len as usize).min(64 * 1024));
+    loop {
+        let n = file.read(&mut chunk_buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk_buf[..n]);
+        if header_buf.len() < 64 * 1024 {
+            let take = (64 * 1024 - header_buf.len()).min(n);
+            header_buf.extend_from_slice(&chunk_buf[..take]);
+        }
+    }
+
+    if hasher.finalize_hex() != expected_sha {
+        return None;
+    }
+    verify_windows_gui_pe(&header_buf).ok()?;
+
+    Some(StagedUpdate {
+        version: normalized_version,
+        staged_exe_path,
+        target_exe_path: target_exe.to_path_buf(),
+    })
+}
+
+/// Detects and cryptographically verifies a restart-persistent pre-staged update waiting next
+/// to `current_exe()` for `APP_VERSION`.
+pub fn detect_valid_staged_update() -> Option<StagedUpdate> {
+    let exe = std::env::current_exe().ok()?;
+    detect_valid_staged_update_in_dir(&exe, APP_VERSION)
 }
 
 // ============================================================================
@@ -1269,15 +1415,87 @@ pub fn apply_staged_update_and_spawn(staged: &StagedUpdate) -> Result<()> {
         return Err(anyhow!("Yeni sürüm başlatılamadı (geri alındı): {err}"));
     }
 
+    // Best-effort cleanup of the staged update sidecar right after successful swap & spawn
+    let _ = fs::remove_file(staged_meta_path_for(&staged.target_exe_path));
+
     Ok(())
 }
 
-fn cleanup_old_update_artifacts_in_dir(dir: &Path, attempts: usize, delay: Duration) {
-    let targets = [
+fn has_updated_from_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref().trim();
+        if let Some(val) = s.strip_prefix("--updated-from=") {
+            if !val.trim().is_empty() {
+                return true;
+            }
+        } else if s == "--updated-from" {
+            if let Some(next) = iter.next() {
+                if !next.as_ref().trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_updated_from_cli_arg() -> bool {
+    has_updated_from_arg(std::env::args().skip(1))
+}
+
+/// Cleans up leftover update artifacts in `target_exe`'s directory:
+/// - ALWAYS removes `aether-gpui.old.exe` and stray updater `*.part` temp files.
+/// - Removes `aether-gpui.new.exe` and `aether-gpui.new.json` ONLY when `force_clean_staged`
+///   is `true` (e.g. `--updated-from` was passed) OR when `detect_valid_staged_update_in_dir`
+///   returns `None` (stale, same/older version, or corrupt).
+/// - PRESERVES a valid, newer pre-staged update so startup offers instant `<1 sn` apply!
+pub fn cleanup_old_update_artifacts_in_dir(
+    target_exe: &Path,
+    current_version: &str,
+    force_clean_staged: bool,
+    attempts: usize,
+    delay: Duration,
+) {
+    let Some(dir) = target_exe.parent() else {
+        return;
+    };
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return;
+    }
+
+    let mut targets = vec![
         dir.join(BACKUP_EXE_FILENAME),
-        dir.join(STAGED_EXE_FILENAME),
         dir.join(STAGED_EXE_PART_FILENAME),
+        dir.join(STAGED_META_PART_FILENAME),
     ];
+
+    // Also include any other stray updater `.part` files (`aether-gpui.*.part`) in exe_dir
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("aether-gpui.")
+                    && lower.ends_with(".part")
+                    && !targets.contains(&path)
+                {
+                    targets.push(path);
+                }
+            }
+        }
+    }
+
+    let preserve_valid_staged = !force_clean_staged
+        && detect_valid_staged_update_in_dir(target_exe, current_version).is_some();
+    if !preserve_valid_staged {
+        targets.push(dir.join(STAGED_EXE_FILENAME));
+        targets.push(staged_meta_path_for(target_exe));
+    }
 
     for attempt in 0..attempts.max(1) {
         let mut any_remaining = false;
@@ -1296,16 +1514,24 @@ fn cleanup_old_update_artifacts_in_dir(dir: &Path, attempts: usize, delay: Durat
 }
 
 /// Spawns a lightweight background thread at startup to silently delete leftover
-/// `aether-gpui.old.exe`, `aether-gpui.new.exe`, and `.part` files next to `current_exe()`,
-/// retrying 10×250ms in case the previous process is still releasing its file handle.
+/// `aether-gpui.old.exe`, stray `.part` files, and stale/corrupt staged files next to
+/// `current_exe()`, retrying 10x250ms in case the previous process is still releasing its handle.
+///
+/// Preserves a valid pre-staged update (`aether-gpui.new.exe` + `aether-gpui.new.json`) whose
+/// version is strictly newer than `APP_VERSION`, unless `--updated-from` was passed.
 pub fn cleanup_old_update_artifacts_async() {
+    let force_clean_staged = has_updated_from_cli_arg();
     let _ = std::thread::Builder::new()
         .name("aether-update-cleanup".to_string())
-        .spawn(|| {
+        .spawn(move || {
             if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    cleanup_old_update_artifacts_in_dir(dir, 10, Duration::from_millis(250));
-                }
+                cleanup_old_update_artifacts_in_dir(
+                    &exe,
+                    APP_VERSION,
+                    force_clean_staged,
+                    10,
+                    Duration::from_millis(250),
+                );
             }
         });
 }
@@ -1317,7 +1543,6 @@ pub fn cleanup_old_update_artifacts_async() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -1376,9 +1601,9 @@ mod tests {
     }
 
     #[test]
-    fn constants_match_v0_5_0_repository_contract() {
+    fn constants_match_v0_6_0_repository_contract() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.5.0");
+        assert_eq!(APP_VERSION, "0.6.0");
         assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
         assert_eq!(
             GITHUB_RELEASES_API,
@@ -1392,7 +1617,7 @@ mod tests {
             UPDATER_USER_AGENT,
             concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.5.0");
+        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.6.0");
     }
 
     #[test]
@@ -1931,6 +2156,20 @@ mod tests {
             assert_eq!(progress.downloaded(), valid_zip.len() as u64);
             assert_eq!(progress.percent(), 100);
 
+            // Sidecar aether-gpui.new.json was written atomically and validates via detect_valid_staged_update_in_dir
+            let meta_path = staged_meta_path_for(&target_exe);
+            assert!(meta_path.is_file(), "staged sidecar JSON must exist");
+            let meta: StagedUpdateMeta =
+                serde_json::from_str(&fs::read_to_string(&meta_path).unwrap())
+                    .expect("parse staged sidecar JSON");
+            assert_eq!(meta.version, "0.6.0");
+            assert_eq!(meta.sha256, valid_exe_hash);
+            assert_eq!(meta.staged_from_version, APP_VERSION);
+            assert_eq!(
+                detect_valid_staged_update_in_dir(&target_exe, "0.5.0"),
+                Some(staged.clone())
+            );
+
             // 2. Atomic Win32 MoveFileExW swap replaces target_exe and writes backup .old.exe
             let backup_path = swap_staged_binary_atomic(&staged).expect("atomic swap succeeds");
             assert_eq!(backup_path, dir.join(BACKUP_EXE_FILENAME));
@@ -1938,11 +2177,18 @@ mod tests {
             assert_eq!(fs::read(&backup_path).unwrap(), old_exe_bytes);
             assert!(!staged.staged_exe_path.exists());
 
-            // 3. Startup cleanup removes .old.exe / .new.exe cleanly
+            // 3. Startup cleanup removes .old.exe / stray invalid .new.exe & sidecar cleanly
             fs::write(dir.join(STAGED_EXE_FILENAME), b"stray").unwrap();
-            cleanup_old_update_artifacts_in_dir(&dir, 3, Duration::from_millis(10));
+            cleanup_old_update_artifacts_in_dir(
+                &target_exe,
+                "0.6.0",
+                false,
+                3,
+                Duration::from_millis(10),
+            );
             assert!(!dir.join(BACKUP_EXE_FILENAME).exists());
             assert!(!dir.join(STAGED_EXE_FILENAME).exists());
+            assert!(!meta_path.exists());
 
             // 4. Tampered ZIP SHA-256 rejected
             let bad_zip_res = download_and_stage_update_inner(
@@ -2014,5 +2260,194 @@ mod tests {
             srv.abort();
             let _ = fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_utf8_bom_on_line_one_and_subsequent_lines() {
+        let zip_hash = "1".repeat(64);
+        let exe_hash = "2".repeat(64);
+        let bom_crlf = format!(
+            "\u{FEFF}{zip_hash}  AetherPlayer-v0.6.0-windows-x64.zip\r\n\
+             \u{FEFF}{exe_hash}  aether-gpui.exe\r\n"
+        );
+        let parsed = parse_sha256sums(&bom_crlf);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed
+                .get("AetherPlayer-v0.6.0-windows-x64.zip")
+                .map(String::as_str),
+            Some(zip_hash.as_str())
+        );
+        assert_eq!(
+            parsed.get("aether-gpui.exe").map(String::as_str),
+            Some(exe_hash.as_str())
+        );
+    }
+
+    #[test]
+    fn detect_valid_staged_update_validates_version_sha256_and_gui_pe() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-updater-detect-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("aether-gpui.exe");
+        let staged_exe = dir.join(STAGED_EXE_FILENAME);
+        let meta_path = staged_meta_path_for(&target_exe);
+        assert_eq!(meta_path, dir.join(STAGED_META_FILENAME));
+        fs::write(&target_exe, b"CURRENT").unwrap();
+
+        let valid_pe = build_minimal_pe(0x8664, 0x020B, 2);
+        let valid_sha = sha256_hex(&valid_pe);
+        fs::write(&staged_exe, &valid_pe).unwrap();
+
+        let write_meta = |version: &str, sha: &str| {
+            let meta = StagedUpdateMeta {
+                version: version.to_string(),
+                sha256: sha.to_string(),
+                staged_from_version: "0.6.0".to_string(),
+            };
+            fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        };
+
+        // 1. Valid newer GUI PE + matching SHA-256 -> Some(StagedUpdate)
+        write_meta("0.7.0", &valid_sha);
+        let detected = detect_valid_staged_update_in_dir(&target_exe, "0.6.0")
+            .expect("valid staged update must be detected");
+        assert_eq!(detected.version, "0.7.0");
+        assert_eq!(detected.staged_exe_path, staged_exe);
+        assert_eq!(detected.target_exe_path, target_exe);
+
+        // 2. Same or older version rejected
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.7.0").is_none());
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.8.0").is_none());
+        write_meta("0.5.9", &valid_sha);
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.6.0").is_none());
+
+        // 3. Tampered exe rejected even with newer version in sidecar
+        write_meta("0.7.0", &valid_sha);
+        let mut tampered_pe = valid_pe.clone();
+        tampered_pe[500] ^= 0xFF;
+        fs::write(&staged_exe, &tampered_pe).unwrap();
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.6.0").is_none());
+
+        // 4. Console-subsystem PE rejected even when SHA-256 matches sidecar
+        let console_pe = build_minimal_pe(0x8664, 0x020B, 3);
+        let console_sha = sha256_hex(&console_pe);
+        fs::write(&staged_exe, &console_pe).unwrap();
+        write_meta("0.7.0", &console_sha);
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.6.0").is_none());
+
+        // 5. Missing or malformed sidecar rejected
+        fs::write(&staged_exe, &valid_pe).unwrap();
+        fs::write(&meta_path, b"{not valid json").unwrap();
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.6.0").is_none());
+        let _ = fs::remove_file(&meta_path);
+        assert!(detect_valid_staged_update_in_dir(&target_exe, "0.6.0").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_old_update_artifacts_preserves_valid_staged_and_cleans_old_part_stale_or_forced() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-updater-cleanup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("aether-gpui.exe");
+        let old_exe = dir.join(BACKUP_EXE_FILENAME);
+        let staged_exe = dir.join(STAGED_EXE_FILENAME);
+        let meta_path = staged_meta_path_for(&target_exe);
+        let exe_part = dir.join(STAGED_EXE_PART_FILENAME);
+        let meta_part = dir.join(STAGED_META_PART_FILENAME);
+        let extra_part = dir.join("aether-gpui.tmp.part");
+        let unrelated_part = dir.join("user-download.mkv.part");
+
+        fs::write(&target_exe, b"RUNNING-V0.6.0").unwrap();
+        let valid_pe = build_minimal_pe(0x8664, 0x020B, 2);
+        let valid_sha = sha256_hex(&valid_pe);
+        let meta = StagedUpdateMeta {
+            version: "0.7.0".to_string(),
+            sha256: valid_sha,
+            staged_from_version: "0.6.0".to_string(),
+        };
+
+        // Case A: Valid newer pre-staged update present + normal startup (force_clean_staged = false)
+        // -> MUST preserve aether-gpui.new.exe + aether-gpui.new.json while deleting .old.exe & updater .part files!
+        fs::write(&old_exe, b"OLD").unwrap();
+        fs::write(&staged_exe, &valid_pe).unwrap();
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        fs::write(&exe_part, b"PART").unwrap();
+        fs::write(&meta_part, b"PART").unwrap();
+        fs::write(&extra_part, b"PART").unwrap();
+        fs::write(&unrelated_part, b"KEEP-ME").unwrap();
+
+        cleanup_old_update_artifacts_in_dir(
+            &target_exe,
+            "0.6.0",
+            false,
+            2,
+            Duration::from_millis(5),
+        );
+        assert!(!old_exe.exists(), ".old.exe must always be deleted");
+        assert!(!exe_part.exists(), ".new.exe.part must always be deleted");
+        assert!(!meta_part.exists(), ".new.json.part must always be deleted");
+        assert!(!extra_part.exists(), "stray aether-gpui.*.part must be deleted");
+        assert!(
+            unrelated_part.exists(),
+            "unrelated user .part file must never be deleted"
+        );
+        assert!(
+            staged_exe.exists() && meta_path.exists(),
+            "valid newer pre-staged update must be preserved across restarts"
+        );
+
+        // Case B: Stale version (current_version == 0.7.0) -> MUST delete both .new.exe and .new.json
+        cleanup_old_update_artifacts_in_dir(
+            &target_exe,
+            "0.7.0",
+            false,
+            2,
+            Duration::from_millis(5),
+        );
+        assert!(!staged_exe.exists(), "stale staged exe must be deleted");
+        assert!(!meta_path.exists(), "stale staged sidecar must be deleted");
+
+        // Case C: Corrupt/tampered staged update -> MUST delete both .new.exe and .new.json
+        fs::write(&staged_exe, b"CORRUPT-BYTES").unwrap();
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        cleanup_old_update_artifacts_in_dir(
+            &target_exe,
+            "0.6.0",
+            false,
+            2,
+            Duration::from_millis(5),
+        );
+        assert!(!staged_exe.exists(), "corrupt staged exe must be deleted");
+        assert!(!meta_path.exists(), "corrupt staged sidecar must be deleted");
+
+        // Case D: Post-update relaunch (--updated-from passed -> force_clean_staged = true)
+        // -> MUST delete staged files even if valid
+        fs::write(&staged_exe, &valid_pe).unwrap();
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        cleanup_old_update_artifacts_in_dir(
+            &target_exe,
+            "0.6.0",
+            true,
+            2,
+            Duration::from_millis(5),
+        );
+        assert!(!staged_exe.exists(), "forced cleanup must remove staged exe");
+        assert!(!meta_path.exists(), "forced cleanup must remove staged sidecar");
+
+        // CLI flag parser coverage
+        assert!(has_updated_from_arg(["--updated-from=0.5.0"]));
+        assert!(has_updated_from_arg(["--smoke-test", "--updated-from", "0.5.0"]));
+        assert!(!has_updated_from_arg(["--updated-from="]));
+        assert!(!has_updated_from_arg(["--updated-from"]));
+        assert!(!has_updated_from_arg(["--demo-showcase"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,8 +10,10 @@ use gpui::{
 
 use crate::api::stremio::metahub_background_url;
 use crate::app::{
-    AetherApp, AiSubSource, PlayerSettingsPage, SleepTimerMode, SubStudioTab, VideoZoomMode,
+    AetherApp, AiSubSource, FirstRunBootstrapState, PlayerSettingsPage, SleepTimerMode,
+    SubStudioTab, VideoZoomMode,
 };
+use crate::core::runtime_bootstrap::RuntimeComponent;
 use crate::core::stream_ranker::{RankedStream, Resolution, SpeedTier};
 use crate::core::subtitles::{active_skip_segment, SubtitleCandidate};
 use crate::core::translate::decode_html_entities;
@@ -1505,18 +1507,33 @@ pub fn render_cinema_player(
         0.0
     };
 
-    // State A: Calm Floating Connecting Strip — strictly hidden on `first_frame_ready` OR `player_recovery_open`.
-    let show_connecting_strip = !pip_mode
-        && !mpv.first_frame_ready
-        && !app.player_recovery_open
-        && !(app.player_shortcuts_open && mpv.error.is_none());
+    // Layer 2a: Play-blocking auto-bootstrap card (takes priority over Connecting Strip & Rebuffer Pill).
+    let bootstrap_overlay = resolve_player_bootstrap_overlay(
+        &app.bootstrap_state,
+        pip_mode,
+        mpv.first_frame_ready,
+        app.player_recovery_open,
+        app.pending_playback_after_bootstrap.is_some(),
+    );
+
+    // State A: Calm Floating Connecting Strip — strictly hidden on `first_frame_ready`,
+    // `player_recovery_open`, or active play-blocking auto-bootstrap card.
+    let show_connecting_strip = should_show_connecting_strip(
+        pip_mode,
+        mpv.first_frame_ready,
+        app.player_recovery_open,
+        app.player_shortcuts_open,
+        mpv.error.is_some(),
+        bootstrap_overlay.is_some(),
+    );
 
     // Quiet mid-playback rebuffer capsule (only after first frame is already rendering).
     let show_rebuffer_pill = !pip_mode
         && mpv.first_frame_ready
         && mpv.buffering
         && !app.player_recovery_open
-        && !app.player_shortcuts_open;
+        && !app.player_shortcuts_open
+        && bootstrap_overlay.is_none();
 
     let backdrop_url = app
         .now_playing_meta
@@ -1686,7 +1703,10 @@ pub fn render_cinema_player(
         .when(!pip_mode && hud_visible, |el| {
             el.child(render_top_scrim(app, t, cx))
         })
-        // Layer 2a: State A — Calm Floating Connecting Strip (pre-first-frame) OR quiet mid-playback rebuffer pill
+        // Layer 2a: In-Player Auto-Bootstrap Progress Card OR State A Connecting Strip OR quiet mid-playback rebuffer pill
+        .when_some(bootstrap_overlay, |el, state| {
+            el.child(render_bootstrap_progress_card(state, t, cx))
+        })
         .when(show_connecting_strip, |el| {
             el.child(render_connecting_strip(
                 app,
@@ -2316,11 +2336,361 @@ fn render_top_scrim(
 }
 
 // ============================================================================
-// LAYER 2 & 5: STATE A CONNECTING STRIP, STATE B RECOVERY OVERLAY & OSD CAPSULE
+// LAYER 2 & 5: AUTO-BOOTSTRAP CARD, STATE A CONNECTING STRIP, STATE B RECOVERY OVERLAY & OSD CAPSULE
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlayerBootstrapOverlayState {
+    Running {
+        active: RuntimeComponent,
+        percent: u8,
+        label: String,
+    },
+    Failed {
+        component: RuntimeComponent,
+        message: String,
+    },
+}
+
+fn resolve_player_bootstrap_overlay(
+    bootstrap_state: &FirstRunBootstrapState,
+    pip_mode: bool,
+    first_frame_ready: bool,
+    player_recovery_open: bool,
+    has_pending_playback: bool,
+) -> Option<PlayerBootstrapOverlayState> {
+    if pip_mode {
+        return None;
+    }
+    match bootstrap_state {
+        FirstRunBootstrapState::Running {
+            active,
+            percent,
+            label,
+            blocks_playback: true,
+            ..
+        } if !player_recovery_open => {
+            let trimmed = label.trim();
+            let status_label = if trimmed.is_empty() {
+                format!("{} hazırlanıyor...", active.label_tr())
+            } else {
+                trimmed.to_string()
+            };
+            Some(PlayerBootstrapOverlayState::Running {
+                active: *active,
+                percent: (*percent).min(100),
+                label: status_label,
+            })
+        }
+        FirstRunBootstrapState::Failed { component, message }
+            if !first_frame_ready && !player_recovery_open && has_pending_playback =>
+        {
+            let trimmed = message.trim();
+            let clean_msg = if trimmed.is_empty() {
+                "Bileşen otomatik olarak kurulamadı".to_string()
+            } else {
+                truncate_words(trimmed, 140)
+            };
+            Some(PlayerBootstrapOverlayState::Failed {
+                component: *component,
+                message: clean_msg,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn should_show_connecting_strip(
+    pip_mode: bool,
+    first_frame_ready: bool,
+    player_recovery_open: bool,
+    player_shortcuts_open: bool,
+    has_mpv_error: bool,
+    bootstrap_overlay_active: bool,
+) -> bool {
+    !pip_mode
+        && !first_frame_ready
+        && !player_recovery_open
+        && !bootstrap_overlay_active
+        && !(player_shortcuts_open && !has_mpv_error)
+}
+
+fn bootstrap_progress_ratio(percent: u8) -> f32 {
+    (percent.min(100) as f32 / 100.0).clamp(0.0, 1.0)
+}
+
+/// Centered frosted cinema card shown while AetherPlayer automatically provisions a
+/// play-blocking runtime (`StreamingServer` or `Libmpv`) or offers one-click retry on failure.
+/// Strictly hidden in PiP mode and suppresses the Connecting Strip while active.
+fn render_bootstrap_progress_card(
+    state: PlayerBootstrapOverlayState,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let card = div()
+        .id("cinema-bootstrap-card")
+        .w_full()
+        .max_w(px(460.0))
+        .rounded(px(18.0))
+        .bg(rgba(0x111319f2))
+        .border_1()
+        .border_color(rgba(0xffffff1a))
+        .shadow(t.modal_shadow())
+        .overflow_hidden()
+        .occlude()
+        .px(t.s(22.0))
+        .py(t.s(20.0))
+        .flex()
+        .flex_col()
+        .gap(t.s(13.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .on_scroll(cx.listener(|_, _, _, cx| {
+            cx.stop_propagation();
+        }));
+
+    let content = match state {
+        PlayerBootstrapOverlayState::Running {
+            active,
+            percent,
+            label,
+        } => {
+            let ratio = bootstrap_progress_ratio(percent);
+            card
+                // Header: component title + %{percent} badge
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(9.0))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(t.accent)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf5f5f7))
+                                        .truncate()
+                                        .child(active.label_tr()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(t.s(9.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(rgba(0xffffff14))
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf5f5f7))
+                                .child(format!("%{percent}")),
+                        ),
+                )
+                // Concise status line
+                .child(
+                    div()
+                        .text_size(t.s(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(0xf5f5f7cc))
+                        .child(label),
+                )
+                // Smooth 4px progress bar reflecting percent
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(rgba(0xffffff16))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(ratio))
+                                .rounded_full()
+                                .bg(t.accent),
+                        ),
+                )
+                // Reassuring subtext
+                .child(
+                    div()
+                        .text_size(t.s(11.5))
+                        .text_color(rgba(0xf5f5f78c))
+                        .child(
+                            "İlk seferlik otomatik kurulum — tamamlanınca oynatma kendiliğinden başlayacak",
+                        ),
+                )
+                // Calm secondary pill: İptal
+                .child(
+                    div()
+                        .pt(t.s(2.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("cinema-bootstrap-cancel-btn")
+                                .px(t.s(14.0))
+                                .py(t.s(6.5))
+                                .rounded_full()
+                                .bg(rgba(0xffffff14))
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf5f5f7))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff26)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_runtime_bootstrap(cx);
+                                }))
+                                .child("İptal"),
+                        ),
+                )
+        }
+        PlayerBootstrapOverlayState::Failed { component, message } => card
+            // Header: failed component title + subtle status pill
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.s(9.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(t.status_err)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.s(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf5f5f7))
+                                    .truncate()
+                                    .child(component.label_tr()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(t.s(9.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(t.status_err_bg)
+                            .text_size(t.s(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.status_err)
+                            .child("Kurulum başarısız"),
+                    ),
+            )
+            // Concise failure message
+            .child(
+                div()
+                    .text_size(t.s(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(0xf5f5f7cc))
+                    .child(message),
+            )
+            // Calm recovery hint
+            .child(
+                div()
+                    .text_size(t.s(11.5))
+                    .text_color(rgba(0xf5f5f78c))
+                    .child("Bağlantınızı kontrol edip kurulumu yeniden deneyebilirsiniz."),
+            )
+            // Clean actions: Kapat + Tekrar Dene
+            .child(
+                div()
+                    .pt(t.s(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .id("cinema-bootstrap-dismiss-btn")
+                            .px(t.s(14.0))
+                            .py(t.s(6.5))
+                            .rounded_full()
+                            .bg(rgba(0xffffff14))
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xf5f5f7))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xffffff26)).text_color(rgb(0xffffff)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cancel_runtime_bootstrap(cx);
+                            }))
+                            .child("Kapat"),
+                    )
+                    .child(
+                        div()
+                            .id("cinema-bootstrap-retry-btn")
+                            .px(t.s(15.0))
+                            .py(t.s(6.5))
+                            .rounded_full()
+                            .bg(t.cta_bg)
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.cta_text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.cta_bg_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bootstrap_single_runtime(component, true, cx);
+                            }))
+                            .child("Tekrar Dene"),
+                    ),
+            ),
+    };
+
+    div()
+        .absolute()
+        .inset_0()
+        .px(t.s(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(content)
+        .into_any_element()
+}
+
 /// State A — Calm Floating Connecting Strip.
-/// Shown only while `!mpv.first_frame_ready && !app.player_recovery_open`.
+/// Shown only while `!mpv.first_frame_ready && !app.player_recovery_open` and no play-blocking bootstrap card is active.
 /// Displays 1-line live source telemetry, 2 immediate escape/control actions
 /// (`Sonraki Kaynağı Dene`, `Kaynak / Bölüm Seç`), and a 2px hairline bottom progress bar.
 fn render_connecting_strip(
@@ -9618,5 +9988,118 @@ mod tests {
         assert_eq!(format_sub_delay_inline_label(0.1), "Sıfırla (+0.1s)");
         assert_eq!(format_sub_delay_inline_label(-0.5), "Sıfırla (-0.5s)");
         assert_eq!(format_sub_delay_inline_label(0.25), "Sıfırla (+0.25s)");
+    }
+
+    #[test]
+    fn player_bootstrap_overlay_gates_running_failed_pip_and_connecting_strip() {
+        let running_blocking = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::StreamingServer,
+            completed_steps: 0,
+            total_steps: 1,
+            percent: 64,
+            label: "P2P akış sunucusu indiriliyor...".to_string(),
+            blocks_playback: true,
+        };
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&running_blocking, false, false, false, true),
+            Some(PlayerBootstrapOverlayState::Running {
+                active: RuntimeComponent::StreamingServer,
+                percent: 64,
+                label: "P2P akış sunucusu indiriliyor...".to_string(),
+            })
+        );
+        // Hidden cleanly in PiP mode and while recovery overlay is open
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&running_blocking, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&running_blocking, false, false, true, true),
+            None
+        );
+
+        // Silent background bootstrap (blocks_playback: false) never shows the cinema card
+        let running_silent = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::Ffmpeg,
+            completed_steps: 0,
+            total_steps: 1,
+            percent: 30,
+            label: "FFmpeg indiriliyor...".to_string(),
+            blocks_playback: false,
+        };
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&running_silent, false, false, false, false),
+            None
+        );
+
+        // Clamped percent and fallback status label when empty
+        let running_empty_label = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::Libmpv,
+            completed_steps: 0,
+            total_steps: 1,
+            percent: 120,
+            label: "   ".to_string(),
+            blocks_playback: true,
+        };
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&running_empty_label, false, false, false, true),
+            Some(PlayerBootstrapOverlayState::Running {
+                active: RuntimeComponent::Libmpv,
+                percent: 100,
+                label: "Video Motoru (libmpv) hazırlanıyor...".to_string(),
+            })
+        );
+        assert!((bootstrap_progress_ratio(0) - 0.0).abs() < f32::EPSILON);
+        assert!((bootstrap_progress_ratio(64) - 0.64).abs() < 0.001);
+        assert!((bootstrap_progress_ratio(150) - 1.0).abs() < f32::EPSILON);
+
+        // Failed state shows ONLY when !pip && !first_frame_ready && !player_recovery_open && pending playback exists
+        let failed = FirstRunBootstrapState::Failed {
+            component: RuntimeComponent::StreamingServer,
+            message: "Bağlantı zaman aşımına uğradı".to_string(),
+        };
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&failed, false, false, false, true),
+            Some(PlayerBootstrapOverlayState::Failed {
+                component: RuntimeComponent::StreamingServer,
+                message: "Bağlantı zaman aşımına uğradı".to_string(),
+            })
+        );
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&failed, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&failed, false, true, false, true),
+            None
+        );
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&failed, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            resolve_player_bootstrap_overlay(&failed, false, false, false, false),
+            None
+        );
+
+        // Idle / Probing / Ready never render the bootstrap card
+        for inactive in [
+            FirstRunBootstrapState::Idle,
+            FirstRunBootstrapState::Probing,
+            FirstRunBootstrapState::Ready,
+        ] {
+            assert_eq!(
+                resolve_player_bootstrap_overlay(&inactive, false, false, false, true),
+                None
+            );
+        }
+
+        // Connecting Strip is strictly suppressed whenever the bootstrap card is active
+        assert!(should_show_connecting_strip(
+            false, false, false, false, false, false
+        ));
+        assert!(!should_show_connecting_strip(
+            false, false, false, false, false, true
+        ));
     }
 }

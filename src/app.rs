@@ -67,6 +67,10 @@ use crate::core::library::{
     portable_latest_backup_path, LibraryCounts, LibraryEntry, LibraryFilter, LibraryFilterTab,
     LibrarySort, LibraryStore, WatchStatus,
 };
+use crate::core::runtime_bootstrap::{
+    bootstrap_component, probe_runtime_health, BootstrapProgress, RuntimeComponent,
+    RuntimeHealthSnapshot,
+};
 use crate::core::stream_ranker::{
     filter_and_sort_streams, rank_streams_with_context, stream_blacklist_key, RankContext,
     RankedStream, Resolution, StreamFilter, StreamFilterOptions, StreamRankResult,
@@ -92,7 +96,14 @@ use crate::core::translate::{
 };
 use crate::core::updater::{
     apply_staged_update_and_spawn, can_self_update_in_place, check_latest_github_release,
-    download_and_stage_update, ReleaseInfo, UpdateCheckOutcome, UpdateProgress, APP_VERSION,
+    detect_valid_staged_update, download_and_stage_update, ReleaseInfo, StagedUpdate,
+    UpdateCheckOutcome, UpdateProgress, APP_VERSION, GITHUB_RELEASES_URL,
+};
+use crate::core::win_integration::{
+    bring_hwnd_to_foreground, create_desktop_and_start_menu_shortcuts, inspect_shortcuts_status,
+    inspect_stremio_protocol, parse_stremio_deep_link, register_stremio_protocol,
+    release_single_instance_mutex, unregister_stremio_protocol, DeepLinkTarget, IpcCommand,
+    ProtocolHandlerStatus, ShortcutStatus,
 };
 use crate::player::mpv_ffi::{
     build_screenshot_path, chapter_at_time, MpvPlaybackEvent, ScreenshotMode,
@@ -103,10 +114,10 @@ use crate::player::video_host::{
     sanitize_srt_default_filename, save_srt_file_dialog_async, PipRestoreState,
 };
 use crate::player::{
-    discover_libmpv_path, normalize_render_size, resolve_magnet_info_hash,
-    shutdown_managed_streaming_server, MpvChapter, MpvController, MpvState, MpvTrack,
-    PreviewTrailerPlayer, PreviewTrailerState, ServerHealth, ShaderProfile, StreamKind,
-    StreamingBridge, SubStylePreset, VideoFrame,
+    discover_libmpv_path, discover_local_streaming_server, normalize_render_size,
+    resolve_magnet_info_hash, shutdown_managed_streaming_server, MpvChapter, MpvController,
+    MpvState, MpvTrack, PreviewTrailerPlayer, PreviewTrailerState, ServerHealth, ShaderProfile,
+    StreamKind, StreamingBridge, SubStylePreset, VideoFrame,
 };
 use crate::ui::addons_settings::{render_addons, render_settings};
 use crate::ui::cinema_player::{
@@ -1553,6 +1564,114 @@ pub enum OpenDropdown {
     StremioEmailModal,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstRunBootstrapState {
+    Idle,
+    Probing,
+    Running {
+        active: RuntimeComponent,
+        completed_steps: u8,
+        total_steps: u8,
+        percent: u8,
+        label: String,
+        blocks_playback: bool,
+    },
+    Ready,
+    Failed {
+        component: RuntimeComponent,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingPlaybackAction {
+    ResumeContinueWatching(MetaSummary),
+    PlayMetaSmart {
+        media_type: String,
+        id: String,
+    },
+    PlayBestStream,
+    PlayRankedStream {
+        ranked: RankedStream,
+        use_failover: bool,
+        resume_pos: Option<f64>,
+    },
+}
+
+pub(crate) fn is_smoke_test_process() -> bool {
+    std::env::args().any(|a| a == "--smoke-test")
+}
+
+/// Promotes an actively running runtime bootstrap for `target` into a playback-blocking state
+/// without cancelling or restarting the in-flight download. Returns `true` when promoted.
+pub(crate) fn promote_running_bootstrap_for_component(
+    state: &mut FirstRunBootstrapState,
+    target: RuntimeComponent,
+    label_override: Option<&str>,
+) -> bool {
+    if let FirstRunBootstrapState::Running {
+        active,
+        label,
+        blocks_playback,
+        ..
+    } = state
+    {
+        if *active == target {
+            *blocks_playback = true;
+            if let Some(custom) = label_override {
+                *label = custom.to_string();
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Synthesizes a clean `ReleaseInfo` banner model for a cryptographically verified `StagedUpdate`
+/// detected on disk from a previous session so `<1 sn` instant restart update is immediately offered.
+pub(crate) fn synthesize_staged_release_info(staged: &StagedUpdate) -> ReleaseInfo {
+    let tag_url = format!("{GITHUB_RELEASES_URL}/tag/v{}", staged.version);
+    ReleaseInfo {
+        version: staged.version.clone(),
+        tag_name: format!("v{}", staged.version),
+        html_url: tag_url.clone(),
+        name: Some(format!("AetherPlayer v{}", staged.version)),
+        published_at: None,
+        body: Some(
+            "Güncelleme arka planda indirildi ve SHA-256 ile doğrulandı. Yeniden başlatılarak anında uygulanmaya hazır."
+                .to_string(),
+        ),
+        zip_asset_name: Some(format!("AetherPlayer-v{}-windows-x64.zip", staged.version)),
+        zip_asset_url: Some(tag_url.clone()),
+        zip_asset_size: None,
+        sha256sums_url: Some(tag_url),
+    }
+}
+
+/// Pure decision gate controlling whether silent background pre-staging should start when an
+/// update is discovered at startup.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_trigger_silent_update_staging(
+    demo_showcase: bool,
+    auto_download_updates: bool,
+    has_auto_update_assets: bool,
+    writable_in_place: bool,
+    dismissed_version: Option<&str>,
+    staged_version: Option<&str>,
+    has_active_playback: bool,
+    already_busy: bool,
+    candidate_version: &str,
+) -> bool {
+    !demo_showcase
+        && auto_download_updates
+        && has_auto_update_assets
+        && writable_in_place
+        && dismissed_version != Some(candidate_version)
+        && staged_version != Some(candidate_version)
+        && !has_active_playback
+        && !already_busy
+}
+
 pub struct AetherApp {
     focus_handle: FocusHandle,
     image_cache: Entity<BoundedLruImageCache>,
@@ -1991,6 +2110,17 @@ pub struct AetherApp {
     pending_prefetched_skip_segments: Option<Vec<SkipSegment>>,
     demo_chapters_override: Option<Vec<MpvChapter>>,
 
+    // Zero-Touch Runtime Bootstrap & Pure Win32 OS Integration (v0.6.0)
+    pub runtime_health: RuntimeHealthSnapshot,
+    pub bootstrap_state: FirstRunBootstrapState,
+    pub pending_playback_after_bootstrap: Option<PendingPlaybackAction>,
+    pub protocol_status: ProtocolHandlerStatus,
+    pub shortcut_status: ShortcutStatus,
+    bootstrap_gen: u64,
+    bootstrap_cancel: Option<Arc<AtomicBool>>,
+    bootstrap_progress: Option<Arc<BootstrapProgress>>,
+    last_server_bootstrap_ok_at: Option<Instant>,
+
     // Fresh-PC `libmpv-2.dll` Setup Guide & 1-Click GitHub Auto-Updater
     pub libmpv_guide_open: bool,
     pub update_check_busy: bool,
@@ -2001,6 +2131,9 @@ pub struct AetherApp {
     pub update_progress: Option<Arc<UpdateProgress>>,
     pub update_cancel: Option<Arc<AtomicBool>>,
     pub update_error: Option<String>,
+    pub update_staged: Option<StagedUpdate>,
+    pub update_silent_staging: bool,
+    pub update_auto_apply_on_finish: bool,
     update_download_gen: u64,
 
     // Quiet Apple OSD Toast
@@ -2259,7 +2392,7 @@ impl AetherApp {
             server_health_checked_at: None,
             server_starting: false,
             libmpv_available,
-            libmpv_path,
+            libmpv_path: libmpv_path.clone(),
             video_host_visible: false,
             home_bundle: cached_home,
             home_loading: !has_cached_home,
@@ -2501,6 +2634,60 @@ impl AetherApp {
             pending_prefetched_tr_vtt: None,
             pending_prefetched_skip_segments: None,
             demo_chapters_override: None,
+            runtime_health: if demo_showcase {
+                RuntimeHealthSnapshot {
+                    libmpv_ready: true,
+                    libmpv_source: "Sistem kurulumu".to_string(),
+                    libmpv_path: None,
+                    server_binary_ready: true,
+                    server_source: "Yerel P2P akış motoru".to_string(),
+                    ffmpeg_ready: true,
+                    ffmpeg_source: "Sistem / PATH".to_string(),
+                    ffmpeg_path: None,
+                    starter_addons_installed: 8,
+                    starter_addons_total: 8,
+                }
+            } else {
+                RuntimeHealthSnapshot {
+                    libmpv_ready: libmpv_available,
+                    libmpv_source: if libmpv_available {
+                        "Hazır".to_string()
+                    } else {
+                        "Eksik".to_string()
+                    },
+                    libmpv_path: libmpv_path.as_ref().map(PathBuf::from),
+                    server_binary_ready: false,
+                    server_source: "Kontrol ediliyor...".to_string(),
+                    ffmpeg_ready: ffmpeg_available,
+                    ffmpeg_source: "Kontrol ediliyor...".to_string(),
+                    ffmpeg_path: None,
+                    starter_addons_installed: 0,
+                    starter_addons_total: 8,
+                }
+            },
+            bootstrap_state: if demo_showcase {
+                FirstRunBootstrapState::Ready
+            } else {
+                FirstRunBootstrapState::Idle
+            },
+            pending_playback_after_bootstrap: None,
+            protocol_status: if demo_showcase {
+                ProtocolHandlerStatus::RegisteredToSelf
+            } else {
+                ProtocolHandlerStatus::NotRegistered
+            },
+            shortcut_status: if demo_showcase {
+                ShortcutStatus {
+                    desktop_exists: true,
+                    start_menu_exists: true,
+                }
+            } else {
+                ShortcutStatus::default()
+            },
+            bootstrap_gen: 0,
+            bootstrap_cancel: None,
+            bootstrap_progress: None,
+            last_server_bootstrap_ok_at: None,
             libmpv_guide_open: false,
             update_check_busy: false,
             update_check_outcome: None,
@@ -2510,6 +2697,9 @@ impl AetherApp {
             update_progress: None,
             update_cancel: None,
             update_error: None,
+            update_staged: None,
+            update_silent_staging: false,
+            update_auto_apply_on_finish: false,
             update_download_gen: 0,
             toast_message: None,
             toast_is_error: false,
@@ -2545,7 +2735,8 @@ impl AetherApp {
             app.enrich_missing_library_metadata(cx);
         }
 
-        // Post-update welcome toast when relaunched via 1-click self-updater
+        // Post-update welcome toast, pre-staged update detection, silent runtime provisioning,
+        // and `stremio://` deep-link / single-instance IPC listener (skipped in demo & smoke modes)
         if !app.demo_showcase {
             if crate::cli_updated_from_version().is_some() {
                 app.show_toast(
@@ -2553,6 +2744,11 @@ impl AetherApp {
                     false,
                     cx,
                 );
+            }
+            if !is_smoke_test_process() {
+                app.detect_staged_update_on_startup(cx);
+                app.schedule_first_run_bootstrap(cx);
+                app.start_deep_link_and_ipc_listeners(cx);
             }
             app.schedule_startup_update_check(cx);
         }
@@ -5747,7 +5943,14 @@ impl AetherApp {
                 || self.xray_open
                 || self.palette_open
                 || self.person_drawer_open
-                || self.libmpv_guide_open,
+                || self.libmpv_guide_open
+                || matches!(
+                    self.bootstrap_state,
+                    FirstRunBootstrapState::Running {
+                        blocks_playback: true,
+                        ..
+                    }
+                ),
             state_changed,
             was_skip_id != now_skip_id,
             up_next_sec_changed || sleep_sec_changed,
@@ -5968,6 +6171,17 @@ impl AetherApp {
         self.player_recovery_open = false;
         self.player_zero_streams = false;
         self.sub_pending_auto_apply = false;
+        self.clear_pending_playback_after_bootstrap();
+    }
+
+    fn clear_pending_playback_after_bootstrap(&mut self) {
+        self.pending_playback_after_bootstrap = None;
+        if let FirstRunBootstrapState::Running {
+            blocks_playback, ..
+        } = &mut self.bootstrap_state
+        {
+            *blocks_playback = false;
+        }
     }
 
     fn maybe_refresh_stale_home(&mut self, cx: &mut Context<Self>) {
@@ -5993,6 +6207,7 @@ impl AetherApp {
             self.clear_top_search_focus();
         }
         if self.route != route {
+            self.clear_pending_playback_after_bootstrap();
             if matches!(self.route, Route::Detail { .. } | Route::Player) {
                 self.cancel_pending_playback_and_subtitle_tasks();
             }
@@ -6029,6 +6244,9 @@ impl AetherApp {
             if matches!(route, Route::Settings) {
                 self.refresh_local_ai_status_async(cx);
                 self.refresh_portable_backup_stats(cx);
+                if !self.demo_showcase {
+                    self.refresh_runtime_health_async(cx);
+                }
                 if self.settings_tab == SettingsTab::BackupSystem || self.disk_cache_stats.is_none()
                 {
                     self.refresh_disk_cache_stats(cx);
@@ -6477,6 +6695,9 @@ impl AetherApp {
             Route::Settings => {
                 self.refresh_local_ai_status_async(cx);
                 self.refresh_portable_backup_stats(cx);
+                if !self.demo_showcase {
+                    self.refresh_runtime_health_async(cx);
+                }
                 if self.settings_tab == SettingsTab::BackupSystem || self.disk_cache_stats.is_none()
                 {
                     self.refresh_disk_cache_stats(cx);
@@ -6613,8 +6834,13 @@ impl AetherApp {
         cx: &mut Context<Self>,
     ) {
         if !self.libmpv_available {
-            self.libmpv_guide_open = true;
-            cx.notify();
+            self.request_libmpv_bootstrap_for_playback(
+                PendingPlaybackAction::PlayMetaSmart {
+                    media_type: "series".to_string(),
+                    id: item.series_id.clone(),
+                },
+                cx,
+            );
             return;
         }
         let already_loaded = self
@@ -6815,9 +7041,16 @@ impl AetherApp {
         self.libmpv_path = found.as_ref().map(|p| p.display().to_string());
         self.libmpv_available = self.libmpv_path.is_some();
         self.mpv_state.dll_path = self.libmpv_path.clone();
+        self.runtime_health.libmpv_ready = self.libmpv_available;
+        self.runtime_health.libmpv_path = found;
         if self.libmpv_available {
             self.libmpv_guide_open = false;
-            self.show_toast("libmpv-2.dll bulundu — video motoru hazır", false, cx);
+            self.refresh_runtime_health_async(cx);
+            if self.pending_playback_after_bootstrap.is_some() {
+                self.dispatch_pending_playback_after_bootstrap(cx);
+            } else {
+                self.show_toast("libmpv-2.dll bulundu — video motoru hazır", false, cx);
+            }
         } else {
             self.show_toast(
                 "libmpv-2.dll henüz bulunamadı — dosyayı uygulama klasörüne kopyalayın",
@@ -6864,22 +7097,1132 @@ impl AetherApp {
         self.show_toast("Uygulama klasörü açılıyor...", false, cx);
     }
 
+    // ========================================================================
+    // ZERO-TOUCH FIRST-RUN RUNTIME BOOTSTRAP & PLAY-CLICK AUTO-RESUME (v0.6.0)
+    // ========================================================================
+
+    fn apply_runtime_health_snapshot(&mut self, health: RuntimeHealthSnapshot) {
+        self.libmpv_available = health.libmpv_ready;
+        self.libmpv_path = health.libmpv_path.as_ref().map(|p| p.display().to_string());
+        self.mpv_state.dll_path = self.libmpv_path.clone();
+        self.ffmpeg_available = health.ffmpeg_ready;
+        if self.libmpv_available {
+            self.libmpv_guide_open = false;
+        }
+        self.runtime_health = health;
+    }
+
+    fn schedule_first_run_bootstrap(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase || is_smoke_test_process() {
+            return;
+        }
+        self.bootstrap_state = FirstRunBootstrapState::Probing;
+        let installed_snapshot = self.session.addons.clone();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let probe = crate::tokio_handle()
+                .spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    tokio::task::spawn_blocking(move || {
+                        let health = probe_runtime_health(&installed_snapshot);
+                        let proto = inspect_stremio_protocol();
+                        let shortcuts = inspect_shortcuts_status();
+                        (health, proto, shortcuts)
+                    })
+                    .await
+                })
+                .await;
+
+            let Ok(Ok((health, proto, shortcuts))) = probe else {
+                let _ = this.update(cx, |app, cx| {
+                    if matches!(app.bootstrap_state, FirstRunBootstrapState::Probing) {
+                        app.bootstrap_state = FirstRunBootstrapState::Idle;
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+
+            let _ = this.update(cx, |app, cx| {
+                if app.demo_showcase {
+                    return;
+                }
+                let missing = health.missing_core_runtimes();
+                app.apply_runtime_health_snapshot(health);
+                app.protocol_status = proto;
+                app.shortcut_status = shortcuts;
+
+                if !app.config.first_run_completed {
+                    app.config.first_run_completed = true;
+                    app.persist_config_async();
+                    app.refresh_starter_addon_manifests_background(cx);
+                }
+
+                if app.config.auto_bootstrap_runtimes {
+                    if matches!(app.bootstrap_state, FirstRunBootstrapState::Running { .. }) {
+                        // A user-triggered Play bootstrap already started before 1200ms elapsed; leave it intact!
+                        cx.notify();
+                    } else if missing.is_empty() {
+                        app.bootstrap_state = FirstRunBootstrapState::Ready;
+                        cx.notify();
+                    } else {
+                        app.start_runtime_bootstrap_sequence(missing, false, None, true, cx);
+                    }
+                } else {
+                    if matches!(app.bootstrap_state, FirstRunBootstrapState::Probing) {
+                        app.bootstrap_state = if missing.is_empty() {
+                            FirstRunBootstrapState::Ready
+                        } else {
+                            FirstRunBootstrapState::Idle
+                        };
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lazily refreshes installed Starter Pack addon manifests in parallel (`join_all`) on first
+    /// launch so catalog-providing addons (TMDB, Streaming Catalogs, Anime Kitsu) populate Discover
+    /// immediately without blocking startup or overwriting user-configured URLs.
+    fn refresh_starter_addon_manifests_background(&self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            return;
+        }
+        let norm_url = |raw: &str| -> String {
+            crate::api::stremio::normalize_manifest_url(raw)
+                .unwrap_or_else(|| raw.trim().to_string())
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        };
+        let starter_urls: HashSet<String> = curated_featured_addons()
+            .into_iter()
+            .filter(|e| e.starter_pack)
+            .map(|e| norm_url(&e.transport_url))
+            .collect();
+
+        let targets: Vec<String> = self
+            .session
+            .addons
+            .iter()
+            .filter(|a| starter_urls.contains(&norm_url(&a.transport_url)))
+            .map(|a| a.transport_url.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        let client = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let fetched = crate::tokio_handle()
+                .spawn(async move {
+                    let futs = targets.into_iter().map(|url| {
+                        let c = client.clone();
+                        async move {
+                            let manifest = c.fetch_addon_manifest(&url).await.ok()?;
+                            Some((url, manifest))
+                        }
+                    });
+                    futures::future::join_all(futs).await
+                })
+                .await
+                .unwrap_or_default();
+
+            let _ = this.update(cx, |app, cx| {
+                let norm = |raw: &str| -> String {
+                    crate::api::stremio::normalize_manifest_url(raw)
+                        .unwrap_or_else(|| raw.trim().to_string())
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                };
+                let mut updated = 0usize;
+                for item in fetched.into_iter().flatten() {
+                    let (orig_url, mut refreshed) = item;
+                    let orig_key = norm(&orig_url);
+                    if let Some(existing) = app
+                        .session
+                        .addons
+                        .iter()
+                        .find(|a| norm(&a.transport_url) == orig_key)
+                    {
+                        refreshed.enabled = existing.enabled;
+                        app.upsert_addon_dedup_id_and_url(refreshed);
+                        updated += 1;
+                    }
+                }
+                if updated > 0 {
+                    app.persist_session_async();
+                    app.invalidate_next_episode_prefetch();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_runtime_health_async(&mut self, cx: &mut Context<Self>) {
+        let installed_snapshot = self.session.addons.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(move || {
+                    let health = probe_runtime_health(&installed_snapshot);
+                    let proto = inspect_stremio_protocol();
+                    let shortcuts = inspect_shortcuts_status();
+                    (health, proto, shortcuts)
+                })
+                .await;
+
+            if let Ok((health, proto, shortcuts)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    let all_ready = health.all_ready();
+                    app.apply_runtime_health_snapshot(health);
+                    app.protocol_status = proto;
+                    app.shortcut_status = shortcuts;
+                    if all_ready
+                        && matches!(
+                            app.bootstrap_state,
+                            FirstRunBootstrapState::Idle
+                                | FirstRunBootstrapState::Probing
+                                | FirstRunBootstrapState::Failed { .. }
+                        )
+                    {
+                        app.bootstrap_state = FirstRunBootstrapState::Ready;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn bootstrap_all_missing_runtimes(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda bileşen indirilmez", false, cx);
+            return;
+        }
+        if matches!(self.bootstrap_state, FirstRunBootstrapState::Running { .. }) {
+            self.show_toast("Bileşen kurulumu zaten devam ediyor", false, cx);
+            return;
+        }
+
+        let installed_snapshot = self.session.addons.clone();
+        self.bootstrap_state = FirstRunBootstrapState::Probing;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let probe = crate::tokio_handle()
+                .spawn_blocking(move || probe_runtime_health(&installed_snapshot))
+                .await;
+
+            let _ = this.update(cx, |app, cx| match probe {
+                Ok(health) => {
+                    let missing = health.missing_core_runtimes();
+                    app.apply_runtime_health_snapshot(health);
+                    if missing.is_empty() {
+                        app.bootstrap_state = FirstRunBootstrapState::Ready;
+                        app.show_toast("AetherPlayer motorları hazır", false, cx);
+                    } else {
+                        app.start_runtime_bootstrap_sequence(missing, false, None, true, cx);
+                    }
+                }
+                Err(err) => {
+                    app.bootstrap_state = FirstRunBootstrapState::Idle;
+                    app.show_toast(format!("Sistem taraması başarısız: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn bootstrap_single_runtime(
+        &mut self,
+        component: RuntimeComponent,
+        blocks_playback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.bootstrap_single_runtime_with_label(component, blocks_playback, None, cx);
+    }
+
+    fn bootstrap_single_runtime_with_label(
+        &mut self,
+        component: RuntimeComponent,
+        blocks_playback: bool,
+        initial_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda bileşen indirilmez", false, cx);
+            return;
+        }
+        if component == RuntimeComponent::StarterAddons {
+            self.install_starter_addon_pack(cx);
+            return;
+        }
+        if promote_running_bootstrap_for_component(
+            &mut self.bootstrap_state,
+            component,
+            initial_label.as_deref(),
+        ) {
+            if !blocks_playback {
+                // Keep existing running task without disturbing its blocking flag.
+                if let FirstRunBootstrapState::Running {
+                    blocks_playback: bp,
+                    ..
+                } = &mut self.bootstrap_state
+                {
+                    *bp = self.pending_playback_after_bootstrap.is_some();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.start_runtime_bootstrap_sequence(
+            vec![component],
+            blocks_playback,
+            initial_label,
+            true,
+            cx,
+        );
+    }
+
+    fn start_runtime_bootstrap_sequence(
+        &mut self,
+        components: Vec<RuntimeComponent>,
+        blocks_playback: bool,
+        initial_label_override: Option<String>,
+        announce_completion_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let queue: Vec<RuntimeComponent> = components
+            .into_iter()
+            .filter(|c| *c != RuntimeComponent::StarterAddons)
+            .collect();
+        if queue.is_empty() {
+            self.bootstrap_state = FirstRunBootstrapState::Ready;
+            cx.notify();
+            return;
+        }
+
+        if let Some(prev) = self.bootstrap_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.bootstrap_gen = self.bootstrap_gen.wrapping_add(1);
+        let gen = self.bootstrap_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let first_comp = queue[0];
+        let total_steps = queue.len().min(u8::MAX as usize) as u8;
+        let first_label = initial_label_override
+            .clone()
+            .unwrap_or_else(|| format!("{} hazırlanıyor...", first_comp.label_tr()));
+        let progress = Arc::new(BootstrapProgress::with_label(first_label.clone()));
+
+        self.bootstrap_cancel = Some(cancel.clone());
+        self.bootstrap_progress = Some(progress.clone());
+        self.bootstrap_state = FirstRunBootstrapState::Running {
+            active: first_comp,
+            completed_steps: 0,
+            total_steps,
+            percent: 0,
+            label: first_label,
+            blocks_playback,
+        };
+        cx.notify();
+
+        let cancel_worker = cancel.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut last_completed_component: Option<RuntimeComponent> = None;
+
+            for (step_idx, comp) in queue.into_iter().enumerate() {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                let step_label = if step_idx == 0 {
+                    initial_label_override
+                        .clone()
+                        .unwrap_or_else(|| format!("{} hazırlanıyor...", comp.label_tr()))
+                } else {
+                    format!("{} hazırlanıyor...", comp.label_tr())
+                };
+                progress.downloaded_bytes.store(0, Ordering::Relaxed);
+                progress.total_bytes.store(0, Ordering::Relaxed);
+                progress.percent.store(0, Ordering::Relaxed);
+                progress.set_label(step_label.clone());
+
+                let still_current = this
+                    .update(cx, |app, cx| {
+                        if app.bootstrap_gen != gen {
+                            return false;
+                        }
+                        let cur_blocking = match &app.bootstrap_state {
+                            FirstRunBootstrapState::Running {
+                                blocks_playback: bp,
+                                ..
+                            } => *bp,
+                            _ => blocks_playback,
+                        };
+                        app.bootstrap_state = FirstRunBootstrapState::Running {
+                            active: comp,
+                            completed_steps: step_idx as u8,
+                            total_steps,
+                            percent: 0,
+                            label: step_label.clone(),
+                            blocks_playback: cur_blocking,
+                        };
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+
+                let step_progress = progress.clone();
+                let step_cancel = cancel_worker.clone();
+                let worker = crate::tokio_handle().spawn(async move {
+                    bootstrap_component(comp, step_progress, step_cancel).await
+                });
+
+                // Poll atomic download progress every 150ms until the active component finishes.
+                while !worker.is_finished() {
+                    let _ = crate::tokio_handle()
+                        .spawn(async {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        })
+                        .await;
+                    let keep_polling = this
+                        .update(cx, |app, cx| {
+                            if app.bootstrap_gen != gen {
+                                return false;
+                            }
+                            let pct = progress.percent_u8();
+                            let lbl = progress.label_text();
+                            if let FirstRunBootstrapState::Running {
+                                active,
+                                completed_steps,
+                                total_steps: tot,
+                                percent,
+                                label,
+                                ..
+                            } = &mut app.bootstrap_state
+                            {
+                                *active = comp;
+                                *completed_steps = step_idx as u8;
+                                *tot = total_steps;
+                                *percent = pct;
+                                if !lbl.is_empty() {
+                                    *label = lbl;
+                                }
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_polling {
+                        return;
+                    }
+                }
+
+                let step_res = worker.await;
+                if cancel_worker.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                match step_res {
+                    Ok(Ok(_installed_path)) => {
+                        last_completed_component = Some(comp);
+                        let addons_snapshot = this
+                            .update(cx, |app, _| {
+                                (app.bootstrap_gen == gen).then(|| app.session.addons.clone())
+                            })
+                            .ok()
+                            .flatten();
+                        let Some(addons_snapshot) = addons_snapshot else {
+                            return;
+                        };
+                        let fresh_health = crate::tokio_handle()
+                            .spawn_blocking(move || probe_runtime_health(&addons_snapshot))
+                            .await
+                            .ok();
+
+                        let continue_seq = this
+                            .update(cx, |app, cx| {
+                                if app.bootstrap_gen != gen {
+                                    return false;
+                                }
+                                if let Some(health) = fresh_health {
+                                    app.apply_runtime_health_snapshot(health);
+                                }
+                                if comp == RuntimeComponent::Libmpv && app.libmpv_available {
+                                    if app.pending_playback_after_bootstrap.is_some() {
+                                        if let FirstRunBootstrapState::Running {
+                                            blocks_playback: bp,
+                                            ..
+                                        } = &mut app.bootstrap_state
+                                        {
+                                            *bp = false;
+                                        }
+                                        app.dispatch_pending_playback_after_bootstrap(cx);
+                                    }
+                                } else if comp == RuntimeComponent::StreamingServer
+                                    && app.runtime_health.server_binary_ready
+                                {
+                                    app.server_starting = false;
+                                    app.last_server_bootstrap_ok_at = Some(Instant::now());
+                                    if matches!(
+                                        app.pending_playback_after_bootstrap,
+                                        Some(PendingPlaybackAction::PlayRankedStream { .. })
+                                    ) {
+                                        if let FirstRunBootstrapState::Running {
+                                            blocks_playback: bp,
+                                            ..
+                                        } = &mut app.bootstrap_state
+                                        {
+                                            *bp = false;
+                                        }
+                                        app.dispatch_pending_playback_after_bootstrap(cx);
+                                    } else if !app
+                                        .server_health
+                                        .as_ref()
+                                        .is_some_and(|h| h.online)
+                                    {
+                                        app.ensure_streaming_server_ready(cx);
+                                    }
+                                } else if comp == RuntimeComponent::Ffmpeg && app.ffmpeg_available {
+                                    if app.sub_status_msg.as_deref()
+                                        == Some("FFmpeg otomatik hazırlanıyor...")
+                                    {
+                                        app.sub_status_msg = Some(
+                                            "FFmpeg hazır — tekrar deneyebilirsiniz".to_string(),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                                app.bootstrap_gen == gen
+                            })
+                            .unwrap_or(false);
+                        if !continue_seq {
+                            return;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        let _ = this.update(cx, |app, cx| {
+                            if app.bootstrap_gen != gen {
+                                return;
+                            }
+                            let was_blocking = matches!(
+                                app.bootstrap_state,
+                                FirstRunBootstrapState::Running {
+                                    blocks_playback: true,
+                                    ..
+                                }
+                            );
+                            let had_pending =
+                                app.pending_playback_after_bootstrap.take().is_some();
+                            app.bootstrap_cancel = None;
+                            app.bootstrap_progress = None;
+                            app.bootstrap_state = FirstRunBootstrapState::Failed {
+                                component: comp,
+                                message: msg.clone(),
+                            };
+
+                            if comp == RuntimeComponent::Libmpv && (had_pending || was_blocking) {
+                                app.pending_autoplay_streams = false;
+                                app.detail_play_preparing = false;
+                                app.libmpv_guide_open = true;
+                                app.show_toast(
+                                    format!("Video motoru indirilemedi: {msg}"),
+                                    true,
+                                    cx,
+                                );
+                            } else if comp == RuntimeComponent::StreamingServer
+                                && (had_pending || was_blocking)
+                            {
+                                app.server_starting = false;
+                                if matches!(app.route, Route::Player)
+                                    && !app.has_active_player_video()
+                                {
+                                    app.player_recovery_open = true;
+                                    app.hud_visible = true;
+                                }
+                                app.show_toast(
+                                    format!("P2P akış sunucusu hazırlanamadı: {msg}"),
+                                    true,
+                                    cx,
+                                );
+                            } else if announce_completion_toast && (had_pending || was_blocking) {
+                                app.show_toast(
+                                    format!("{} kurulamadı: {msg}", comp.label_tr()),
+                                    true,
+                                    cx,
+                                );
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                    Err(join_err) => {
+                        let msg = format!("Bileşen kurulum görevi hatası: {join_err}");
+                        let _ = this.update(cx, |app, cx| {
+                            if app.bootstrap_gen != gen {
+                                return;
+                            }
+                            let was_blocking = matches!(
+                                app.bootstrap_state,
+                                FirstRunBootstrapState::Running {
+                                    blocks_playback: true,
+                                    ..
+                                }
+                            );
+                            let had_pending =
+                                app.pending_playback_after_bootstrap.take().is_some();
+                            app.bootstrap_cancel = None;
+                            app.bootstrap_progress = None;
+                            app.bootstrap_state = FirstRunBootstrapState::Failed {
+                                component: comp,
+                                message: msg.clone(),
+                            };
+                            if comp == RuntimeComponent::Libmpv && (had_pending || was_blocking) {
+                                app.libmpv_guide_open = true;
+                                app.show_toast(msg, true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let addons_snapshot = this
+                .update(cx, |app, _| {
+                    (app.bootstrap_gen == gen).then(|| app.session.addons.clone())
+                })
+                .ok()
+                .flatten();
+            let Some(addons_snapshot) = addons_snapshot else {
+                return;
+            };
+            let final_health = crate::tokio_handle()
+                .spawn_blocking(move || probe_runtime_health(&addons_snapshot))
+                .await
+                .ok();
+
+            let _ = this.update(cx, |app, cx| {
+                if app.bootstrap_gen != gen {
+                    return;
+                }
+                if let Some(health) = final_health {
+                    app.apply_runtime_health_snapshot(health);
+                }
+                app.bootstrap_cancel = None;
+                app.bootstrap_progress = None;
+                app.bootstrap_state = FirstRunBootstrapState::Ready;
+                if app.pending_playback_after_bootstrap.is_some() && app.libmpv_available {
+                    app.dispatch_pending_playback_after_bootstrap(cx);
+                }
+                if announce_completion_toast {
+                    let msg = if app.runtime_health.all_ready() || total_steps > 1 {
+                        "AetherPlayer motorları hazır".to_string()
+                    } else if let Some(comp) = last_completed_component {
+                        format!("{} hazır", comp.label_tr())
+                    } else {
+                        "AetherPlayer motorları hazır".to_string()
+                    };
+                    app.show_toast(msg, false, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_runtime_bootstrap(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.bootstrap_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.bootstrap_gen = self.bootstrap_gen.wrapping_add(1);
+        self.bootstrap_progress = None;
+        self.pending_playback_after_bootstrap = None;
+        self.server_starting = false;
+        self.bootstrap_state = if self.runtime_health.all_ready() {
+            FirstRunBootstrapState::Ready
+        } else {
+            FirstRunBootstrapState::Idle
+        };
+        self.show_toast("Bileşen kurulumu iptal edildi", false, cx);
+    }
+
+    fn request_libmpv_bootstrap_for_playback(
+        &mut self,
+        action: PendingPlaybackAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_showcase {
+            self.pending_autoplay_streams = false;
+            self.detail_play_preparing = false;
+            self.open_dropdown = OpenDropdown::None;
+            self.libmpv_guide_open = true;
+            cx.notify();
+            return;
+        }
+
+        self.open_dropdown = OpenDropdown::None;
+        self.libmpv_guide_open = false;
+        self.pending_playback_after_bootstrap = Some(action);
+
+        if promote_running_bootstrap_for_component(
+            &mut self.bootstrap_state,
+            RuntimeComponent::Libmpv,
+            None,
+        ) {
+            self.show_toast(
+                "Video motoru hazırlanıyor, tamamlanınca oynatma başlayacak...",
+                false,
+                cx,
+            );
+            return;
+        }
+
+        self.bootstrap_single_runtime(RuntimeComponent::Libmpv, true, cx);
+    }
+
+    fn dispatch_pending_playback_after_bootstrap(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_playback_after_bootstrap.take() else {
+            return;
+        };
+        match action {
+            PendingPlaybackAction::ResumeContinueWatching(item) => {
+                self.resume_continue_watching_item(&item, cx);
+            }
+            PendingPlaybackAction::PlayMetaSmart { media_type, id } => {
+                self.play_meta_smart(media_type, id, cx);
+            }
+            PendingPlaybackAction::PlayBestStream => {
+                self.play_best_stream(cx);
+            }
+            PendingPlaybackAction::PlayRankedStream {
+                ranked,
+                use_failover,
+                resume_pos,
+            } => {
+                self.play_ranked_stream_internal(ranked, use_failover, resume_pos, cx);
+            }
+        }
+    }
+
+    fn trigger_ffmpeg_auto_bootstrap_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            return;
+        }
+        if matches!(
+            self.bootstrap_state,
+            FirstRunBootstrapState::Running {
+                active: RuntimeComponent::Ffmpeg,
+                ..
+            }
+        ) {
+            return;
+        }
+        if matches!(
+            self.bootstrap_state,
+            FirstRunBootstrapState::Running {
+                blocks_playback: true,
+                ..
+            }
+        ) {
+            return;
+        }
+        self.bootstrap_single_runtime(RuntimeComponent::Ffmpeg, false, cx);
+    }
+
+    fn has_embedded_english_text_sub_track(&self) -> bool {
+        self.mpv_state.tracks.iter().any(|tr| {
+            tr.track_type == "sub"
+                && !tr.external
+                && !tr.forced
+                && !is_forced_or_signs_title(tr.title.as_deref())
+                && !self.sub_blacklisted_sids.contains(&tr.id)
+                && normalize_lang(tr.lang.as_deref().unwrap_or("")) == "en"
+                && is_text_subtitle_codec(tr.codec.as_deref())
+        })
+    }
+
+    // ========================================================================
+    // `stremio://` DEEP-LINK IPC LISTENER & PURE WIN32 OS ACTIONS (v0.6.0)
+    // ========================================================================
+
+    fn start_deep_link_and_ipc_listeners(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase || is_smoke_test_process() {
+            return;
+        }
+
+        if let Some(raw_link) = crate::take_cli_initial_deep_link() {
+            self.handle_stremio_deep_link(raw_link, cx);
+        }
+
+        if let Some(mut rx) = crate::take_single_instance_ipc_rx() {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Some(cmd) = rx.recv().await {
+                    let alive = this
+                        .update(cx, |app, cx| {
+                            if let Some(hwnd) = app
+                                .gpui_hwnd
+                                .or_else(crate::player::discover_gpui_hwnd_on_current_thread)
+                            {
+                                bring_hwnd_to_foreground(hwnd);
+                            }
+                            match cmd {
+                                IpcCommand::InstallAddon(url) => {
+                                    app.install_addon_from_deep_link(url, cx);
+                                }
+                                IpcCommand::OpenDetail { media_type, id } => {
+                                    if !matches!(app.route, Route::Player) {
+                                        app.open_detail(media_type, id, cx);
+                                    }
+                                }
+                                IpcCommand::Activate => {
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn handle_stremio_deep_link(&mut self, raw: String, cx: &mut Context<Self>) {
+        match parse_stremio_deep_link(&raw) {
+            Some(DeepLinkTarget::AddonManifest(url)) => {
+                self.install_addon_from_deep_link(url, cx);
+            }
+            Some(DeepLinkTarget::Detail { media_type, id }) => {
+                if !matches!(self.route, Route::Player) {
+                    self.open_detail(media_type, id, cx);
+                }
+            }
+            None => {
+                self.show_toast("Geçersiz stremio:// bağlantısı", true, cx);
+            }
+        }
+    }
+
+    fn install_addon_from_deep_link(&mut self, url: String, cx: &mut Context<Self>) {
+        let normalized = crate::api::stremio::normalize_manifest_url(&url)
+            .unwrap_or_else(|| url.trim().to_string());
+        if normalized.is_empty() {
+            self.show_toast("Geçersiz eklenti adresi", true, cx);
+            return;
+        }
+        let key = normalized.to_ascii_lowercase();
+        if !self.addons_installing_urls.insert(key.clone()) {
+            return;
+        }
+        self.show_toast("Eklenti manifesti doğrulanıyor...", false, cx);
+
+        let client = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move { client.fetch_addon_manifest(&normalized).await })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.addons_installing_urls.remove(&key);
+                match res {
+                    Ok(Ok(addon)) => {
+                        let name = addon.name.clone();
+                        app.upsert_addon_dedup_id_and_url(addon);
+                        app.persist_session_async();
+                        app.invalidate_next_episode_prefetch();
+                        app.refresh_runtime_health_async(cx);
+                        if !matches!(app.route, Route::Player) {
+                            app.navigate(Route::Addons, cx);
+                        }
+                        app.show_toast(format!("Eklenti kuruldu: {name}"), false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(format!("Eklenti kurulamadı: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("Eklenti kurulum hatası: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_stremio_protocol_handler(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda sistem protokol kaydı değiştirilmez", false, cx);
+            return;
+        }
+        let currently_registered = self.protocol_status == ProtocolHandlerStatus::RegisteredToSelf;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(move || {
+                    let op_res = if currently_registered {
+                        unregister_stremio_protocol()
+                    } else {
+                        register_stremio_protocol()
+                    };
+                    let status = inspect_stremio_protocol();
+                    (op_res, status)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok((Ok(()), status)) => {
+                    app.protocol_status = status;
+                    if currently_registered {
+                        app.show_toast("stremio:// protokol kaydı kaldırıldı", false, cx);
+                    } else {
+                        app.show_toast(
+                            "stremio:// bağlantıları artık AetherPlayer ile açılacak",
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                Ok((Err(err), status)) => {
+                    app.protocol_status = status;
+                    app.show_toast(format!("stremio:// protokol işlemi başarısız: {err}"), true, cx);
+                }
+                Err(err) => {
+                    app.show_toast(format!("Protokol görevi hatası: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn create_windows_shortcuts_action(&mut self, cx: &mut Context<Self>) {
+        if self.demo_showcase {
+            self.show_toast("Demo modunda kısayol oluşturulmaz", false, cx);
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(create_desktop_and_start_menu_shortcuts)
+                .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(status)) => {
+                    app.shortcut_status = status;
+                    let msg = match (status.desktop_exists, status.start_menu_exists) {
+                        (true, true) => "Masaüstü ve Başlat Menüsü kısayolları oluşturuldu",
+                        (true, false) => "Masaüstü kısayolu oluşturuldu",
+                        (false, true) => "Başlat Menüsü kısayolu oluşturuldu",
+                        (false, false) => "Kısayol durumu güncellendi",
+                    };
+                    app.show_toast(msg, false, cx);
+                }
+                Ok(Err(err)) => {
+                    app.show_toast(format!("Kısayol oluşturulamadı: {err}"), true, cx);
+                }
+                Err(err) => {
+                    app.show_toast(format!("Kısayol görevi hatası: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ========================================================================
+    // BACKGROUND PRE-STAGED AUTO-UPDATES (<1 sn INSTANT RESTART)
+    // ========================================================================
+
+    fn detect_staged_update_on_startup(&self, cx: &mut Context<Self>) {
+        if self.demo_showcase || is_smoke_test_process() {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let staged_opt = crate::tokio_handle()
+                .spawn_blocking(detect_valid_staged_update)
+                .await
+                .ok()
+                .flatten();
+
+            if let Some(staged) = staged_opt {
+                let _ = this.update(cx, |app, cx| {
+                    let dismissed = app.config.dismissed_update_version.as_deref()
+                        == Some(staged.version.as_str());
+                    if app.update_available.is_none() && !dismissed {
+                        app.update_available = Some(synthesize_staged_release_info(&staged));
+                    }
+                    app.update_staged = Some(staged);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_update_progress_ticker(&self, gen: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            loop {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    })
+                    .await;
+                let keep_ticking = this
+                    .update(cx, |app, cx| {
+                        if app.update_download_gen == gen && app.update_downloading {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_ticking {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_silent_background_update_staging(
+        &mut self,
+        info: ReleaseInfo,
+        target_exe: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_trigger_silent_update_staging(
+            self.demo_showcase,
+            self.config.auto_download_updates,
+            info.has_auto_update_assets(),
+            true,
+            self.config.dismissed_update_version.as_deref(),
+            self.update_staged
+                .as_ref()
+                .filter(|s| s.staged_exe_path.is_file())
+                .map(|s| s.version.as_str()),
+            self.has_active_playback_session(),
+            self.update_downloading || self.update_silent_staging,
+            &info.version,
+        ) {
+            return;
+        }
+
+        if let Some(prev) = self.update_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.update_download_gen = self.update_download_gen.wrapping_add(1);
+        let gen = self.update_download_gen;
+        let progress = Arc::new(UpdateProgress::new(info.zip_asset_size.unwrap_or(0)));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        self.update_silent_staging = true;
+        self.update_auto_apply_on_finish = false;
+        self.update_downloading = false;
+        self.update_error = None;
+        self.update_progress = Some(progress.clone());
+        self.update_cancel = Some(cancel.clone());
+
+        let cancel_check = cancel.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    download_and_stage_update(&info, &target_exe, progress, cancel).await
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.update_download_gen != gen {
+                    return;
+                }
+                let was_silent = app.update_silent_staging;
+                let auto_apply = app.update_auto_apply_on_finish;
+                app.update_silent_staging = false;
+                app.update_auto_apply_on_finish = false;
+                app.update_cancel = None;
+
+                match res {
+                    Ok(Ok(staged)) => {
+                        app.update_downloading = false;
+                        app.update_progress = None;
+                        app.update_error = None;
+                        app.update_staged = Some(staged);
+                        if auto_apply {
+                            app.apply_ready_staged_update(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        app.update_downloading = false;
+                        app.update_progress = None;
+                        if cancel_check.load(Ordering::Relaxed) {
+                            app.update_error = None;
+                            if !was_silent {
+                                app.show_toast("Güncelleme iptal edildi", false, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        } else if was_silent && !auto_apply {
+                            // Suppress transient network errors quietly during silent pre-staging.
+                            app.update_error = None;
+                            cx.notify();
+                        } else {
+                            let msg = format!("Güncelleme indirilemedi: {err}");
+                            app.update_error = Some(msg.clone());
+                            app.show_toast(msg, true, cx);
+                        }
+                    }
+                    Err(err) => {
+                        app.update_downloading = false;
+                        app.update_progress = None;
+                        if !was_silent || auto_apply {
+                            let msg = format!("Güncelleme görevi hatası: {err}");
+                            app.update_error = Some(msg.clone());
+                            app.show_toast(msg, true, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn schedule_startup_update_check(&self, cx: &mut Context<Self>) {
         if self.demo_showcase
             || !self.config.auto_check_updates
-            || std::env::args().any(|a| a == "--smoke-test")
+            || is_smoke_test_process()
         {
             return;
         }
         let http = ai_subtitle_pooled_client().clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-            let outcome = crate::tokio_handle()
+            let (outcome, writable_target) = crate::tokio_handle()
                 .spawn(async move {
                     tokio::time::sleep(Duration::from_secs(3)).await;
-                    check_latest_github_release(&http).await
+                    let outcome = check_latest_github_release(&http).await;
+                    let target = if matches!(outcome, UpdateCheckOutcome::UpdateAvailable(_)) {
+                        tokio::task::spawn_blocking(can_self_update_in_place)
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                    } else {
+                        None
+                    };
+                    (outcome, target)
                 })
                 .await
-                .unwrap_or(UpdateCheckOutcome::Unavailable);
+                .unwrap_or((UpdateCheckOutcome::Unavailable, None));
 
             let _ = this.update(cx, |app, cx| {
                 if let UpdateCheckOutcome::UpdateAvailable(info) = outcome {
@@ -6888,7 +8231,10 @@ impl AetherApp {
                     let dismissed = app.config.dismissed_update_version.as_deref()
                         == Some(info.version.as_str());
                     if !dismissed {
-                        app.update_available = Some(info);
+                        app.update_available = Some(info.clone());
+                        if let Some(target_exe) = writable_target {
+                            app.start_silent_background_update_staging(info, target_exe, cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -6929,10 +8275,87 @@ impl AetherApp {
         .detach();
     }
 
+    pub fn apply_ready_staged_update(&mut self, cx: &mut Context<Self>) {
+        let Some(staged) = self.update_staged.clone() else {
+            self.start_in_app_update(cx);
+            return;
+        };
+        if !staged.staged_exe_path.exists() {
+            self.update_staged = None;
+            let has_real_zip = self
+                .update_available
+                .as_ref()
+                .and_then(|info| info.zip_asset_url.as_deref())
+                .is_some_and(|u| u.to_ascii_lowercase().ends_with(".zip"));
+            if has_real_zip {
+                self.start_in_app_update(cx);
+            } else {
+                self.update_available = None;
+                self.check_for_app_updates(cx);
+                self.show_toast(
+                    "Ön hazırlanan güncelleme dosyası bulunamadı, yeniden denetleniyor...",
+                    true,
+                    cx,
+                );
+            }
+            return;
+        }
+
+        // Full clean shutdown BEFORE atomic Win32 MoveFileExW binary swap & relaunch
+        self.flush_user_data_sync();
+        if let Some(ai_cancel) = self.local_ai_install_cancel.take() {
+            ai_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(boot_cancel) = self.bootstrap_cancel.take() {
+            boot_cancel.store(true, Ordering::Relaxed);
+        }
+        stop_builtin_local_ai();
+        self.mpv.close_window();
+        shutdown_managed_streaming_server();
+        release_single_instance_mutex();
+
+        match apply_staged_update_and_spawn(&staged) {
+            Ok(()) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                self.update_downloading = false;
+                self.update_silent_staging = false;
+                self.update_auto_apply_on_finish = false;
+                self.update_cancel = None;
+                let msg = format!("Güncelleme uygulanamadı: {err}");
+                self.update_error = Some(msg.clone());
+                self.show_toast(msg, true, cx);
+            }
+        }
+    }
+
     pub fn start_in_app_update(&mut self, cx: &mut Context<Self>) {
         if self.update_downloading {
             return;
         }
+
+        // Instant `<1 sn` restart update when a matching verified binary is already pre-staged!
+        if self.update_staged.as_ref().is_some_and(|s| {
+            self.update_available
+                .as_ref()
+                .is_none_or(|a| a.version == s.version)
+        }) {
+            self.apply_ready_staged_update(cx);
+            return;
+        }
+
+        // Promote active silent background staging instead of downloading twice!
+        if self.update_silent_staging {
+            self.update_silent_staging = false;
+            self.update_auto_apply_on_finish = true;
+            self.update_downloading = true;
+            self.update_error = None;
+            cx.notify();
+            self.spawn_update_progress_ticker(self.update_download_gen, cx);
+            return;
+        }
+
         let Some(info) = self.update_available.clone().or_else(|| {
             match &self.update_check_outcome {
                 Some(UpdateCheckOutcome::UpdateAvailable(r)) => Some(r.clone()),
@@ -6961,35 +8384,15 @@ impl AetherApp {
         let cancel = Arc::new(AtomicBool::new(false));
 
         self.update_downloading = true;
+        self.update_silent_staging = false;
+        self.update_auto_apply_on_finish = false;
         self.update_error = None;
         self.update_progress = Some(progress.clone());
         self.update_cancel = Some(cancel.clone());
         cx.notify();
 
         // Live UI progress ticker while downloading & verifying SHA-256
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-            loop {
-                let _ = crate::tokio_handle()
-                    .spawn(async {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    })
-                    .await;
-                let keep_ticking = this
-                    .update(cx, |app, cx| {
-                        if app.update_download_gen == gen && app.update_downloading {
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep_ticking {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.spawn_update_progress_ticker(gen, cx);
 
         let cancel_check = cancel.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -7005,14 +8408,19 @@ impl AetherApp {
                 }
                 match res {
                     Ok(Ok(staged)) => {
+                        app.update_staged = Some(staged.clone());
                         // Full clean shutdown BEFORE atomic Win32 MoveFileExW binary swap & relaunch
                         app.flush_user_data_sync();
                         if let Some(ai_cancel) = app.local_ai_install_cancel.take() {
                             ai_cancel.store(true, Ordering::Relaxed);
                         }
+                        if let Some(boot_cancel) = app.bootstrap_cancel.take() {
+                            boot_cancel.store(true, Ordering::Relaxed);
+                        }
                         stop_builtin_local_ai();
                         app.mpv.close_window();
                         shutdown_managed_streaming_server();
+                        crate::core::win_integration::release_single_instance_mutex();
 
                         match apply_staged_update_and_spawn(&staged) {
                             Ok(()) => {
@@ -7058,6 +8466,8 @@ impl AetherApp {
         }
         self.update_download_gen = self.update_download_gen.wrapping_add(1);
         self.update_downloading = false;
+        self.update_silent_staging = false;
+        self.update_auto_apply_on_finish = false;
         self.update_progress = None;
         self.update_error = None;
         self.show_toast("Güncelleme iptal edildi", false, cx);
@@ -7067,6 +8477,15 @@ impl AetherApp {
         if let Some(info) = self.update_available.take() {
             self.config.dismissed_update_version = Some(info.version);
             self.persist_config_async();
+        }
+        if self.update_silent_staging {
+            if let Some(cancel) = self.update_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.update_download_gen = self.update_download_gen.wrapping_add(1);
+            self.update_silent_staging = false;
+            self.update_auto_apply_on_finish = false;
+            self.update_progress = None;
         }
         self.update_notes_expanded = false;
         cx.notify();
@@ -8511,6 +9930,7 @@ impl AetherApp {
 
     /// Always opens the full Movie/Series Detail page cleanly without auto-playing.
     pub fn open_detail(&mut self, media_type: String, id: String, cx: &mut Context<Self>) {
+        self.clear_pending_playback_after_bootstrap();
         self.open_detail_internal(media_type, id, false, true, None, cx);
     }
 
@@ -9607,8 +11027,10 @@ impl AetherApp {
     /// `ratio >= 0.92`) and auto-plays with saved `pending_resume_pos`.
     pub fn resume_continue_watching_item(&mut self, item: &MetaSummary, cx: &mut Context<Self>) {
         if !self.libmpv_available {
-            self.libmpv_guide_open = true;
-            cx.notify();
+            self.request_libmpv_bootstrap_for_playback(
+                PendingPlaybackAction::ResumeContinueWatching(item.clone()),
+                cx,
+            );
             return;
         }
         if item.media_type.eq_ignore_ascii_case("series") {
@@ -9668,8 +11090,10 @@ impl AetherApp {
 
     pub fn play_meta_smart(&mut self, media_type: String, id: String, cx: &mut Context<Self>) {
         if !self.libmpv_available {
-            self.libmpv_guide_open = true;
-            cx.notify();
+            self.request_libmpv_bootstrap_for_playback(
+                PendingPlaybackAction::PlayMetaSmart { media_type, id },
+                cx,
+            );
             return;
         }
         let already_loaded = self
@@ -9695,8 +11119,7 @@ impl AetherApp {
 
     pub fn play_best_stream(&mut self, cx: &mut Context<Self>) {
         if !self.libmpv_available {
-            self.libmpv_guide_open = true;
-            cx.notify();
+            self.request_libmpv_bootstrap_for_playback(PendingPlaybackAction::PlayBestStream, cx);
             return;
         }
         // Wait for Wave-0 (`tier0_complete`) while streams are actively scanning so Torrentio/Comet/MediaFusion aren't skipped!
@@ -11953,9 +13376,14 @@ impl AetherApp {
         if !self.libmpv_available {
             self.pending_autoplay_streams = false;
             self.detail_play_preparing = false;
-            self.open_dropdown = OpenDropdown::None;
-            self.libmpv_guide_open = true;
-            cx.notify();
+            self.request_libmpv_bootstrap_for_playback(
+                PendingPlaybackAction::PlayRankedStream {
+                    ranked,
+                    use_failover,
+                    resume_pos,
+                },
+                cx,
+            );
             return;
         }
 
@@ -12155,57 +13583,122 @@ impl AetherApp {
         let skip_enabled = self.config.skip_intro_enabled;
         let has_prefetched_skip = consumed_prefetched_skip.is_some();
         let has_prefetched_sub_vtt = self.pending_prefetched_tr_vtt.is_some();
+        let allow_server_auto_bootstrap = !self.demo_showcase
+            && self
+                .last_server_bootstrap_ok_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        let retry_ranked = ranked.clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             // 1. Auto-start / auto-heal local streaming server and warm-register trackers on Tokio.
             //    Skip localhost RTT probe completely when server was confirmed online < 30s ago!
+            //    If no local server binary exists yet on a fresh PC, auto-provision `StreamingServer`
+            //    seamlessly and resume playback upon completion!
             let mut server_online = true;
             let mut server_start_err: Option<String> = None;
 
             if needs_server && !server_recently_verified {
-                let bridge_start = bridge.clone();
-                let start_res = crate::tokio_handle()
-                    .spawn(async move { bridge_start.ensure_server_running_async().await })
-                    .await;
+                let bridge_probe = bridge.clone();
+                let pre_health = crate::tokio_handle()
+                    .spawn(async move { bridge_probe.check_health_async().await })
+                    .await
+                    .ok();
 
-                match start_res {
-                    Ok(Ok(health)) => {
-                        server_online = health.online;
-                        let _ = this.update(cx, |app, cx| {
-                            app.server_starting = false;
-                            app.server_health_checked_at = Some(Instant::now());
-                            app.server_health = Some(health);
-                            cx.notify();
-                        });
+                if let Some(health) = pre_health.filter(|h| h.online) {
+                    server_online = true;
+                    let _ = this.update(cx, |app, cx| {
+                        app.server_starting = false;
+                        app.server_health_checked_at = Some(Instant::now());
+                        app.server_health = Some(health);
+                        cx.notify();
+                    });
+                } else {
+                    let has_local_server = crate::tokio_handle()
+                        .spawn_blocking(discover_local_streaming_server)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+
+                    if !has_local_server && allow_server_auto_bootstrap {
+                        let delegated = this
+                            .update(cx, |app, cx| {
+                                if app.play_gen != gen {
+                                    return false;
+                                }
+                                app.server_starting = true;
+                                app.pending_playback_after_bootstrap =
+                                    Some(PendingPlaybackAction::PlayRankedStream {
+                                        ranked: retry_ranked.clone(),
+                                        use_failover,
+                                        resume_pos: effective_resume,
+                                    });
+                                let status_lbl = "P2P akış sunucusu hazırlanıyor...";
+                                if !promote_running_bootstrap_for_component(
+                                    &mut app.bootstrap_state,
+                                    RuntimeComponent::StreamingServer,
+                                    Some(status_lbl),
+                                ) {
+                                    app.bootstrap_single_runtime_with_label(
+                                        RuntimeComponent::StreamingServer,
+                                        true,
+                                        Some(status_lbl.to_string()),
+                                        cx,
+                                    );
+                                }
+                                app.show_toast(status_lbl, false, cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if delegated {
+                            return;
+                        }
                     }
-                    Ok(Err(err)) => {
-                        server_online = false;
-                        let msg = err.to_string();
-                        server_start_err = Some(msg.clone());
-                        let base_url = bridge.base_url().to_string();
-                        let _ = this.update(cx, |app, cx| {
-                            app.server_starting = false;
-                            app.server_health_checked_at = Some(Instant::now());
-                            app.server_health = Some(ServerHealth {
-                                online: false,
-                                base_url,
-                                server_version: None,
-                                advertised_base_url: None,
-                                cache_size_bytes: None,
-                                transcode_profiles: Vec::new(),
-                                latency_ms: 0,
-                                error: Some(msg),
+
+                    let bridge_start = bridge.clone();
+                    let start_res = crate::tokio_handle()
+                        .spawn(async move { bridge_start.ensure_server_running_async().await })
+                        .await;
+
+                    match start_res {
+                        Ok(Ok(health)) => {
+                            server_online = health.online;
+                            let _ = this.update(cx, |app, cx| {
+                                app.server_starting = false;
+                                app.server_health_checked_at = Some(Instant::now());
+                                app.server_health = Some(health);
+                                cx.notify();
                             });
-                            cx.notify();
-                        });
-                    }
-                    Err(err) => {
-                        server_online = false;
-                        server_start_err = Some(err.to_string());
-                        let _ = this.update(cx, |app, cx| {
-                            app.server_starting = false;
-                            cx.notify();
-                        });
+                        }
+                        Ok(Err(err)) => {
+                            server_online = false;
+                            let msg = err.to_string();
+                            server_start_err = Some(msg.clone());
+                            let base_url = bridge.base_url().to_string();
+                            let _ = this.update(cx, |app, cx| {
+                                app.server_starting = false;
+                                app.server_health_checked_at = Some(Instant::now());
+                                app.server_health = Some(ServerHealth {
+                                    online: false,
+                                    base_url,
+                                    server_version: None,
+                                    advertised_base_url: None,
+                                    cache_size_bytes: None,
+                                    transcode_profiles: Vec::new(),
+                                    latency_ms: 0,
+                                    error: Some(msg),
+                                });
+                                cx.notify();
+                            });
+                        }
+                        Err(err) => {
+                            server_online = false;
+                            server_start_err = Some(err.to_string());
+                            let _ = this.update(cx, |app, cx| {
+                                app.server_starting = false;
+                                cx.notify();
+                            });
+                        }
                     }
                 }
             }
@@ -13621,9 +15114,14 @@ impl AetherApp {
             );
             return;
         }
-        if !self.ffmpeg_available {
-            self.show_toast("Otomatik hizalama için FFmpeg gerekli", true, cx);
+        if !self.ffmpeg_available && discover_ffmpeg_path().is_none() {
+            self.sub_status_msg = Some("FFmpeg otomatik hazırlanıyor...".to_string());
+            self.show_toast("FFmpeg otomatik hazırlanıyor...", false, cx);
+            self.trigger_ffmpeg_auto_bootstrap_if_needed(cx);
             return;
+        }
+        if !self.ffmpeg_available {
+            self.ffmpeg_available = true;
         }
         let Some(media_url) = self
             .mpv
@@ -14070,6 +15568,13 @@ impl AetherApp {
             self.ffmpeg_available,
         ) {
             self.start_ai_translate_fallback_chain(vec![fallback], self.config.dual_sub, cx);
+        } else if !self.ffmpeg_available
+            && self.has_embedded_english_text_sub_track()
+            && discover_ffmpeg_path().is_none()
+        {
+            self.sub_status_msg = Some("FFmpeg otomatik hazırlanıyor...".to_string());
+            self.show_toast("FFmpeg otomatik hazırlanıyor...", false, cx);
+            self.trigger_ffmpeg_auto_bootstrap_if_needed(cx);
         } else {
             self.sub_status_msg = Some("Çevrilecek İngilizce altyazı bulunamadı".to_string());
             self.show_toast("Çevrilecek İngilizce altyazı bulunamadı", true, cx);
@@ -14886,6 +16391,17 @@ impl AetherApp {
             self.show_toast("Çevrilecek İngilizce altyazı bulunamadı", true, cx);
             return;
         }
+        if !self.ffmpeg_available
+            && sources
+                .iter()
+                .all(|s| matches!(s, AiSubSource::Embedded { .. }))
+            && discover_ffmpeg_path().is_none()
+        {
+            self.sub_status_msg = Some("FFmpeg otomatik hazırlanıyor...".to_string());
+            self.show_toast("FFmpeg otomatik hazırlanıyor...", false, cx);
+            self.trigger_ffmpeg_auto_bootstrap_if_needed(cx);
+            return;
+        }
         if let Some(prev_cancel) = self.ai_sub_cancel.take() {
             prev_cancel.store(true, Ordering::Relaxed);
         }
@@ -15290,6 +16806,15 @@ impl AetherApp {
                             app.ai_sub_needs_setup = false;
                             app.sub_status_msg = Some("AI çeviri iptal edildi".to_string());
                             cx.notify();
+                        } else if matches!(err, AiSubtitleError::FfmpegUnavailable(_))
+                            && discover_ffmpeg_path().is_none()
+                        {
+                            app.ai_sub_error = None;
+                            app.ai_sub_needs_setup = false;
+                            app.sub_status_msg =
+                                Some("FFmpeg otomatik hazırlanıyor...".to_string());
+                            app.show_toast("FFmpeg otomatik hazırlanıyor...", false, cx);
+                            app.trigger_ffmpeg_auto_bootstrap_if_needed(cx);
                         } else {
                             let msg = err.user_message_tr();
                             app.ai_sub_needs_setup = err.is_not_configured();
@@ -15320,6 +16845,13 @@ impl AetherApp {
             self.start_ai_translate_fallback_chain(sources, dual, cx);
         } else if let Some(source) = self.best_english_subtitle_source() {
             self.start_ai_translate_source(source, dual, cx);
+        } else if !self.ffmpeg_available
+            && self.has_embedded_english_text_sub_track()
+            && discover_ffmpeg_path().is_none()
+        {
+            self.sub_status_msg = Some("FFmpeg otomatik hazırlanıyor...".to_string());
+            self.show_toast("FFmpeg otomatik hazırlanıyor...", false, cx);
+            self.trigger_ffmpeg_auto_bootstrap_if_needed(cx);
         } else {
             self.sub_status_msg = Some("Çevrilecek İngilizce altyazı bulunamadı".to_string());
             self.show_toast("Çevrilecek İngilizce altyazı bulunamadı", true, cx);
@@ -16775,6 +18307,9 @@ impl AetherApp {
         } else if tab == SettingsTab::BackupSystem {
             self.refresh_disk_cache_stats(cx);
             self.refresh_portable_backup_stats(cx);
+            if !self.demo_showcase {
+                self.refresh_runtime_health_async(cx);
+            }
         }
         cx.notify();
     }
@@ -17450,8 +18985,25 @@ impl AetherApp {
             return;
         }
 
-        // Escape dismisses person drawer -> libmpv guide -> palette -> dropdowns -> inputs -> hover -> preview -> popovers -> Fullscreen/Player -> Detail
+        // Escape dismisses pending bootstrap -> person drawer -> libmpv guide -> palette -> dropdowns -> inputs -> hover -> preview -> popovers -> Fullscreen/Player -> Detail
         if key == "escape" {
+            let had_blocking_bootstrap = self.pending_playback_after_bootstrap.is_some()
+                || matches!(
+                    self.bootstrap_state,
+                    FirstRunBootstrapState::Running {
+                        blocks_playback: true,
+                        ..
+                    }
+                );
+            if had_blocking_bootstrap {
+                self.clear_pending_playback_after_bootstrap();
+                if matches!(self.route, Route::Player) && !self.has_active_player_video() {
+                    self.exit_player_to_previous(Some(window), true, cx);
+                } else {
+                    cx.notify();
+                }
+                return;
+            }
             if self.person_drawer_open {
                 self.close_person_drawer(cx);
             } else if self.libmpv_guide_open {
@@ -18133,8 +19685,9 @@ impl Render for AetherApp {
     }
 }
 
-/// Renders the frosted 2-step `libmpv-2.dll` onboarding guide modal when video playback is
-/// requested on a fresh PC without `libmpv-2.dll` (or via `--demo-libmpv-missing`).
+/// Renders the frosted `libmpv-2.dll` onboarding guide modal when video playback is
+/// requested without `libmpv-2.dll` (or via `--demo-libmpv-missing`), featuring 1-click
+/// automatic verified download alongside the manual offline fallback.
 fn render_libmpv_guide_modal(
     app: &AetherApp,
     t: &ThemeTokens,
@@ -18163,7 +19716,7 @@ fn render_libmpv_guide_modal(
             .child(
                 div()
                     .id("libmpv-guide-card")
-                    .w(t.s(520.0))
+                    .w(t.s(660.0))
                     .max_w(gpui::relative(0.92))
                     .rounded(px(16.0))
                     .bg(t.bg_popover)
@@ -18206,7 +19759,7 @@ fn render_libmpv_guide_modal(
                                         div()
                                             .text_size(t.s(12.5))
                                             .text_color(t.text_secondary)
-                                            .child("Donanım hızlandırmalı video oynatma için libmpv motoru bulunamadı."),
+                                            .child("Donanım hızlandırmalı video oynatma için libmpv motoru tek tıkla kurulabilir."),
                                     ),
                             )
                             .child(
@@ -18241,13 +19794,13 @@ fn render_libmpv_guide_modal(
                                 div()
                                     .text_size(t.s(12.5))
                                     .text_color(t.text_primary)
-                                    .child("1. mpv-dev-x86_64 paketinden libmpv-2.dll dosyasını indirin (veya Stremio kurun)."),
+                                    .child("1. Önerilen: 'Otomatik İndir ve Kur (~54 MB)' ile resmi SHA-256 doğrulamalı libmpv-2.dll otomatik kurulur."),
                             )
                             .child(
                                 div()
                                     .text_size(t.s(12.5))
-                                    .text_color(t.text_primary)
-                                    .child("2. libmpv-2.dll dosyasını aether-gpui.exe yanına kopyalayın ve Yeniden Tara'ya tıklayın."),
+                                    .text_color(t.text_secondary)
+                                    .child("2. Çevrimdışı manuel kurulum: libmpv-2.dll dosyasını uygulama klasörüne kopyalayıp Yeniden Tara'ya tıklayın."),
                             ),
                     )
                     .child(
@@ -18259,9 +19812,9 @@ fn render_libmpv_guide_modal(
                             .gap(t.s(8.0))
                             .child(
                                 div()
-                                    .id("libmpv-guide-download-btn")
+                                    .id("libmpv-guide-auto-bootstrap-btn")
                                     .h(t.s(34.0))
-                                    .px(t.s(14.0))
+                                    .px(t.s(13.0))
                                     .rounded(px(8.0))
                                     .bg(t.cta_bg)
                                     .text_color(t.cta_text)
@@ -18272,15 +19825,41 @@ fn render_libmpv_guide_modal(
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(cta_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.libmpv_guide_open = false;
+                                        this.bootstrap_single_runtime(
+                                            RuntimeComponent::Libmpv,
+                                            true,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Otomatik İndir ve Kur (~54 MB)"),
+                            )
+                            .child(
+                                div()
+                                    .id("libmpv-guide-download-btn")
+                                    .h(t.s(34.0))
+                                    .px(t.s(11.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_control)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(t.s(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_control))
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_libmpv_download_page(cx);
                                     }))
-                                    .child("libmpv İndir"),
+                                    .child("Manuel İndir"),
                             )
                             .child(
                                 div()
                                     .id("libmpv-guide-open-dir-btn")
                                     .h(t.s(34.0))
-                                    .px(t.s(12.0))
+                                    .px(t.s(11.0))
                                     .rounded(px(8.0))
                                     .bg(t.bg_control)
                                     .border_1()
@@ -18295,13 +19874,13 @@ fn render_libmpv_guide_modal(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_app_install_dir(cx);
                                     }))
-                                    .child("Uygulama Klasörünü Aç"),
+                                    .child("Klasörü Aç"),
                             )
                             .child(
                                 div()
                                     .id("libmpv-guide-rescan-btn")
                                     .h(t.s(34.0))
-                                    .px(t.s(12.0))
+                                    .px(t.s(11.0))
                                     .rounded(px(8.0))
                                     .bg(t.bg_control)
                                     .border_1()
@@ -18511,6 +20090,15 @@ pub fn launch(app: Application) {
         .iter()
         .find_map(|a| a.strip_prefix("--settings-tab="))
         .and_then(SettingsTab::from_cli);
+    let start_addons_tab = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--addons-tab="))
+        .and_then(|val| match val.trim().to_ascii_lowercase().as_str() {
+            "installed" | "yuklu" | "yüklü" => Some(AddonCatalogTab::Installed),
+            "community" | "topluluk" => Some(AddonCatalogTab::Community),
+            "official" | "resmi" => Some(AddonCatalogTab::Official),
+            _ => None,
+        });
     let open_studio = args.iter().any(|a| a == "--open-studio");
     let open_palette = args.iter().any(|a| a == "--open-palette");
     let open_detail_sources = args.iter().any(|a| a == "--open-detail-sources");
@@ -18670,6 +20258,9 @@ pub fn launch(app: Application) {
                         }
                     } else if let Some(tab) = start_settings_tab {
                         view.open_settings_tab(tab, cx);
+                    } else if let Some(tab) = start_addons_tab {
+                        view.navigate(Route::Addons, cx);
+                        view.set_addons_tab(tab, cx);
                     } else if let Some(ref route_arg) = start_route {
                         match route_arg.to_ascii_lowercase().as_str() {
                             "discover" => view.navigate(Route::Discover, cx),
@@ -18685,6 +20276,8 @@ pub fn launch(app: Application) {
                     if demo_libmpv_missing {
                         view.libmpv_available = false;
                         view.libmpv_path = None;
+                        view.runtime_health.libmpv_ready = false;
+                        view.runtime_health.libmpv_source = "Eksik".to_string();
                         view.mpv_state.dll_path = None;
                         view.libmpv_guide_open = true;
                     }
@@ -18834,6 +20427,9 @@ impl Drop for AetherApp {
         }
         self.flush_user_data_sync();
         if let Some(cancel) = self.local_ai_install_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.bootstrap_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         if let Some(cancel) = self.update_cancel.take() {
@@ -20179,5 +21775,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v6_bootstrap_promotion_and_staged_update_helpers_behave_accurately() {
+        // 1. Promoting a running background Libmpv bootstrap flips blocks_playback without restarting
+        let mut state = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::Libmpv,
+            completed_steps: 0,
+            total_steps: 3,
+            percent: 42,
+            label: "Video motoru indiriliyor...".to_string(),
+            blocks_playback: false,
+        };
+        assert!(!promote_running_bootstrap_for_component(
+            &mut state,
+            RuntimeComponent::StreamingServer,
+            None,
+        ));
+        assert!(promote_running_bootstrap_for_component(
+            &mut state,
+            RuntimeComponent::Libmpv,
+            Some("Video motoru hazırlanıyor..."),
+        ));
+        assert_eq!(
+            state,
+            FirstRunBootstrapState::Running {
+                active: RuntimeComponent::Libmpv,
+                completed_steps: 0,
+                total_steps: 3,
+                percent: 42,
+                label: "Video motoru hazırlanıyor...".to_string(),
+                blocks_playback: true,
+            }
+        );
+
+        // Non-running states are never promoted
+        let mut idle = FirstRunBootstrapState::Idle;
+        assert!(!promote_running_bootstrap_for_component(
+            &mut idle,
+            RuntimeComponent::Libmpv,
+            None,
+        ));
+
+        // 2. Synthesizing ReleaseInfo from a restart-persistent StagedUpdate
+        let staged = StagedUpdate {
+            version: "0.7.0".to_string(),
+            staged_exe_path: PathBuf::from("aether-gpui.new.exe"),
+            target_exe_path: PathBuf::from("aether-gpui.exe"),
+        };
+        let info = synthesize_staged_release_info(&staged);
+        assert_eq!(info.version, "0.7.0");
+        assert_eq!(info.tag_name, "v0.7.0");
+        assert!(is_safe_release_download_url(&info.html_url));
+        assert!(info.has_auto_update_assets());
+
+        // 3. Silent background pre-staging decision gate
+        assert!(should_trigger_silent_update_staging(
+            false,
+            true,
+            true,
+            true,
+            None,
+            None,
+            false,
+            false,
+            "0.7.0",
+        ));
+        // Blocked in demo mode, when auto_download_updates is false, during playback, or already staged/dismissed
+        assert!(!should_trigger_silent_update_staging(
+            true, true, true, true, None, None, false, false, "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false, false, true, true, None, None, false, false, "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false, true, false, true, None, None, false, false, "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false, true, true, false, None, None, false, false, "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false,
+            true,
+            true,
+            true,
+            Some("0.7.0"),
+            None,
+            false,
+            false,
+            "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false,
+            true,
+            true,
+            true,
+            None,
+            Some("0.7.0"),
+            false,
+            false,
+            "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false, true, true, true, None, None, true, false, "0.7.0",
+        ));
+        assert!(!should_trigger_silent_update_staging(
+            false, true, true, true, None, None, false, true, "0.7.0",
+        ));
     }
 }

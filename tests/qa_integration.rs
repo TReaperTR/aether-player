@@ -46,6 +46,8 @@ mod core {
     pub mod library;
     #[path = "../../src/core/local_ai.rs"]
     pub mod local_ai;
+    #[path = "../../src/core/runtime_bootstrap.rs"]
+    pub mod runtime_bootstrap;
     #[path = "../../src/core/stream_ranker.rs"]
     pub mod stream_ranker;
     #[path = "../../src/core/subtitles.rs"]
@@ -56,6 +58,8 @@ mod core {
     pub mod translate;
     #[path = "../../src/core/updater.rs"]
     pub mod updater;
+    #[path = "../../src/core/win_integration.rs"]
+    pub mod win_integration;
 }
 
 #[allow(dead_code, unused_imports)]
@@ -5731,7 +5735,7 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     use serde_json::json;
 
     // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
-    assert_eq!(APP_VERSION, "0.5.0");
+    assert_eq!(APP_VERSION, "0.6.0");
     assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
 
     let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
@@ -5919,7 +5923,11 @@ fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
 
     let settings_rs = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
         .expect("read addons_settings.rs");
-    for token in ["Güncellemeleri Denetle", "open_libmpv_download_page", "refresh_libmpv_status"] {
+    for token in [
+        "Güncellemeleri Denetle",
+        "open_libmpv_download_page",
+        "refresh_runtime_health_async",
+    ] {
         assert!(
             settings_rs.contains(token),
             "src/ui/addons_settings.rs missing '{token}'"
@@ -5932,6 +5940,7 @@ fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
         "LibraryStatsModal",
         "libmpv_guide_open",
         "libmpv-2.dll Kurulumu Gerekli",
+        "refresh_libmpv_status",
         "--route=",
         "--person=",
         "--demo-libmpv-missing",
@@ -6521,8 +6530,8 @@ fn v030_readme_human_first_zero_pii_and_warm_idle_mpv_guard() {
         "semaphore(14)",
         "windowbounds::maximized",
         "retainallimagecache",
-        "c:\\users\\",
-        "c:/users/",
+        concat!("c:\\", "users\\"),
+        concat!("c:/", "users/"),
     ] {
         assert!(
             !readme_lower.contains(banned),
@@ -7256,23 +7265,23 @@ fn v040_version_sync_and_security_hygiene_invariants() {
     let root = manifest_dir();
 
     // 1. Version sync across Cargo.toml, src/main.rs, and src/core/updater.rs
-    assert_eq!(APP_VERSION, "0.5.0");
+    assert_eq!(APP_VERSION, "0.6.0");
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(
-        cargo_toml.contains("version = \"0.5.0\""),
-        "Cargo.toml must declare version = \"0.5.0\""
+        cargo_toml.contains("version = \"0.6.0\""),
+        "Cargo.toml must declare version = \"0.6.0\""
     );
     let main_rs = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
     assert!(
-        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.5.0\"))"),
-        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.5.0"
+        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.6.0\"))"),
+        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.6.0"
     );
     let updater_rs =
         fs::read_to_string(root.join("src/core/updater.rs")).expect("read src/core/updater.rs");
     assert!(
-        updater_rs.contains("assert_eq!(APP_VERSION, \"0.5.0\")")
-            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.5.0\")"),
-        "src/core/updater.rs must sync version assertions to 0.5.0"
+        updater_rs.contains("assert_eq!(APP_VERSION, \"0.6.0\")")
+            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.6.0\")"),
+        "src/core/updater.rs must sync version assertions to 0.6.0"
     );
 
     // 2. Security & Hygiene across ALL src/**/*.rs:
@@ -7306,7 +7315,7 @@ fn v040_version_sync_and_security_hygiene_invariants() {
         }
 
         let raw_lower = raw.to_ascii_lowercase();
-        for pii in ["c:\\users\\", "c:/users/"] {
+        for pii in [concat!("c:\\", "users\\"), concat!("c:/", "users/")] {
             assert!(
                 !raw_lower.contains(pii),
                 "Source file {} must NEVER contain hardcoded local user path '{}'",
@@ -7320,7 +7329,7 @@ fn v040_version_sync_and_security_hygiene_invariants() {
         let content = fs::read_to_string(root.join(doc))
             .unwrap_or_else(|e| panic!("Failed to read {doc}: {e}"));
         let lower = content.to_ascii_lowercase();
-        for pii in ["c:\\users\\", "c:/users/"] {
+        for pii in [concat!("c:\\", "users\\"), concat!("c:/", "users/")] {
             assert!(
                 !lower.contains(pii),
                 "{doc} must NEVER contain hardcoded local user path '{pii}'"
@@ -8514,4 +8523,653 @@ fn v050_addons_hub_and_github_auto_updater_invariants() {
             && settings_prod.contains("Hızlı Başlangıç Paketi"),
         "src/ui/addons_settings.rs must surface Auto-Update toggle and 1-Click Starter Pack"
     );
+}
+
+#[test]
+fn v060_runtime_bootstrap_gunzip_pe_and_search_path_invariants() {
+    use core::local_ai::gunzip_bytes_with_limit;
+    use core::runtime_bootstrap::{
+        is_allowed_runtime_url, verify_pe32_plus_x64, BootstrapProgress, RuntimeComponent,
+        RuntimeHealthSnapshot, ALLOWED_RUNTIME_HOSTS, FFMPEG_GZ_SHA256, FFMPEG_GZ_URL,
+        LIBMPV_ZIP_SHA256, LIBMPV_ZIP_URL, NODE_ZIP_SHA256, NODE_ZIP_URL, SERVER_JS_SHA256,
+        SERVER_JS_URL,
+    };
+
+    // 1. Strict HTTPS allowlist & pinned 64-hex SHA-256 constants
+    for url in [LIBMPV_ZIP_URL, SERVER_JS_URL, NODE_ZIP_URL, FFMPEG_GZ_URL] {
+        assert!(
+            is_allowed_runtime_url(url),
+            "pinned official runtime URL must pass allowlist: {url}"
+        );
+    }
+    assert!(is_allowed_runtime_url(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/test.zip"
+    ));
+    assert!(is_allowed_runtime_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/test.gz"
+    ));
+    for allowed_host in [
+        "github.com",
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "nodejs.org",
+        "dl.strem.io",
+    ] {
+        assert!(
+            ALLOWED_RUNTIME_HOSTS.contains(&allowed_host),
+            "ALLOWED_RUNTIME_HOSTS missing '{allowed_host}'"
+        );
+    }
+    for rejected in [
+        "http://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv.zip",
+        "https://evil.example/libmpv.zip",
+        "https://user:pass@github.com/mpv-player/mpv/libmpv.zip",
+        "https://github.com/aether&calc.exe",
+        "https://github.com/aether\nnewline",
+        "file:///Windows/System32/calc.exe",
+        "",
+    ] {
+        assert!(
+            !is_allowed_runtime_url(rejected),
+            "untrusted/unsafe runtime URL must be rejected: {rejected:?}"
+        );
+    }
+
+    let pinned_hashes = [
+        LIBMPV_ZIP_SHA256,
+        SERVER_JS_SHA256,
+        NODE_ZIP_SHA256,
+        FFMPEG_GZ_SHA256,
+    ];
+    let mut unique_hashes = HashSet::new();
+    for h in pinned_hashes {
+        assert_eq!(h.len(), 64, "pinned SHA-256 must be 64 hex chars: {h}");
+        assert!(
+            h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "pinned SHA-256 must be lowercase hex: {h}"
+        );
+        assert!(unique_hashes.insert(h), "duplicate pinned SHA-256: {h}");
+    }
+
+    // 2. Pure-Rust RFC 1952 `gunzip_bytes_with_limit` (stored deflate + FNAME/FCOMMENT + integrity checks)
+    let crc32_ieee = |data: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    };
+    let build_stored_gzip = |payload: &[u8], with_fname: bool| -> Vec<u8> {
+        let mut gz = vec![
+            0x1F,
+            0x8B,
+            0x08,
+            if with_fname { 0x08 } else { 0x00 },
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xFF,
+        ];
+        if with_fname {
+            gz.extend_from_slice(b"ffmpeg.exe\0");
+        }
+        // Single final stored DEFLATE block (BFINAL=1, BTYPE=00)
+        assert!(payload.len() <= u16::MAX as usize);
+        let len = payload.len() as u16;
+        let nlen = !len;
+        gz.push(0x01);
+        gz.extend_from_slice(&len.to_le_bytes());
+        gz.extend_from_slice(&nlen.to_le_bytes());
+        gz.extend_from_slice(payload);
+        gz.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+        gz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        gz
+    };
+
+    let sample_payload = b"AetherPlayer v0.6.0 pure-Rust RFC 1952 gunzip verification payload!";
+    let valid_gz = build_stored_gzip(sample_payload, true);
+    let decompressed = gunzip_bytes_with_limit(&valid_gz, 64 * 1024)
+        .expect("gunzip_bytes_with_limit must decompress valid RFC 1952 gzip");
+    assert_eq!(decompressed, sample_payload);
+
+    assert!(
+        gunzip_bytes_with_limit(&valid_gz, sample_payload.len() - 1).is_err(),
+        "gunzip_bytes_with_limit must enforce max_bytes limit"
+    );
+    let mut bad_crc = valid_gz.clone();
+    let crc_pos = bad_crc.len() - 8;
+    bad_crc[crc_pos] ^= 0xFF;
+    assert!(
+        gunzip_bytes_with_limit(&bad_crc, 64 * 1024).is_err(),
+        "corrupted gzip CRC32 must be rejected"
+    );
+    let mut bad_isize = valid_gz.clone();
+    let isize_pos = bad_isize.len() - 4;
+    bad_isize[isize_pos] ^= 0x01;
+    assert!(
+        gunzip_bytes_with_limit(&bad_isize, 64 * 1024).is_err(),
+        "mismatched gzip ISIZE must be rejected"
+    );
+    assert!(
+        gunzip_bytes_with_limit(b"not a gzip stream", 64 * 1024).is_err(),
+        "non-gzip magic must be rejected"
+    );
+
+    // 3. `verify_pe32_plus_x64` validates Windows x64 PE32+ DLL/EXE headers and rejects x86/corrupt
+    let build_pe = |machine: u16, opt_magic: u16, subsystem: u16| -> Vec<u8> {
+        let mut buf = vec![0u8; 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        let e_lfanew: u32 = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let pe = e_lfanew as usize;
+        buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe + 4;
+        buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+        buf[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&opt_magic.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    };
+    assert!(verify_pe32_plus_x64(&build_pe(0x8664, 0x020B, 2)).is_ok());
+    assert!(verify_pe32_plus_x64(&build_pe(0x8664, 0x020B, 3)).is_ok());
+    assert!(
+        verify_pe32_plus_x64(&build_pe(0x014C, 0x010B, 3)).is_err(),
+        "32-bit x86 PE32 must be rejected"
+    );
+    assert!(
+        verify_pe32_plus_x64(&build_pe(0x8664, 0x010B, 2)).is_err(),
+        "mismatched optional magic must be rejected"
+    );
+    assert!(verify_pe32_plus_x64(b"MZ").is_err());
+
+    // 4. RuntimeHealthSnapshot & BootstrapProgress contracts
+    let empty_health = RuntimeHealthSnapshot::default();
+    assert!(!empty_health.all_ready());
+    assert_eq!(
+        empty_health.missing_core_runtimes(),
+        vec![
+            RuntimeComponent::Libmpv,
+            RuntimeComponent::StreamingServer,
+            RuntimeComponent::Ffmpeg,
+        ]
+    );
+    let ready_health = RuntimeHealthSnapshot {
+        libmpv_ready: true,
+        server_binary_ready: true,
+        ffmpeg_ready: true,
+        ..RuntimeHealthSnapshot::default()
+    };
+    assert!(ready_health.all_ready());
+    assert!(ready_health.missing_core_runtimes().is_empty());
+    assert!(!RuntimeComponent::Libmpv.label_tr().is_empty());
+
+    let prog = BootstrapProgress::with_label("Video motoru indiriliyor...");
+    assert_eq!(prog.label_text(), "Video motoru indiriliyor...");
+    prog.percent.store(142, Ordering::Relaxed);
+    assert_eq!(prog.percent_u8(), 100);
+
+    // 5. Managed runtime search-path priorities & UI/App wiring invariants
+    let root = manifest_dir();
+
+    let mpv_src =
+        fs::read_to_string(root.join("src/player/mpv_ffi.rs")).expect("read src/player/mpv_ffi.rs");
+    let mpv_prod = mpv_src.split("#[cfg(test)]").next().unwrap_or(&mpv_src);
+    assert!(
+        mpv_prod.contains("7. Managed AetherPlayer runtime")
+            && mpv_prod.contains(".join(\"runtime\")")
+            && mpv_prod.contains("libmpv-2.dll"),
+        "src/player/mpv_ffi.rs must append managed runtime as Priority 7"
+    );
+
+    let server_src =
+        fs::read_to_string(root.join("src/player/server.rs")).expect("read src/player/server.rs");
+    let server_prod = server_src
+        .split("mod tests {")
+        .next()
+        .unwrap_or(&server_src);
+    for token in [
+        "Priority 5b",
+        "6. Managed standalone runtime",
+        "\"runtime\"",
+        "\"server\"",
+        "\"CASTING_DISABLED\"",
+        "\"NO_HTTPS_SERVER\"",
+    ] {
+        assert!(
+            server_prod.contains(token),
+            "src/player/server.rs missing v0.6.0 standalone P2P server token '{token}'"
+        );
+    }
+
+    let ai_sub_src = fs::read_to_string(root.join("src/core/ai_subtitles.rs"))
+        .expect("read src/core/ai_subtitles.rs");
+    let ai_sub_prod = ai_sub_src
+        .split("mod tests {")
+        .next()
+        .unwrap_or(&ai_sub_src);
+    assert!(
+        ai_sub_prod.contains("6. `%APPDATA%\\aether-gpui\\runtime\\ffmpeg.exe`")
+            && ai_sub_prod.contains("discover_ffmpeg_path_in(")
+            && ai_sub_prod.contains("managed_runtime_dir"),
+        "src/core/ai_subtitles.rs must append managed runtime ffmpeg.exe as Priority 6"
+    );
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    for token in [
+        "pub enum FirstRunBootstrapState",
+        "pub enum PendingPlaybackAction",
+        "pub fn bootstrap_single_runtime(",
+        "Otomatik İndir ve Kur (~54 MB)",
+        "RuntimeComponent::Libmpv",
+    ] {
+        assert!(
+            app_prod.contains(token),
+            "src/app.rs missing v0.6.0 bootstrap token '{token}'"
+        );
+    }
+
+    let cinema_src = fs::read_to_string(root.join("src/ui/cinema_player.rs"))
+        .expect("read src/ui/cinema_player.rs");
+    let cinema_prod = cinema_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&cinema_src);
+    assert!(
+        cinema_prod.contains("fn render_bootstrap_progress_card(")
+            && cinema_prod.contains("render_bootstrap_progress_card(state, t, cx)"),
+        "src/ui/cinema_player.rs must render the in-player bootstrap progress card"
+    );
+}
+
+#[test]
+fn v060_win_integration_stremio_protocol_ipc_and_shortcuts_invariants() {
+    use core::win_integration::{
+        parse_install_addon_arg, parse_stremio_deep_link, DeepLinkTarget, IPC_MAGIC_ACTIVATE,
+        IPC_MAGIC_DEEP_LINK, MAX_DEEP_LINK_LEN,
+    };
+
+    // 1. `parse_stremio_deep_link` addon manifest & detail parsing + strict security rejection
+    assert_eq!(
+        parse_stremio_deep_link("stremio://v3-cinemeta.strem.io/manifest.json"),
+        Some(DeepLinkTarget::AddonManifest(
+            "https://v3-cinemeta.strem.io/manifest.json".to_string()
+        ))
+    );
+    assert_eq!(
+        parse_stremio_deep_link("stremio://https://torrentio.strem.fun/lite/manifest.json"),
+        Some(DeepLinkTarget::AddonManifest(
+            "https://torrentio.strem.fun/lite/manifest.json".to_string()
+        ))
+    );
+    assert_eq!(
+        parse_stremio_deep_link("https://comet.elfhosted.com/manifest.json"),
+        Some(DeepLinkTarget::AddonManifest(
+            "https://comet.elfhosted.com/manifest.json".to_string()
+        ))
+    );
+    assert_eq!(
+        parse_stremio_deep_link("stremio:///detail/movie/tt15239678"),
+        Some(DeepLinkTarget::Detail {
+            media_type: "movie".to_string(),
+            id: "tt15239678".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_stremio_deep_link("stremio://detail/SERIES/tt12637874?ref=web"),
+        Some(DeepLinkTarget::Detail {
+            media_type: "series".to_string(),
+            id: "tt12637874".to_string(),
+        })
+    );
+
+    let oversized = format!(
+        "stremio://example.com/{}/manifest.json",
+        "a".repeat(MAX_DEEP_LINK_LEN)
+    );
+    for bad in [
+        "",
+        "stremio://example.com/not-a-manifest",
+        "stremio://example.com/manifest.json\ncalc.exe",
+        "stremio://example.com/manifest.json extra",
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        oversized.as_str(),
+    ] {
+        assert!(
+            parse_stremio_deep_link(bad).is_none(),
+            "invalid/unsafe deep link must be rejected: {bad:?}"
+        );
+    }
+
+    // 2. `parse_install_addon_arg` supports `--install-addon <url>`, `--install-addon=<url>`, and bare `stremio://`
+    assert_eq!(
+        parse_install_addon_arg([
+            "aether-gpui.exe",
+            "--install-addon",
+            "stremio://torrentio.strem.fun/manifest.json",
+        ]),
+        Some("stremio://torrentio.strem.fun/manifest.json".to_string())
+    );
+    assert_eq!(
+        parse_install_addon_arg([
+            "aether-gpui.exe",
+            "--install-addon=https://comet.elfhosted.com/manifest.json",
+        ]),
+        Some("https://comet.elfhosted.com/manifest.json".to_string())
+    );
+    assert_eq!(
+        parse_install_addon_arg([
+            "aether-gpui.exe",
+            "stremio:///detail/movie/tt15239678",
+        ]),
+        Some("stremio:///detail/movie/tt15239678".to_string())
+    );
+    assert_eq!(
+        parse_install_addon_arg(["aether-gpui.exe", "--install-addon", "--windowed"]),
+        None
+    );
+    assert_eq!(
+        parse_install_addon_arg(["aether-gpui.exe", "--install-addon=bad\ncmd"]),
+        None
+    );
+
+    assert_ne!(IPC_MAGIC_DEEP_LINK, IPC_MAGIC_ACTIVATE);
+
+    // 3. `win_integration.rs`, `app.rs`, and `main.rs` Win32 IPC / COM / Safety invariants
+    let root = manifest_dir();
+    let win_src = fs::read_to_string(root.join("src/core/win_integration.rs"))
+        .expect("read src/core/win_integration.rs");
+    let win_prod = win_src.split("#[cfg(test)]").next().unwrap_or(&win_src);
+    for token in [
+        "AetherPlayerManaged",
+        "is_safe_to_unregister_protocol",
+        "HWND_MESSAGE",
+        "WM_COPYDATA",
+        "CreateMutexW",
+        "SendMessageTimeoutW",
+        "pub fn release_single_instance_mutex(",
+        "CLSID_SHELL_LINK",
+        "IID_ISHELL_LINK_W",
+        "IID_IPERSIST_FILE",
+        "IShellLinkWVtbl",
+        "CoCreateInstance",
+    ] {
+        assert!(
+            win_prod.contains(token),
+            "src/core/win_integration.rs missing v0.6.0 Win32/COM token '{token}'"
+        );
+    }
+    let win_prod_lower = win_prod.to_ascii_lowercase();
+    for forbidden in ["powershell", "wscript", "cmd.exe", "cmd /c"] {
+        assert!(
+            !win_prod_lower.contains(forbidden),
+            "src/core/win_integration.rs must use pure Win32/COM with zero '{forbidden}'"
+        );
+    }
+
+    // Verify `release_single_instance_mutex()` is called BEFORE `apply_staged_update_and_spawn` in `app.rs`
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    let swap_occurrences: Vec<usize> = app_prod
+        .match_indices("apply_staged_update_and_spawn(")
+        .map(|(idx, _)| idx)
+        .collect();
+    assert!(
+        !swap_occurrences.is_empty(),
+        "src/app.rs must invoke apply_staged_update_and_spawn"
+    );
+    for idx in swap_occurrences {
+        let window_start = idx.saturating_sub(260);
+        let preceding = &app_prod[window_start..idx];
+        assert!(
+            preceding.contains("release_single_instance_mutex()"),
+            "src/app.rs must call release_single_instance_mutex() immediately before apply_staged_update_and_spawn()"
+        );
+    }
+
+    // Verify `main.rs` early single-instance bypass for `--smoke-test`, `--demo-showcase`, `--updated-from`
+    let main_src = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
+    let main_prod = main_src.split("#[cfg(test)]").next().unwrap_or(&main_src);
+    for token in [
+        "pub fn should_bypass_single_instance",
+        "\"--smoke-test\"",
+        "\"--demo-showcase\"",
+        "parse_updated_from_arg",
+        "acquire_single_instance_or_forward",
+    ] {
+        assert!(
+            main_prod.contains(token),
+            "src/main.rs missing single-instance bypass token '{token}'"
+        );
+    }
+    let acq_idx = main_prod
+        .find("acquire_single_instance_or_forward(")
+        .expect("acquire_single_instance_or_forward call in main()");
+    let launch_idx = main_prod
+        .find("app::launch(create_application())")
+        .expect("app::launch call in main()");
+    assert!(
+        acq_idx < launch_idx,
+        "Single-instance Mutex/IPC acquisition must run BEFORE GPUI/Tokio launch in src/main.rs"
+    );
+}
+
+#[test]
+fn v060_pre_staged_updates_eight_addon_defaults_and_release_ci_invariants() {
+    use api::stremio::default_guest_addons;
+    use core::config::AppConfig;
+    use core::updater::{
+        cleanup_old_update_artifacts_in_dir, detect_valid_staged_update_in_dir, parse_sha256sums,
+        sha256_hex, StagedUpdateMeta,
+    };
+
+    // 1. `StagedUpdateMeta` sidecar + `detect_valid_staged_update_in_dir` + preservation cleanup
+    let make_synthetic_pe = |subsystem: u16| -> Vec<u8> {
+        let mut buf = vec![0u8; 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        let e_lfanew: u32 = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let pe = e_lfanew as usize;
+        buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe + 4;
+        buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aether-qa-v060-staged-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&tmp_dir).expect("create temp staged dir");
+    let target_exe = tmp_dir.join("aether-gpui.exe");
+    let staged_exe = tmp_dir.join("aether-gpui.new.exe");
+    let meta_json = tmp_dir.join("aether-gpui.new.json");
+    let old_exe = tmp_dir.join("aether-gpui.old.exe");
+
+    let gui_pe = make_synthetic_pe(2);
+    let gui_sha = sha256_hex(&gui_pe);
+    fs::write(&target_exe, &gui_pe).unwrap();
+    fs::write(&staged_exe, &gui_pe).unwrap();
+    fs::write(&old_exe, b"old-binary").unwrap();
+    let meta = StagedUpdateMeta {
+        version: "0.7.0".to_string(),
+        sha256: gui_sha.clone(),
+        staged_from_version: "0.6.0".to_string(),
+    };
+    fs::write(&meta_json, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+
+    let detected = detect_valid_staged_update_in_dir(&target_exe, "0.6.0")
+        .expect("valid pre-staged 0.7.0 update must be detected from 0.6.0");
+    assert_eq!(detected.version, "0.7.0");
+    assert!(
+        detect_valid_staged_update_in_dir(&target_exe, "0.7.0").is_none(),
+        "same-version staged update must not trigger"
+    );
+
+    // Normal startup cleanup removes `.old.exe` while PRESERVING valid newer staged update
+    cleanup_old_update_artifacts_in_dir(&target_exe, "0.6.0", false, 1, Duration::from_millis(1));
+    assert!(!old_exe.exists(), "aether-gpui.old.exe must be deleted");
+    assert!(
+        staged_exe.is_file() && meta_json.is_file(),
+        "valid pre-staged update must be preserved across restarts"
+    );
+
+    // Tampered SHA-256 or CUI PE must fail detection
+    let cui_pe = make_synthetic_pe(3);
+    let cui_meta = StagedUpdateMeta {
+        version: "0.7.0".to_string(),
+        sha256: sha256_hex(&cui_pe),
+        staged_from_version: "0.6.0".to_string(),
+    };
+    fs::write(&staged_exe, &cui_pe).unwrap();
+    fs::write(&meta_json, serde_json::to_string(&cui_meta).unwrap()).unwrap();
+    assert!(
+        detect_valid_staged_update_in_dir(&target_exe, "0.6.0").is_none(),
+        "CUI (Subsystem=3) staged PE must be rejected"
+    );
+
+    // Forced post-update cleanup removes staged artifacts cleanly
+    cleanup_old_update_artifacts_in_dir(&target_exe, "0.7.0", true, 1, Duration::from_millis(1));
+    assert!(!staged_exe.exists() && !meta_json.exists());
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // 2. `parse_sha256sums` UTF-8 BOM handling (line 1 & subsequent lines, CRLF + LF)
+    let zip_h = "1".repeat(64);
+    let exe_h = "2".repeat(64);
+    let bom_sums = format!(
+        "\u{FEFF}{zip_h}  AetherPlayer-v0.6.0-windows-x64.zip\r\n\u{FEFF}{exe_h}  aether-gpui.exe\r\n"
+    );
+    let parsed_sums = parse_sha256sums(&bom_sums);
+    assert_eq!(parsed_sums.len(), 2);
+    assert_eq!(
+        parsed_sums
+            .get("AetherPlayer-v0.6.0-windows-x64.zip")
+            .map(String::as_str),
+        Some(zip_h.as_str())
+    );
+    assert_eq!(
+        parsed_sums.get("aether-gpui.exe").map(String::as_str),
+        Some(exe_h.as_str())
+    );
+
+    // 3. 8-addon instant guest defaults with Cinemeta catalogs intact
+    let guest_addons = default_guest_addons();
+    assert_eq!(
+        guest_addons.len(),
+        8,
+        "default_guest_addons() must ship all 8 zero-config starter pack addons"
+    );
+    let cinemeta = guest_addons
+        .iter()
+        .find(|a| a.id == "com.linvo.cinemeta")
+        .expect("default_guest_addons() must contain Cinemeta");
+    assert!(
+        !cinemeta.catalogs.is_empty(),
+        "Cinemeta in default_guest_addons() must keep its pre-seeded catalogs intact"
+    );
+    for addon in &guest_addons {
+        assert!(addon.enabled, "guest addon '{}' must be enabled", addon.name);
+        assert!(
+            !addon.configuration_required,
+            "guest addon '{}' must not require manual configuration",
+            addon.name
+        );
+    }
+
+    // 4. `AppConfig` v0.6.0 zero-touch defaults & legacy JSON backwards compatibility
+    let cfg = AppConfig::default();
+    assert!(cfg.auto_bootstrap_runtimes);
+    assert!(cfg.auto_download_updates);
+    assert!(!cfg.first_run_completed);
+    let legacy_cfg: AppConfig =
+        serde_json::from_str("{}").expect("legacy empty AppConfig JSON must deserialize");
+    assert!(legacy_cfg.auto_bootstrap_runtimes);
+    assert!(legacy_cfg.auto_download_updates);
+    assert!(!legacy_cfg.first_run_completed);
+
+    // 5. Shell `<1 sn` staged banner & Settings 4-row Motor Health + OS Integration UI invariants
+    let root = manifest_dir();
+    let shell_src = fs::read_to_string(root.join("src/ui/shell.rs")).expect("read src/ui/shell.rs");
+    let shell_prod = shell_src.split("#[cfg(test)]").next().unwrap_or(&shell_src);
+    assert!(
+        shell_prod.contains("fn should_show_staged_update_banner(")
+            && shell_prod.contains("Yeniden Başlat ve Güncelle (<1 sn)")
+            && shell_prod.contains("apply_ready_staged_update("),
+        "src/ui/shell.rs must render the <1 sn pre-staged update banner"
+    );
+
+    let settings_src = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read src/ui/addons_settings.rs");
+    let settings_prod = settings_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&settings_src);
+    for token in [
+        "Otomatik Kurulum & Motor Sağlığı",
+        "stremio:// Bağlantılarını AetherPlayer ile Aç",
+        "Masaüstü & Başlat Menüsü Kısayolu",
+        "auto_download_updates",
+        "auto_bootstrap_runtimes",
+        "render_runtime_health_dashboard_card",
+    ] {
+        assert!(
+            settings_prod.contains(token),
+            "src/ui/addons_settings.rs missing v0.6.0 dashboard/OS-integration token '{token}'"
+        );
+    }
+
+    // 6. Automated GitHub Actions CI & Release workflow invariants
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .expect("missing .github/workflows/ci.yml");
+    let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("missing .github/workflows/release.yml");
+
+    for (name, yml) in [("ci.yml", &ci_yml), ("release.yml", &release_yml)] {
+        assert!(
+            yml.contains("RUSTFLAGS: -D warnings"),
+            "{name} must deny compiler warnings"
+        );
+        assert!(
+            yml.contains("v060_*"),
+            "{name} must document and include v060_* offline invariants"
+        );
+        assert!(
+            !yml.contains("'--skip', 'v060_"),
+            "{name} must NEVER skip v060_* integration tests"
+        );
+    }
+
+    for token in [
+        "cargo build --release --locked",
+        "subsystem -ne 2",
+        "IMAGE_SUBSYSTEM_WINDOWS_GUI",
+        "UTF8Encoding($false)",
+        "0xEF",
+        "0xBB",
+        "0xBF",
+        "SHA256SUMS.txt",
+        "aether-gpui.exe",
+        "README.md",
+        "LICENSE",
+        "CHANGELOG.md",
+        "gh release",
+    ] {
+        assert!(
+            release_yml.contains(token),
+            ".github/workflows/release.yml missing required release guard token '{token}'"
+        );
+    }
 }

@@ -767,6 +767,12 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub first_run_completed: bool,
+    #[serde(default = "default_true")]
+    pub auto_bootstrap_runtimes: bool,
+    #[serde(default = "default_true")]
+    pub auto_download_updates: bool,
+    #[serde(default)]
     pub dismissed_update_version: Option<String>,
     #[serde(default)]
     pub dismissed_ids: HashSet<String>,
@@ -807,6 +813,9 @@ impl Default for AppConfig {
             auto_play_next_episode: true,
             auto_skip_recap: false,
             auto_check_updates: true,
+            first_run_completed: false,
+            auto_bootstrap_runtimes: true,
+            auto_download_updates: true,
             dismissed_update_version: None,
             dismissed_ids: HashSet::new(),
         }
@@ -1409,5 +1418,41 @@ mod tests {
         roundtrip.dismissed_update_version = Some("   ".to_string());
         roundtrip.sanitize();
         assert!(roundtrip.dismissed_update_version.is_none());
+    }
+
+    #[test]
+    fn v060_zero_touch_defaults_legacy_deserialization_and_roundtrip() {
+        // AppConfig::default() initializes all three v0.6.0 zero-touch fields cleanly
+        let defaults = AppConfig::default();
+        assert!(!defaults.first_run_completed);
+        assert!(defaults.auto_bootstrap_runtimes);
+        assert!(defaults.auto_download_updates);
+
+        // Legacy v0.5.0 config.json omitting all v0.6.0 fields deserializes cleanly
+        let legacy_v050_json = r#"{
+            "theme": "prime",
+            "auto_check_updates": true,
+            "auto_play_next_episode": true,
+            "auto_skip_recap": false
+        }"#;
+        let legacy: AppConfig =
+            serde_json::from_str(legacy_v050_json).expect("deserialize legacy v0.5.0 config.json");
+        assert_eq!(legacy.theme, ThemeId::Prime);
+        assert!(!legacy.first_run_completed);
+        assert!(legacy.auto_bootstrap_runtimes);
+        assert!(legacy.auto_download_updates);
+
+        // Explicit non-default values survive JSON serialization + disk roundtrip
+        let mut cfg = AppConfig::default();
+        cfg.first_run_completed = true;
+        cfg.auto_bootstrap_runtimes = false;
+        cfg.auto_download_updates = false;
+
+        let encoded = serde_json::to_string(&cfg).expect("serialize v0.6.0 config");
+        let decoded: AppConfig =
+            serde_json::from_str(&encoded).expect("deserialize v0.6.0 config");
+        assert!(decoded.first_run_completed);
+        assert!(!decoded.auto_bootstrap_runtimes);
+        assert!(!decoded.auto_download_updates);
     }
 }

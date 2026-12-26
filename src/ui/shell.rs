@@ -2,10 +2,11 @@ use gpui::{
     div, prelude::*, px, rgba, AnyElement, Context, FontWeight, MouseButton, SharedString,
 };
 
-use crate::app::{ActiveInput, AetherApp, Route, SettingsTab};
+use crate::app::{ActiveInput, AetherApp, FirstRunBootstrapState, Route, SettingsTab};
 use crate::core::config::{ThemeId, UiScale};
 use crate::core::updater::{
-    ReleaseInfo, UpdateCheckOutcome, UpdateProgress, APP_VERSION, GITHUB_RELEASES_URL,
+    ReleaseInfo, StagedUpdate, UpdateCheckOutcome, UpdateProgress, APP_VERSION,
+    GITHUB_RELEASES_URL,
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
@@ -1001,8 +1002,11 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(t.s(4.0))
+                .gap(t.s(6.0))
                 .flex_shrink_0()
+                .when_some(render_topbar_bootstrap_pill(app, t, cx), |row, pill| {
+                    row.child(pill)
+                })
                 .child(
                     div()
                         .id("topbar-cmd-palette-btn")
@@ -1103,6 +1107,7 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                 ),
         );
 
+    let play_blocking_strip = render_play_blocking_bootstrap_strip(app, t, cx);
     let update_banner = render_update_banner(app, t, cx);
 
     div()
@@ -1111,8 +1116,280 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
         .flex()
         .flex_col()
         .child(topbar_row)
+        .when_some(play_blocking_strip, |col, strip| col.child(strip))
         .when_some(update_banner, |col, banner| col.child(banner))
         .into_any_element()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TopbarBootstrapPillState {
+    Running {
+        label: String,
+        fill: f32,
+    },
+    Failed {
+        label: &'static str,
+    },
+}
+
+fn topbar_bootstrap_pill_state(
+    route: &Route,
+    state: &FirstRunBootstrapState,
+) -> Option<TopbarBootstrapPillState> {
+    if matches!(route, Route::Player) {
+        return None;
+    }
+    match state {
+        FirstRunBootstrapState::Running {
+            active, percent, ..
+        } => {
+            let pct = (*percent).min(100);
+            Some(TopbarBootstrapPillState::Running {
+                label: format!("Kurulum: {} %{pct}", active.label_tr()),
+                fill: (pct as f32 / 100.0).clamp(0.03, 1.0),
+            })
+        }
+        FirstRunBootstrapState::Failed { .. } => Some(TopbarBootstrapPillState::Failed {
+            label: "Kurulum eksik",
+        }),
+        FirstRunBootstrapState::Idle
+        | FirstRunBootstrapState::Probing
+        | FirstRunBootstrapState::Ready => None,
+    }
+}
+
+fn render_topbar_bootstrap_pill(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> Option<AnyElement> {
+    let pill_state = topbar_bootstrap_pill_state(&app.route, &app.bootstrap_state)?;
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+
+    Some(match pill_state {
+        TopbarBootstrapPillState::Running { label, fill } => div()
+            .id("topbar-bootstrap-pill")
+            .relative()
+            .h(t.s(28.0))
+            .max_w(t.s(250.0))
+            .px(t.s(10.0))
+            .rounded(t.pill_radius())
+            .overflow_hidden()
+            .bg(t.bg_glass)
+            .border_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_control).border_color(hover_border))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_settings_tab(SettingsTab::BackupSystem, cx);
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(t.accent),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(t.s(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.0))
+                    .bg(rgba(0xffffff16))
+                    .child(div().h_full().w(gpui::relative(fill)).bg(t.accent)),
+            )
+            .into_any_element(),
+        TopbarBootstrapPillState::Failed { label } => div()
+            .id("topbar-bootstrap-pill")
+            .h(t.s(28.0))
+            .px(t.s(10.0))
+            .rounded(t.pill_radius())
+            .bg(t.status_warn_bg)
+            .border_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(hover_border))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_settings_tab(SettingsTab::BackupSystem, cx);
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(t.status_warn),
+            )
+            .child(
+                div()
+                    .text_size(t.s(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.status_warn)
+                    .child(label),
+            )
+            .into_any_element(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PlayBlockingStripModel {
+    text: String,
+    fill: f32,
+}
+
+fn play_blocking_bootstrap_strip_model(
+    route: &Route,
+    state: &FirstRunBootstrapState,
+) -> Option<PlayBlockingStripModel> {
+    if matches!(route, Route::Player) {
+        return None;
+    }
+    match state {
+        FirstRunBootstrapState::Running {
+            active,
+            percent,
+            label,
+            blocks_playback: true,
+            ..
+        } => {
+            let pct = (*percent).min(100);
+            let display_label = if label.trim().is_empty() {
+                active.label_tr()
+            } else {
+                label.trim()
+            };
+            Some(PlayBlockingStripModel {
+                text: format!("{display_label} · %{pct} · Hazır olunca otomatik başlayacak"),
+                fill: (pct as f32 / 100.0).clamp(0.04, 1.0),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Renders the calm 38px play-blocking auto-bootstrap progress strip directly beneath the topbar
+/// whenever the user clicked Play on a PC missing a required playback runtime.
+fn render_play_blocking_bootstrap_strip(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> Option<AnyElement> {
+    let model = play_blocking_bootstrap_strip_model(&app.route, &app.bootstrap_state)?;
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+
+    Some(
+        div()
+            .id("bootstrap-play-blocking-strip")
+            .w_full()
+            .min_h(t.s(38.0))
+            .px(t.s(28.0))
+            .py(t.s(6.0))
+            .bg(t.bg_glass)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(t.s(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(t.s(220.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(model.text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(t.s(10.0))
+                    .child(
+                        div()
+                            .w(t.s(172.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgba(0xffffff18))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(model.fill))
+                                    .rounded_full()
+                                    .bg(t.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("bootstrap-play-blocking-cancel")
+                            .h(t.s(26.0))
+                            .px(t.s(11.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_runtime_bootstrap(cx);
+                            }))
+                            .child("İptal"),
+                    ),
+            )
+            .into_any_element(),
+    )
 }
 
 fn format_update_mb_stats(progress: Option<&UpdateProgress>) -> (String, f32, String) {
@@ -1205,8 +1482,21 @@ fn format_release_notes_preview(body: Option<&str>, max_lines: usize) -> (Vec<St
     (lines, truncated)
 }
 
+fn should_show_staged_update_banner(
+    route: &Route,
+    update_downloading: bool,
+    has_update_error: bool,
+    staged: Option<&StagedUpdate>,
+    dismissed_version: Option<&str>,
+) -> bool {
+    if matches!(route, Route::Player) || update_downloading || has_update_error {
+        return false;
+    }
+    staged.is_some_and(|s| dismissed_version != Some(s.version.as_str()))
+}
+
 /// Renders the calm 38px frosted GitHub Auto-Updater notification strip directly beneath the
-/// topbar whenever a newer release is available (never rendered during Cinema Player playback).
+/// topbar whenever a newer release is available or pre-staged (never rendered during Cinema Player).
 fn render_update_banner(
     app: &AetherApp,
     t: &ThemeTokens,
@@ -1216,30 +1506,67 @@ fn render_update_banner(
         return None;
     }
 
-    let info: &ReleaseInfo = if app.update_downloading {
-        app.update_available.as_ref().or_else(|| {
-            match app.update_check_outcome.as_ref() {
-                Some(UpdateCheckOutcome::UpdateAvailable(r)) => Some(r),
-                _ => None,
-            }
-        })?
-    } else {
-        let avail = app.update_available.as_ref()?;
-        if app.config.dismissed_update_version.as_deref() == Some(avail.version.as_str()) {
-            return None;
-        }
-        avail
-    };
+    let show_staged = should_show_staged_update_banner(
+        &app.route,
+        app.update_downloading,
+        app.update_error.is_some(),
+        app.update_staged.as_ref(),
+        app.config.dismissed_update_version.as_deref(),
+    );
 
-    let version_str = info.version.clone();
-    let dl_url = if info.html_url.trim().is_empty() {
-        GITHUB_RELEASES_URL.to_string()
-    } else {
-        info.html_url.clone()
-    };
-    let notes_title = info
-        .name
-        .as_deref()
+    let fallback_info: Option<&ReleaseInfo> = app.update_available.as_ref().or_else(|| {
+        match app.update_check_outcome.as_ref() {
+            Some(UpdateCheckOutcome::UpdateAvailable(r)) => Some(r),
+            _ => None,
+        }
+    });
+
+    let (version_str, dl_url, notes_info): (String, String, Option<&ReleaseInfo>) =
+        if app.update_downloading {
+            let ver = fallback_info
+                .map(|r| r.version.clone())
+                .or_else(|| app.update_staged.as_ref().map(|s| s.version.clone()))?;
+            let url = fallback_info
+                .map(|r| r.html_url.as_str())
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(GITHUB_RELEASES_URL)
+                .to_string();
+            (ver, url, fallback_info)
+        } else if app.update_error.is_some() {
+            let ver = fallback_info
+                .map(|r| r.version.clone())
+                .or_else(|| app.update_staged.as_ref().map(|s| s.version.clone()))
+                .unwrap_or_else(|| APP_VERSION.to_string());
+            let url = fallback_info
+                .map(|r| r.html_url.as_str())
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(GITHUB_RELEASES_URL)
+                .to_string();
+            (ver, url, fallback_info)
+        } else if show_staged {
+            let staged = app.update_staged.as_ref()?;
+            let notes = app.update_available.as_ref();
+            let url = notes
+                .map(|r| r.html_url.as_str())
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(GITHUB_RELEASES_URL)
+                .to_string();
+            (staged.version.clone(), url, notes)
+        } else {
+            let avail = app.update_available.as_ref()?;
+            if app.config.dismissed_update_version.as_deref() == Some(avail.version.as_str()) {
+                return None;
+            }
+            let url = if avail.html_url.trim().is_empty() {
+                GITHUB_RELEASES_URL.to_string()
+            } else {
+                avail.html_url.clone()
+            };
+            (avail.version.clone(), url, Some(avail))
+        };
+
+    let notes_title = notes_info
+        .and_then(|info| info.name.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(strip_forbidden_unicode_symbols)
@@ -1465,6 +1792,166 @@ fn render_update_banner(
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_control))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_error = None;
+                                if this.update_available.is_none() {
+                                    if let Some(staged) = this.update_staged.as_ref() {
+                                        let ver = staged.version.clone();
+                                        this.update_config(
+                                            |c| c.dismissed_update_version = Some(ver),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                this.dismiss_update_banner(cx);
+                            }))
+                            .child(icon_close(t.s(10.0), t.text_muted)),
+                    ),
+            )
+            .into_any_element()
+    } else if show_staged {
+        let notes_expanded = app.update_notes_expanded;
+        let has_notes = app.update_available.is_some();
+
+        div()
+            .id("update-banner-strip")
+            .w_full()
+            .min_h(t.s(38.0))
+            .px(t.s(28.0))
+            .py(t.s(6.0))
+            .bg(t.bg_glass)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(t.s(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(t.s(220.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(t.status_ok),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .truncate()
+                            .child(format!("v{version_str} Hazır (İndirildi)")),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(11.5))
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child(format!("· Mevcut v{APP_VERSION}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .id("update-banner-apply-staged")
+                            .h(t.s(26.0))
+                            .px(t.s(13.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.cta_bg)
+                            .text_color(t.cta_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cta_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_ready_staged_update(cx);
+                            }))
+                            .child("Yeniden Başlat ve Güncelle (<1 sn)"),
+                    )
+                    .when(has_notes, |row| {
+                        row.child(
+                            div()
+                                .id("update-banner-notes")
+                                .h(t.s(26.0))
+                                .px(t.s(11.0))
+                                .rounded(t.pill_radius())
+                                .bg(if notes_expanded {
+                                    t.bg_control_hover
+                                } else {
+                                    t.bg_control
+                                })
+                                .border_1()
+                                .border_color(if notes_expanded {
+                                    t.border_strong
+                                } else {
+                                    t.border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if notes_expanded {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(hover_control)
+                                        .border_color(hover_border)
+                                        .text_color(text_primary)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_update_notes(cx);
+                                }))
+                                .child(if notes_expanded {
+                                    "Notları Gizle"
+                                } else {
+                                    "Notlar"
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("update-banner-dismiss-staged")
+                            .w(t.s(24.0))
+                            .h(t.s(24.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_control))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.update_available.is_none() {
+                                    if let Some(staged) = this.update_staged.as_ref() {
+                                        let ver = staged.version.clone();
+                                        this.update_config(
+                                            |c| c.dismissed_update_version = Some(ver),
+                                            cx,
+                                        );
+                                    }
+                                }
                                 this.dismiss_update_banner(cx);
                             }))
                             .child(icon_close(t.s(10.0), t.text_muted)),
@@ -1611,10 +2098,11 @@ fn render_update_banner(
     };
 
     let notes_card = if app.update_notes_expanded {
-        let (preview_lines, was_truncated) = format_release_notes_preview(info.body.as_deref(), 12);
-        let full_notes_url = dl_url.clone();
+        notes_info.map(|info| {
+            let (preview_lines, was_truncated) =
+                format_release_notes_preview(info.body.as_deref(), 12);
+            let full_notes_url = dl_url.clone();
 
-        Some(
             div()
                 .id("update-banner-notes-card")
                 .w_full()
@@ -1677,8 +2165,8 @@ fn render_update_banner(
                             )
                         }),
                 )
-                .into_any_element(),
-        )
+                .into_any_element()
+        })
     } else {
         None
     };
@@ -1754,8 +2242,14 @@ pub fn next_scale(current: UiScale) -> UiScale {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_release_notes_preview, format_update_mb_stats};
-    use crate::core::updater::UpdateProgress;
+    use super::{
+        format_release_notes_preview, format_update_mb_stats, play_blocking_bootstrap_strip_model,
+        should_show_staged_update_banner, topbar_bootstrap_pill_state, TopbarBootstrapPillState,
+    };
+    use crate::app::{FirstRunBootstrapState, Route};
+    use crate::core::runtime_bootstrap::RuntimeComponent;
+    use crate::core::updater::{StagedUpdate, UpdateProgress};
+    use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -1783,5 +2277,140 @@ mod tests {
         assert_eq!(phase, "Paket indiriliyor...");
         assert!((fill - 0.5).abs() < 0.02);
         assert_eq!(stats, "50% · 5.0 / 10.0 MB");
+    }
+
+    #[test]
+    fn topbar_bootstrap_pill_is_calm_and_player_hidden() {
+        assert_eq!(
+            topbar_bootstrap_pill_state(&Route::Home, &FirstRunBootstrapState::Idle),
+            None
+        );
+        assert_eq!(
+            topbar_bootstrap_pill_state(&Route::Home, &FirstRunBootstrapState::Probing),
+            None
+        );
+        assert_eq!(
+            topbar_bootstrap_pill_state(&Route::Home, &FirstRunBootstrapState::Ready),
+            None
+        );
+
+        let running = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::Libmpv,
+            completed_steps: 0,
+            total_steps: 2,
+            percent: 42,
+            label: "Video motoru indiriliyor...".to_string(),
+            blocks_playback: false,
+        };
+        assert_eq!(
+            topbar_bootstrap_pill_state(&Route::Player, &running),
+            None
+        );
+        match topbar_bootstrap_pill_state(&Route::Home, &running) {
+            Some(TopbarBootstrapPillState::Running { label, fill }) => {
+                assert_eq!(label, "Kurulum: Video Motoru (libmpv) %42");
+                assert!((fill - 0.42).abs() < 0.01);
+            }
+            other => panic!("unexpected pill state: {other:?}"),
+        }
+
+        let failed = FirstRunBootstrapState::Failed {
+            component: RuntimeComponent::Ffmpeg,
+            message: "Ağ hatası".to_string(),
+        };
+        assert_eq!(
+            topbar_bootstrap_pill_state(&Route::Settings, &failed),
+            Some(TopbarBootstrapPillState::Failed {
+                label: "Kurulum eksik"
+            })
+        );
+        assert_eq!(topbar_bootstrap_pill_state(&Route::Player, &failed), None);
+    }
+
+    #[test]
+    fn play_blocking_strip_only_renders_outside_player_when_blocking() {
+        let non_blocking = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::StreamingServer,
+            completed_steps: 0,
+            total_steps: 1,
+            percent: 60,
+            label: "P2P sunucu hazırlanıyor".to_string(),
+            blocks_playback: false,
+        };
+        assert_eq!(
+            play_blocking_bootstrap_strip_model(&Route::Home, &non_blocking),
+            None
+        );
+
+        let blocking = FirstRunBootstrapState::Running {
+            active: RuntimeComponent::Libmpv,
+            completed_steps: 0,
+            total_steps: 1,
+            percent: 75,
+            label: "Video motoru indiriliyor".to_string(),
+            blocks_playback: true,
+        };
+        assert_eq!(
+            play_blocking_bootstrap_strip_model(&Route::Player, &blocking),
+            None
+        );
+        let model = play_blocking_bootstrap_strip_model(&Route::Home, &blocking)
+            .expect("blocking strip should be visible on Home");
+        assert_eq!(
+            model.text,
+            "Video motoru indiriliyor · %75 · Hazır olunca otomatik başlayacak"
+        );
+        assert!((model.fill - 0.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn staged_update_banner_respects_player_dismiss_and_download_guards() {
+        let staged = StagedUpdate {
+            version: "0.6.1".to_string(),
+            staged_exe_path: PathBuf::from("aether-gpui.new.exe"),
+            target_exe_path: PathBuf::from("aether-gpui.exe"),
+        };
+        assert!(should_show_staged_update_banner(
+            &Route::Home,
+            false,
+            false,
+            Some(&staged),
+            None
+        ));
+        assert!(!should_show_staged_update_banner(
+            &Route::Player,
+            false,
+            false,
+            Some(&staged),
+            None
+        ));
+        assert!(!should_show_staged_update_banner(
+            &Route::Home,
+            true,
+            false,
+            Some(&staged),
+            None
+        ));
+        assert!(!should_show_staged_update_banner(
+            &Route::Home,
+            false,
+            true,
+            Some(&staged),
+            None
+        ));
+        assert!(!should_show_staged_update_banner(
+            &Route::Home,
+            false,
+            false,
+            Some(&staged),
+            Some("0.6.1")
+        ));
+        assert!(should_show_staged_update_banner(
+            &Route::Home,
+            false,
+            false,
+            Some(&staged),
+            Some("0.5.9")
+        ));
     }
 }

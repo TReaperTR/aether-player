@@ -347,23 +347,75 @@ fn discover_local_streaming_server_in(
     if let Some(roaming) = roaming_app_data {
         server_js_search_dirs.push(roaming.join("stremio"));
         server_js_search_dirs.push(roaming.join("stremio").join("stremio-server"));
+        server_js_search_dirs.push(roaming.join("aether-gpui").join("runtime").join("server"));
     }
 
+    let managed_ffmpeg_fallback = roaming_app_data
+        .map(|r| r.join("aether-gpui").join("runtime").join(ffmpeg_name))
+        .filter(|p| p.is_file());
+
     // 5. Fallback: `node.exe` on PATH + any discovered `server.js`
+    //    (Priority 5b automatically pairs PATH `node.exe` with managed
+    //    `%APPDATA%\aether-gpui\runtime\server\server.js`.)
     if let Some(node_bin) = find_executable_in_path(node_name, path_env) {
         for dir in &server_js_search_dirs {
             let server_js = dir.join("server.js");
             if server_js.is_file() {
                 let ffmpeg = dir.join(ffmpeg_name);
                 let ffprobe = dir.join(ffprobe_name);
+                let is_managed_dir = roaming_app_data
+                    .map(|r| dir == &r.join("aether-gpui").join("runtime").join("server"))
+                    .unwrap_or(false);
+                let label = if is_managed_dir {
+                    "AetherPlayer Managed Server (PATH Node.js)".to_string()
+                } else {
+                    "Node.js + Stremio server.js".to_string()
+                };
                 return Some(LocalServerLaunchSpec {
                     program: node_bin,
                     args: vec![server_js.to_string_lossy().into_owned()],
                     working_dir: dir.clone(),
-                    ffmpeg_bin: ffmpeg.is_file().then_some(ffmpeg),
+                    ffmpeg_bin: ffmpeg
+                        .is_file()
+                        .then_some(ffmpeg)
+                        .or_else(|| managed_ffmpeg_fallback.clone()),
                     ffprobe_bin: ffprobe.is_file().then_some(ffprobe),
                     app_path: default_app_path,
-                    label: "Node.js + Stremio server.js".to_string(),
+                    label,
+                });
+            }
+        }
+    }
+
+    // 6. Managed standalone runtime (`%APPDATA%\aether-gpui\runtime\server`):
+    //    `(node.exe | stremio-runtime.exe)` + `server.js`, attaching managed `ffmpeg.exe` if present.
+    if let Some(roaming) = roaming_app_data {
+        let managed_dir = roaming.join("aether-gpui").join("runtime").join("server");
+        let server_js = managed_dir.join("server.js");
+        if server_js.is_file() {
+            let managed_node = managed_dir.join(node_name);
+            let managed_runtime = managed_dir.join(runtime_name);
+            let program = if managed_node.is_file() {
+                Some(managed_node)
+            } else if managed_runtime.is_file() {
+                Some(managed_runtime)
+            } else {
+                None
+            };
+            if let Some(program) = program {
+                let local_ffmpeg = managed_dir.join(ffmpeg_name);
+                let local_ffprobe = managed_dir.join(ffprobe_name);
+                return Some(LocalServerLaunchSpec {
+                    program,
+                    args: vec![server_js.to_string_lossy().into_owned()],
+                    working_dir: managed_dir,
+                    ffmpeg_bin: local_ffmpeg
+                        .is_file()
+                        .then_some(local_ffmpeg)
+                        .or(managed_ffmpeg_fallback),
+                    ffprobe_bin: local_ffprobe.is_file().then_some(local_ffprobe),
+                    app_path: default_app_path,
+                    label: "AetherPlayer Managed Server".to_string(),
                 });
             }
         }
@@ -404,7 +456,9 @@ fn spawn_local_streaming_server(spec: &LocalServerLaunchSpec) -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env("NO_CORS", "1");
+        .env("NO_CORS", "1")
+        .env("CASTING_DISABLED", "1")
+        .env("NO_HTTPS_SERVER", "1");
 
     if let Some(ref ffmpeg) = spec.ffmpeg_bin {
         cmd.env("FFMPEG_BIN", ffmpeg);
@@ -1802,5 +1856,96 @@ mod tests {
             normalize_tracker_url("https://tracker.example/announce"),
             Some("https://tracker.example/announce".to_string())
         );
+    }
+
+    #[test]
+    fn discovers_managed_standalone_server_priority_5b_and_6_with_managed_ffmpeg() {
+        let root = std::env::temp_dir().join(format!(
+            "aether-server-managed-discover-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let local = root.join("local");
+        let roaming = root.join("roaming");
+        let empty_path = root.join("empty_path");
+        let path_with_node = root.join("path_with_node");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::create_dir_all(&path_with_node).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let (rt_name, node_name, ff_name) = ("stremio-runtime.exe", "node.exe", "ffmpeg.exe");
+        #[cfg(not(target_os = "windows"))]
+        let (rt_name, node_name, ff_name) = ("stremio-runtime", "node", "ffmpeg");
+
+        let managed_rt = roaming.join("aether-gpui").join("runtime");
+        let managed_srv = managed_rt.join("server");
+        std::fs::create_dir_all(&managed_srv).unwrap();
+        std::fs::write(managed_srv.join("server.js"), b"// managed server").unwrap();
+        std::fs::write(managed_rt.join(ff_name), b"stub-ffmpeg").unwrap();
+
+        // No node on PATH and no managed runtime binary yet -> None
+        assert!(discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(empty_path.as_os_str()),
+        )
+        .is_none());
+
+        // Priority 5b: PATH node.exe + managed server.js (+ managed ffmpeg.exe attached)
+        std::fs::write(path_with_node.join(node_name), b"stub-path-node").unwrap();
+        let p5b = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_with_node.as_os_str()),
+        )
+        .expect("priority 5b must pair PATH node with managed server.js");
+        assert_eq!(p5b.program, path_with_node.join(node_name));
+        assert_eq!(
+            p5b.args,
+            vec![managed_srv.join("server.js").to_string_lossy().into_owned()]
+        );
+        assert_eq!(p5b.working_dir, managed_srv);
+        assert_eq!(p5b.ffmpeg_bin, Some(managed_rt.join(ff_name)));
+
+        // Priority 6 (stremio-runtime.exe fallback when PATH has no node)
+        std::fs::write(managed_srv.join(rt_name), b"stub-managed-rt").unwrap();
+        let p6_rt = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(empty_path.as_os_str()),
+        )
+        .expect("priority 6 must find managed stremio-runtime + server.js");
+        assert_eq!(p6_rt.program, managed_srv.join(rt_name));
+        assert_eq!(p6_rt.ffmpeg_bin, Some(managed_rt.join(ff_name)));
+
+        // Priority 6 prefers managed node.exe over managed stremio-runtime.exe
+        std::fs::write(managed_srv.join(node_name), b"stub-managed-node").unwrap();
+        let p6_node = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(empty_path.as_os_str()),
+        )
+        .expect("priority 6 must prefer managed node.exe");
+        assert_eq!(p6_node.program, managed_srv.join(node_name));
+        assert_eq!(p6_node.ffmpeg_bin, Some(managed_rt.join(ff_name)));
+
+        // Existing Stremio install (Priority 1) strictly beats managed server (0 MB download reuse)
+        let s5_dir = local.join("Programs").join("Stremio");
+        std::fs::create_dir_all(&s5_dir).unwrap();
+        std::fs::write(s5_dir.join(rt_name), b"stub-stremio").unwrap();
+        std::fs::write(s5_dir.join("server.js"), b"// stremio server").unwrap();
+        let p1 = discover_local_streaming_server_in(
+            Some(&local),
+            Some(&roaming),
+            Some(path_with_node.as_os_str()),
+        )
+        .expect("existing Stremio must win priority 1");
+        assert_eq!(p1.program, s5_dir.join(rt_name));
+
+        // Verify hardened spawn env flags exist in server.rs
+        let src = include_str!("server.rs");
+        assert!(src.contains("CASTING_DISABLED"));
+        assert!(src.contains("NO_HTTPS_SERVER"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

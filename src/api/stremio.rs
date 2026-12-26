@@ -645,63 +645,60 @@ pub fn default_cinemeta_catalogs() -> Vec<AddonCatalogDef> {
     ]
 }
 
-/// Public Guest Mode addon defaults so AetherPlayer GPUI works immediately without login.
+const LEGACY_GUEST_TORRENTIO_LITE_ID: &str = "com.stremio.torrentio.lite";
+const LEGACY_GUEST_TORRENTIO_LITE_URL: &str = "https://torrentio.strem.fun/lite/manifest.json";
+
+/// Public Guest Mode addon defaults: all 8 verified zero-config Starter Pack addons
+/// (`Cinemeta`, `OpenSubtitles v3`, `Torrentio`, `Comet`, `MediaFusion`, `TMDB`,
+/// `Streaming Catalogs`, and `Anime Kitsu`) so a brand-new user can browse and stream
+/// immediately without a Stremio account.
 pub fn default_guest_addons() -> Vec<InstalledAddon> {
-    vec![
-        InstalledAddon {
-            id: "com.linvo.cinemeta".to_string(),
-            name: "Cinemeta".to_string(),
-            version: "3.0.14".to_string(),
-            description: "Official Stremio movie & series catalog and metadata".to_string(),
-            transport_url: format!("{CINEMETA_BASE}/manifest.json"),
-            logo: None,
-            resources: vec!["catalog".into(), "meta".into()],
-            types: vec!["movie".into(), "series".into()],
-            catalogs: default_cinemeta_catalogs(),
-            official: true,
-            enabled: true,
-            configurable: false,
-            configuration_required: false,
-        },
-        InstalledAddon {
-            id: "org.stremio.opensubtitlesv3".to_string(),
-            name: "OpenSubtitles v3".to_string(),
-            version: "1.0.0".to_string(),
-            description: "Official OpenSubtitles v3 subtitle addon".to_string(),
-            transport_url: "https://opensubtitles-v3.strem.io/manifest.json".to_string(),
-            logo: Some("https://www.strem.io/images/addons/opensubtitles-logo.png".to_string()),
-            resources: vec!["subtitles".into()],
-            types: vec!["movie".into(), "series".into()],
-            catalogs: Vec::new(),
-            official: true,
-            enabled: true,
-            configurable: false,
-            configuration_required: false,
-        },
-        InstalledAddon {
-            id: "com.stremio.torrentio.lite".to_string(),
-            name: "Torrentio Lite".to_string(),
-            version: "0.0.15".to_string(),
-            description: "Public Torrentio Lite stream provider (Guest Mode)".to_string(),
-            transport_url: "https://torrentio.strem.fun/lite/manifest.json".to_string(),
-            logo: Some("https://torrentio.strem.fun/images/logo_v1.png".to_string()),
-            resources: vec!["stream".into()],
-            types: vec!["movie".into(), "series".into()],
-            catalogs: Vec::new(),
-            official: false,
-            enabled: true,
-            configurable: true,
-            configuration_required: false,
-        },
-    ]
+    curated_featured_addons()
+        .into_iter()
+        .filter(|entry| entry.starter_pack)
+        .map(|entry| {
+            let catalogs = if entry.id.eq_ignore_ascii_case("com.linvo.cinemeta") {
+                default_cinemeta_catalogs()
+            } else {
+                Vec::new()
+            };
+            InstalledAddon {
+                id: entry.id,
+                name: entry.name,
+                version: entry.version,
+                description: entry.description,
+                transport_url: entry.transport_url,
+                logo: entry.logo,
+                resources: entry.resources,
+                types: entry.types,
+                catalogs,
+                official: entry.official,
+                enabled: true,
+                configurable: entry.configurable,
+                configuration_required: entry.configuration_required,
+            }
+        })
+        .collect()
 }
 
-fn is_default_guest_addon(addon: &InstalledAddon) -> bool {
+/// Returns `true` when `addon` is an unconfigured built-in guest default (either one of the 8
+/// Starter Pack defaults or legacy v0.5.0 `Torrentio Lite`) so Stremio Cloud login merges cleanly
+/// without leaking unconfigured guest defaults while preserving any custom/configured local addons.
+pub fn is_default_guest_addon(addon: &InstalledAddon) -> bool {
     let url_key = normalized_addon_url_key(&addon.transport_url);
     let id_low = addon.id.trim().to_ascii_lowercase();
+
+    if url_key == normalized_addon_url_key(LEGACY_GUEST_TORRENTIO_LITE_URL)
+        || (!id_low.is_empty() && id_low == LEGACY_GUEST_TORRENTIO_LITE_ID)
+    {
+        return true;
+    }
+
     default_guest_addons().iter().any(|def| {
         normalized_addon_url_key(&def.transport_url) == url_key
-            || (!id_low.is_empty() && def.id.eq_ignore_ascii_case(&id_low))
+            || (!def.configurable
+                && !id_low.is_empty()
+                && def.id.eq_ignore_ascii_case(&id_low))
     })
 }
 
@@ -9428,6 +9425,101 @@ mod tests {
     }
 
     #[test]
+    fn default_guest_addons_ships_all_eight_starter_pack_addons_with_cinemeta_catalogs_and_logos() {
+        let guest = default_guest_addons();
+        let curated_starters: Vec<AddonCatalogEntry> = curated_featured_addons()
+            .into_iter()
+            .filter(|a| a.starter_pack)
+            .collect();
+
+        assert_eq!(guest.len(), 8, "guest mode must ship all 8 starter pack addons");
+        assert_eq!(guest.len(), curated_starters.len());
+
+        for (installed, expected) in guest.iter().zip(curated_starters.iter()) {
+            assert_eq!(installed.id, expected.id);
+            assert_eq!(installed.name, expected.name);
+            assert_eq!(installed.version, expected.version);
+            assert_eq!(installed.transport_url, expected.transport_url);
+            assert_eq!(installed.logo, expected.logo);
+            assert_eq!(installed.resources, expected.resources);
+            assert_eq!(installed.types, expected.types);
+            assert_eq!(installed.official, expected.official);
+            assert_eq!(installed.configurable, expected.configurable);
+            assert_eq!(
+                installed.configuration_required,
+                expected.configuration_required
+            );
+            assert!(installed.enabled);
+            assert!(!installed.configuration_required);
+            assert!(
+                is_default_guest_addon(installed),
+                "every starter guest addon '{}' must match is_default_guest_addon",
+                installed.name
+            );
+        }
+
+        // Cinemeta retains all 6 default catalogs
+        let cinemeta = guest
+            .iter()
+            .find(|a| a.id == "com.linvo.cinemeta")
+            .expect("Cinemeta must be present in guest defaults");
+        assert_eq!(cinemeta.catalogs, default_cinemeta_catalogs());
+        assert_eq!(cinemeta.catalogs.len(), 6);
+
+        // Non-Cinemeta starter addons carry non-empty logos & configurable flags match curated
+        assert!(guest
+            .iter()
+            .filter(|a| a.id != "com.linvo.cinemeta")
+            .all(|a| a.logo.as_deref().is_some_and(|l| l.starts_with("https://"))));
+        let torrentio = guest
+            .iter()
+            .find(|a| a.id == "com.stremio.torrentio.addon")
+            .expect("Torrentio must be in guest defaults");
+        assert!(torrentio.configurable);
+        assert_eq!(
+            torrentio.configure_url().as_deref(),
+            Some("https://torrentio.strem.fun/configure")
+        );
+
+        // Legacy Torrentio Lite still matches is_default_guest_addon
+        let legacy_lite = InstalledAddon {
+            id: "com.stremio.torrentio.lite".into(),
+            name: "Torrentio Lite".into(),
+            version: "0.0.15".into(),
+            description: String::new(),
+            transport_url: "https://torrentio.strem.fun/lite/manifest.json".into(),
+            logo: None,
+            resources: vec!["stream".into()],
+            types: vec!["movie".into()],
+            catalogs: Vec::new(),
+            official: false,
+            enabled: true,
+            configurable: true,
+            configuration_required: false,
+        };
+        assert!(is_default_guest_addon(&legacy_lite));
+
+        // Custom-configured Comet (different URL) & custom non-starter addon are NOT treated as guest defaults
+        let custom_comet = InstalledAddon {
+            id: "comet.elfhosted.com".into(),
+            name: "Comet RD".into(),
+            version: "2.0.0".into(),
+            description: String::new(),
+            transport_url: "https://comet.elfhosted.com/eyJkZWJyaWQiOiJSRCAifQ==/manifest.json"
+                .into(),
+            logo: None,
+            resources: vec!["stream".into()],
+            types: vec!["movie".into()],
+            catalogs: Vec::new(),
+            official: false,
+            enabled: true,
+            configurable: true,
+            configuration_required: false,
+        };
+        assert!(!is_default_guest_addon(&custom_comet));
+    }
+
+    #[test]
     fn stremio_session_merge_synced_addons_preserves_order_enabled_flags_and_guest_addons() {
         let mk = |id: &str, name: &str, url: &str, enabled: bool| InstalledAddon {
             id: id.into(),
@@ -9446,13 +9538,20 @@ mod tests {
         };
 
         let mut session = StremioSession::guest();
-        // User toggled Cinemeta off locally, kept guest Torrentio Lite default, AND installed
-        // custom Comet + TurkceAltyazi.Org + MediaFusion while in guest mode.
+        assert_eq!(session.addons.len(), 8);
+        // User toggled Cinemeta off locally, still had legacy v0.5.0 Torrentio Lite from an upgrade,
+        // AND installed custom-configured Comet RD + TurkceAltyazi.Org + custom MediaFusion while in guest mode.
         session.addons[0].enabled = false;
         session.add_or_update_addon(mk(
+            "com.stremio.torrentio.lite",
+            "Torrentio Lite",
+            "https://torrentio.strem.fun/lite/manifest.json",
+            true,
+        ));
+        session.add_or_update_addon(mk(
             "comet.elfhosted.com",
-            "Comet | ElfHosted",
-            "https://comet.elfhosted.com/manifest.json",
+            "Comet | Custom RD",
+            "https://comet.elfhosted.com/eyJkZWJyaWQiOiJyZCJ9/manifest.json",
             true,
         ));
         session.add_or_update_addon(mk(
@@ -9463,8 +9562,8 @@ mod tests {
         ));
         session.add_or_update_addon(mk(
             "stremio.addons.mediafusion|elfhosted",
-            "MediaFusion",
-            "https://mediafusion.elfhosted.com/manifest.json",
+            "MediaFusion Custom",
+            "https://mediafusion.elfhosted.com/D-local/manifest.json",
             true,
         ));
 
@@ -9494,8 +9593,9 @@ mod tests {
 
         let ids: Vec<&str> = session.addons.iter().map(|a| a.id.as_str()).collect();
         // Remote order preserved first (Cinemeta, Torrentio RD, MediaFusion RD),
-        // then non-default local addons not already matched by URL or id (Comet, TurkceAltyazi.Org).
-        // Default guest Torrentio Lite is NOT leaked; local MediaFusion is deduped by id!
+        // then non-default custom local addons not already matched by URL or id (custom Comet RD, TurkceAltyazi.Org).
+        // Unconfigured 8 starter pack guest defaults AND legacy Torrentio Lite are NOT leaked;
+        // custom local MediaFusion is deduped cleanly by id!
         assert_eq!(
             ids,
             vec![

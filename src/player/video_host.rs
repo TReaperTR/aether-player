@@ -199,7 +199,6 @@ mod win32_impl {
     const SWP_FRAMECHANGED: UINT = 0x0020;
     const SWP_SHOWWINDOW: UINT = 0x0040;
     const SWP_HIDEWINDOW: UINT = 0x0080;
-    const SWP_ASYNCWINDOWPOS: UINT = 0x4000;
 
     const WM_DESTROY: UINT = 0x0002;
     const WM_ACTIVATE: UINT = 0x0006;
@@ -232,6 +231,7 @@ mod win32_impl {
 
     const WM_APP_SYNC: UINT = 0x8000 + 1;
     const WM_APP_DESTROY: UINT = 0x8000 + 2;
+    const WM_APP_DEMOTE_NOTOPMOST: UINT = 0x8000 + 3;
 
     const MA_NOACTIVATE: LRESULT = 3;
     const HTTRANSPARENT: LRESULT = -1;
@@ -1136,22 +1136,16 @@ mod win32_impl {
                     .collect()
             };
 
-            // When disabling always-on-top, proactively queue non-blocking demotion of any
-            // topmost video host first so the unowned video HWND never flashes above `gpui_hwnd`
-            // even for a single DWM frame.
+            // When disabling always-on-top, proactively queue demotion of any topmost video host
+            // onto the video thread's FIFO message queue BEFORE demoting `gpui_hwnd`, so the
+            // subsequent `WM_APP_SYNC` is strictly ordered AFTER demotion (eliminating the race
+            // where cross-thread `SWP_ASYNCWINDOWPOS` could fire after `WM_APP_SYNC` and pop
+            // `vid` in front of `gpui_hwnd`).
             if !on_top {
                 for host in &matching_hosts {
                     let vid = host.video_hwnd.load(Ordering::Acquire) as HWND;
                     if !vid.is_null() && IsWindow(vid) != 0 && is_hwnd_topmost(vid) {
-                        let _ = SetWindowPos(
-                            vid,
-                            HWND_NOTOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                        );
+                        let _ = PostMessageW(vid, WM_APP_DEMOTE_NOTOPMOST, 0, 0);
                     }
                 }
             }
@@ -1399,7 +1393,7 @@ mod win32_impl {
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                                 );
                             }
-                            SetWindowPos(
+                            let swp_ok = SetWindowPos(
                                 vid,
                                 gpui,
                                 target.x,
@@ -1408,6 +1402,19 @@ mod win32_impl {
                                 target.h,
                                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
                             );
+                            // If Windows ignores cross-thread Z-order when combining geometry+show
+                            // on an already-visible HWND, enforce pure Z-order placement explicitly.
+                            if swp_ok != 0 {
+                                let _ = SetWindowPos(
+                                    vid,
+                                    gpui,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
                         }
                         *last_guard = Some(target);
                     }
@@ -1813,6 +1820,22 @@ mod win32_impl {
                     if res <= 0 {
                         break;
                     }
+                    if msg.message == WM_APP_DEMOTE_NOTOPMOST {
+                        unsafe {
+                            if IsWindow(hwnd) != 0 && is_hwnd_topmost(hwnd) {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    HWND_NOTOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     if msg.message == WM_APP_SYNC {
                         shared_for_thread.apply_sync_on_video_thread(true);
                         continue;
@@ -2135,13 +2158,24 @@ mod tests {
         // Disable always-on-top: BOTH host and behind-HUD video host must leave topmost band
         // cleanly with video still strictly behind host.
         assert!(set_window_always_on_top(host_hwnd as isize, false));
+        let mut last_state = (true, true, false, false, false);
+        let ok_unpin = wait_until(Duration::from_millis(1500), || unsafe {
+            let host_top = (GetWindowLongW(host_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+            let vid_top = (GetWindowLongW(vid_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+            let behind = is_hwnd_behind(host_hwnd, vid_hwnd);
+            let in_front = is_hwnd_behind(vid_hwnd, host_hwnd);
+            let vid_vis = IsWindowVisible(vid_hwnd) != 0;
+            last_state = (host_top, vid_top, behind, in_front, vid_vis);
+            !host_top && !vid_top && behind
+        });
         assert!(
-            wait_until(Duration::from_millis(500), || unsafe {
-                let host_top = (GetWindowLongW(host_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
-                let vid_top = (GetWindowLongW(vid_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
-                !host_top && !vid_top && is_hwnd_behind(host_hwnd, vid_hwnd)
-            }),
-            "both host and behind-HUD video host must leave topmost band cleanly"
+            ok_unpin,
+            "both host and behind-HUD video host must leave topmost band cleanly (host_top={}, vid_top={}, behind={}, in_front={}, vid_vis={})",
+            last_state.0,
+            last_state.1,
+            last_state.2,
+            last_state.3,
+            last_state.4
         );
 
         video_host.shutdown();

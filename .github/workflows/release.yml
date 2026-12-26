@@ -1,0 +1,436 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.6.0; defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Run full build, tests, PE check, ZIP, SHA256SUMS & artifact upload without publishing a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows-x64:
+    name: Build, Verify & Release Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Tag & Cargo.toml SemVer guard
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $cargoLines = [System.IO.File]::ReadAllLines((Join-Path $PWD 'Cargo.toml'), [System.Text.Encoding]::UTF8)
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in $cargoLines) {
+            if ($line -match '^\s*\[(.+?)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*$') {
+              $cargoVersion = $Matches[1].Trim()
+              break
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($cargoVersion)) {
+            throw 'Failed to parse [package].version from Cargo.toml'
+          }
+
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$cargoVersion"
+          }
+
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Release tag '$tag' does not match required SemVer pattern '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$'."
+          }
+
+          $tagVersion = $tag.TrimStart('v')
+          if ($tagVersion -cne $cargoVersion) {
+            throw "SemVer mismatch: release tag '$tag' ($tagVersion) != Cargo.toml [package].version ($cargoVersion)."
+          }
+
+          $isPrerelease = $tag.Contains('-').ToString().ToLowerInvariant()
+          $zipName = "AetherPlayer-$tag-windows-x64.zip"
+          $dryRun = if ($env:INPUT_DRY_RUN -eq 'true') { 'true' } else { 'false' }
+
+          Write-Host "Release Guard OK: tag=$tag version=$cargoVersion prerelease=$isPrerelease dry_run=$dryRun"
+
+          $lf = [string][char]10
+          $metaOut = @(
+            "tag=$tag"
+            "version=$cargoVersion"
+            "is_prerelease=$isPrerelease"
+            "zip_name=$zipName"
+            "dry_run=$dryRun"
+          ) -join $lf
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$metaOut$lf", (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets with warnings denied (MSVC + fxc.exe + /MANIFEST:NO)
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $skipArgs = @(
+            # libmpv / GPU / headless-window host-dependent unit tests
+            '--skip', 'discovers_libmpv_dll_on_this_machine',
+            '--skip', 'binds_all_symbols_and_runs_mpv_lifecycle',
+            '--skip', 'headless_controller_applies_controls_presets_and_shaders',
+            '--skip', 'gpu_direct_surface_compiles_all_bundled_shaders_with_zero_errors_high_fps_and_visible_transform',
+            '--skip', 'controller_supports_shutdown_and_clean_respawn',
+            '--skip', 'failover_advances_and_exhausts_on_invalid_local_candidates',
+            '--skip', 'stream_tuning_options_apply_cleanly_on_headless_session',
+            '--skip', 'failover_recovers_from_stalled_http_candidate_to_live_first_frame',
+            '--skip', 'progressive_add_or_reload_subtitle_creates_zero_duplicates',
+            '--skip', 'night_mode_drc_and_audio_delay_apply_idempotently_and_reset_on_stream_change',
+            '--skip', 'live_gpu_capture_screenshot_supports_video_subtitles_and_turkish_paths',
+            '--skip', 'single_stream_watchdog_times_out_and_flips_exhausted_without_hanging',
+            '--skip', 'skip_current_failover_candidate_immediately_advances_to_next_candidate',
+            '--skip', 'play_url_and_stop_reset_stale_tracks_secondary_sid_video_fps_and_sub_delay',
+            '--skip', 'set_muted_aspect_override_keyframe_seek_sub_delay_600s_and_remove_sub_work_cleanly',
+            '--skip', 'preview_trailer_decodes_opaque_848x480_bgra_frames_and_letterbox_with_zero_os_window',
+            '--skip', 'rapid_ab_switch_stop_eviction_and_60fps_throttle_work_cleanly',
+            '--skip', 'preview_trailer_runs_concurrently_with_primary_mpv_controller_without_interference',
+            '--skip', 'rapid_burst_hover_sweep_and_drop_cleanup',
+            '--skip', 'preview_trailer_skips_initial_black_frames_until_visible_scene_or_1800ms_cap',
+            '--skip', 'embedded_libmpv_renders_live_bgra_frames_with_exact_colors_and_zero_external_window',
+            '--skip', 'mpv_lib_binds_all_six_render_context_exports',
+            '--skip', 'test_pattern_cadence_seek_arc_release_and_zero_os_mpv_window',
+            '--skip', 'always_on_top_keeps_behind_hud_video_host_in_sync_and_restores_cleanly'
+          )
+          cargo test --bin aether-gpui '--' @skipArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run all offline integration & hygiene invariant tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $skipArgs = @(
+            # Skip re-included src/ unit-test submodules (already tested in --bin aether-gpui above)
+            '--skip', 'api::',
+            '--skip', 'core::',
+            '--skip', 'player::',
+            '--skip', 'ui::',
+            # Skip ONLY live-network, live-libmpv, and D3D11 GPU-host tests so ALL offline invariants
+            # (v020_*, v030_*, v032_*, v040_*, v050_*, v060_*, and future tests) run automatically.
+            '--skip', 'live_libmpv_dll_ffi_init_and_version_query',
+            '--skip', 'native_gpui_d3d11_binary_smoke_test',
+            '--skip', 'embedded_mpv_render_context_65_frames_exact_bgra_and_zero_external_window',
+            '--skip', 'live_gpu_shader_compilation_active_execution_and_fps_stability',
+            '--skip', 'live_trailer_resolution_and_libmpv_d3d11_playback_dune_and_tulsa_king',
+            '--skip', 'turkish_detection_cache_roundtrip_and_live_synopsis_translation',
+            '--skip', 'live_imdb_reviews_and_turkish_translation_dune_and_tulsa_king',
+            '--skip', 'preview_trailer_player_live_bgra_switch_stop_cleanup_mute_and_zero_os_window',
+            '--skip', 'reviews_disk_cache_and_two_phase_progressive_turkish_reviews_speed',
+            '--skip', 'preview_trailer_non_black_initial_frame_skip_and_zero_os_window',
+            '--skip', 'live_progressive_first_stream_latency_benchmark_dune',
+            '--skip', 'live_real_account_no_debrid_zero_leaks_movie_and_series',
+            '--skip', 'live_streaming_server_auto_start_silent_and_torrent_stream_registration',
+            '--skip', 'live_imdb_advanced_discover_post_apocalyptic_and_turkish_concept_search',
+            '--skip', 'proactive_prewarm_turkish_batch_and_zero_ms_cached_lookup'
+          )
+          cargo test --test qa_integration '--' @skipArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binary with warnings denied
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: PE32+ Windows GUI binary guard
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $exePath = Join-Path $PWD 'target\release\aether-gpui.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Release binary not found at: $exePath"
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          if ($bytes.Length -lt 0x40) {
+            throw "PE binary too small ($($bytes.Length) bytes)."
+          }
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw ("Invalid DOS header signature: 0x{0:X2} 0x{1:X2} (expected MZ)." -f $bytes[0], $bytes[1])
+          }
+
+          $eLfanew = [System.BitConverter]::ToUInt32($bytes, 0x3C)
+          $minRequired = [int64]$eLfanew + 4 + 20 + 70
+          if ($minRequired -gt $bytes.LongLength) {
+            throw "Invalid e_lfanew offset (0x$($eLfanew.ToString('X'))) exceeds file size ($($bytes.LongLength))."
+          }
+
+          $peOffset = [int]$eLfanew
+          if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0x00 -or $bytes[$peOffset + 3] -ne 0x00) {
+            throw "Invalid PE signature at offset 0x$($peOffset.ToString('X')) (expected PE\0\0)."
+          }
+
+          $coff = $peOffset + 4
+          $machine = [System.BitConverter]::ToUInt16($bytes, $coff)
+          if ($machine -ne 0x8664) {
+            throw ("Unexpected COFF Machine: 0x{0:X4} (expected 0x8664 AMD64)." -f $machine)
+          }
+
+          $sizeOfOpt = [System.BitConverter]::ToUInt16($bytes, $coff + 16)
+          if ($sizeOfOpt -lt 70) {
+            throw "Optional Header too small: $sizeOfOpt bytes (expected >= 70)."
+          }
+
+          $opt = $coff + 20
+          $optMagic = [System.BitConverter]::ToUInt16($bytes, $opt)
+          if ($optMagic -ne 0x020B) {
+            throw ("Unexpected Optional Header Magic: 0x{0:X4} (expected 0x020B PE32+)." -f $optMagic)
+          }
+
+          $subsystem = [System.BitConverter]::ToUInt16($bytes, $opt + 68)
+          if ($subsystem -ne 2) {
+            throw "Unexpected PE Subsystem: $subsystem (expected 2 = IMAGE_SUBSYSTEM_WINDOWS_GUI; console window forbidden)."
+          }
+
+          Write-Host ("PE32+ GUI Guard OK: MZ/PE\0\0 Machine=0x{0:X4} OptMagic=0x{1:X4} Subsystem={2} (WINDOWS_GUI) Size={3} bytes" -f $machine, $optMagic, $subsystem, $bytes.LongLength)
+
+      - name: Package flat 4-file ZIP & UTF-8 no-BOM GNU SHA256SUMS.txt
+        id: package
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $tag = $env:RELEASE_TAG
+          $zipName = $env:ZIP_NAME
+          $distDir = Join-Path $PWD 'dist'
+          $stageDir = Join-Path $distDir 'stage'
+          $zipPath = Join-Path $distDir $zipName
+          $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+
+          if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -LiteralPath $distDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $requiredFiles = @(
+            @{ Src = (Join-Path $PWD 'target\release\aether-gpui.exe'); Name = 'aether-gpui.exe' },
+            @{ Src = (Join-Path $PWD 'README.md'); Name = 'README.md' },
+            @{ Src = (Join-Path $PWD 'LICENSE'); Name = 'LICENSE' },
+            @{ Src = (Join-Path $PWD 'CHANGELOG.md'); Name = 'CHANGELOG.md' }
+          )
+          foreach ($item in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath $item.Src -PathType Leaf)) {
+              throw "Required release payload file missing: $($item.Src)"
+            }
+            Copy-Item -LiteralPath $item.Src -Destination (Join-Path $stageDir $item.Name) -Force
+          }
+
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          # Assert exact flat 4-file root entry layout (zero subdirectories, zero extras)
+          [string[]]$expectedEntries = @('CHANGELOG.md', 'LICENSE', 'README.md', 'aether-gpui.exe')
+          [Array]::Sort($expectedEntries, [System.StringComparer]::Ordinal)
+
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            [string[]]$actualEntries = @($archive.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $archive.Dispose()
+          }
+          foreach ($entry in $actualEntries) {
+            if ($entry.Contains('/') -or $entry.Contains('\')) {
+              throw "ZIP contains nested path '$entry'; archive must be flat at root."
+            }
+          }
+          [Array]::Sort($actualEntries, [System.StringComparer]::Ordinal)
+          if ($actualEntries.Length -ne 4 -or (($actualEntries -join '|') -cne ($expectedEntries -join '|'))) {
+            throw "ZIP entry mismatch! Expected: [$($expectedEntries -join ', ')], Actual: [$($actualEntries -join ', ')]"
+          }
+
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath (Join-Path $stageDir 'aether-gpui.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($zipHash -cnotmatch '^[0-9a-f]{64}$' -or $exeHash -cnotmatch '^[0-9a-f]{64}$') {
+            throw "Invalid SHA-256 digest computed: zip='$zipHash' exe='$exeHash'"
+          }
+
+          # Write STRICT UTF-8 NO-BOM, LF line endings, exact 2-space GNU sha256sum format
+          $lf = [string][char]10
+          $sumsContent = "$zipHash  $zipName$lf$exeHash  aether-gpui.exe$lf"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sumsPath, $sumsContent, $utf8NoBom)
+
+          # Verify raw bytes: NO UTF-8 BOM (EF BB BF), NO CR (0D), exact 2 GNU sha256sum lines
+          $rawSums = [System.IO.File]::ReadAllBytes($sumsPath)
+          if ($rawSums.Length -ge 3 -and $rawSums[0] -eq 0xEF -and $rawSums[1] -eq 0xBB -and $rawSums[2] -eq 0xBF) {
+            throw 'SHA256SUMS.txt MUST NOT contain a UTF-8 BOM (EF BB BF)!'
+          }
+          if ($rawSums -contains 0x0D) {
+            throw 'SHA256SUMS.txt MUST use LF line endings only (found CR 0x0D)!'
+          }
+          $decodedSums = $utf8NoBom.GetString($rawSums)
+          $sumLines = @($decodedSums.Split($lf, [System.StringSplitOptions]::RemoveEmptyEntries))
+          if ($sumLines.Count -ne 2) {
+            throw "SHA256SUMS.txt must contain exactly 2 lines, found $($sumLines.Count)."
+          }
+          if ($sumLines[0] -cne "$zipHash  $zipName" -or $sumLines[1] -cne "$exeHash  aether-gpui.exe") {
+            throw "SHA256SUMS.txt format verification failed."
+          }
+
+          $zipBytes = (Get-Item -LiteralPath $zipPath).Length
+          Write-Host "Packaged $zipName ($zipBytes bytes, 4 flat entries)"
+          Write-Host "SHA256SUMS.txt verified (UTF-8 no-BOM, LF, 2 lines):"
+          Write-Host "  $($sumLines[0])"
+          Write-Host "  $($sumLines[1])"
+
+          $pkgOut = "zip_sha256=$zipHash$lf" + "exe_sha256=$exeHash$lf"
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, $pkgOut, $utf8NoBom)
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherPlayer-${{ steps.meta.outputs.tag }}-windows-x64
+          path: |
+            dist/AetherPlayer-*-windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+          EXE_SHA256: ${{ steps.package.outputs.exe_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $zipName = $env:ZIP_NAME
+          $zipHash = $env:ZIP_SHA256
+          $exeHash = $env:EXE_SHA256
+          $isPrerelease = ($env:IS_PRERELEASE -eq 'true')
+
+          $distDir = Join-Path $PWD 'dist'
+          $zipPath = Join-Path $distDir $zipName
+          $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
+          $notesPath = Join-Path $distDir 'release-notes.md'
+
+          # Extract matching ## [<version>] section from CHANGELOG.md (fallback cleanly if missing)
+          $escapedVer = [regex]::Escape($version)
+          $changelogLines = [System.IO.File]::ReadAllLines((Join-Path $PWD 'CHANGELOG.md'), [System.Text.Encoding]::UTF8)
+          $sectionLines = New-Object System.Collections.Generic.List[string]
+          $capturing = $false
+          foreach ($line in $changelogLines) {
+            if (-not $capturing) {
+              if ($line -match "^##\s+\[$escapedVer\](\s|$)") {
+                $capturing = $true
+                continue
+              }
+            } else {
+              if ($line -match '^##\s+\[') {
+                break
+              }
+              $sectionLines.Add($line)
+            }
+          }
+
+          $lf = [string][char]10
+          $extractedBody = ($sectionLines -join $lf).Trim()
+          if ([string]::IsNullOrWhiteSpace($extractedBody)) {
+            Write-Warning "No '## [$version]' section found in CHANGELOG.md; using clean fallback release notes."
+            $extractedBody = "Automated Windows x64 portable release for **AetherPlayer $tag**."
+          }
+
+          $checksumTable = @(
+            '### SHA-256 Checksums'
+            ''
+            '| File | SHA-256 |'
+            '| --- | --- |'
+            "| ``$zipName`` | ``$zipHash`` |"
+            "| ``aether-gpui.exe`` | ``$exeHash`` |"
+          ) -join $lf
+
+          $notesContent = "$extractedBody$lf$lf---$lf$lf$checksumTable$lf"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($notesPath, $notesContent, $utf8NoBom)
+
+          # Idempotent publish: update existing release or create new one
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $null = & gh release view $tag 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            Write-Host "Release $tag already exists; uploading assets with --clobber and updating notes..."
+            & gh release upload $tag $zipPath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $editFlags = if ($isPrerelease) {
+              @('--prerelease', '--latest=false')
+            } else {
+              @('--prerelease=false', '--latest')
+            }
+            & gh release edit $tag --title "AetherPlayer $tag" --notes-file $notesPath @editFlags
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Creating GitHub Release $tag (prerelease=$isPrerelease)..."
+            $createFlags = if ($isPrerelease) {
+              @('--prerelease')
+            } else {
+              @('--latest')
+            }
+            & gh release create $tag $zipPath $sumsPath --target $env:GITHUB_SHA --title "AetherPlayer $tag" --notes-file $notesPath @createFlags
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

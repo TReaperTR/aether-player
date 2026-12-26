@@ -4,6 +4,32 @@ All notable changes to **AetherPlayer** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-26
+
+### Added
+- **Zero-Touch Auto-Bootstrap Engine (`src/core/runtime_bootstrap.rs`, `src/core/local_ai.rs`, `src/player/mpv_ffi.rs`, `src/player/server.rs`, `src/core/ai_subtitles.rs`, `src/ui/cinema_player.rs`, `src/app.rs`)**:
+  - **100% Automatic Verified Runtime Setup**: Fresh Windows installations with zero pre-installed Stremio, mpv, Node.js, or FFmpeg automatically download, streaming SHA-256 verify, unpack in pure Rust (including RFC 1952 `gunzip_bytes_with_limit` and hardened ZIP extraction), validate Windows x64 PE32+ headers (`verify_pe32_plus_x64`), and atomically install missing engines into `%APPDATA%\aether-gpui\runtime` via Win32 `MoveFileExW` — while always prioritizing existing local/Stremio/PATH installs first (`0 MB` downloaded when present).
+  - **Pinned Official Upstream Runtimes**: Provisions `libmpv-2.dll` (mpv `v0.42.0` LGPL, Priority 7 in `mpv_ffi.rs`), Standalone P2P Streaming Server (`server.js` `v4.25.0` + `node.exe` `v20.20.2` LTS with `CASTING_DISABLED=1` and `NO_HTTPS_SERVER=1`, Priority 5b/6 in `server.rs`), and static `ffmpeg.exe` (`b6.1.1`, Priority 6 in `ai_subtitles.rs`) over a strict HTTPS host allowlist.
+  - **Seamless Play-First Auto-Resume**: Pressing Play while a required engine is missing displays a calm in-player progress card (`render_bootstrap_progress_card`) and automatically resumes the queued `PendingPlaybackAction` the instant verification completes, with a primary **`Otomatik İndir ve Kur (~54 MB)`** CTA right beside manual offline fallback in the `libmpv` guide modal.
+- **Instant 8-Addon Guest Starter Pack (`src/api/stremio.rs`, `src/core/config.rs`)**:
+  - Pre-loads all 8 verified zero-configuration free addons out of the box via `default_guest_addons()` (Cinemeta with intact pre-seeded catalogs, OpenSubtitles v3, Torrentio, Comet, MediaFusion, TMDB, Streaming Catalogs, Anime Kitsu) so brand-new users can browse and stream immediately without a Stremio account.
+  - Adds zero-touch defaults (`auto_bootstrap_runtimes = true`, `auto_download_updates = true`, `first_run_completed = false`) with full legacy `config.json` backwards compatibility.
+- **Pure Win32 `stremio://` Deep-Link Protocol, Single-Instance IPC & COM Shortcuts (`src/core/win_integration.rs`, `src/main.rs`, `src/app.rs`)**:
+  - **Zero-UAC `stremio://` Protocol Handler**: Registers `HKCU\Software\Classes\stremio` with an `AetherPlayerManaged` safety guard so unregistering never removes another app's handler (e.g., Stremio Desktop). Supports `--install-addon <url>`, `--install-addon=<url>`, bare `stremio://` addon installs, and `stremio:///detail/<type>/<id>` deep links.
+  - **Single-Instance Named Mutex + `HWND_MESSAGE` `WM_COPYDATA` IPC**: Forwards browser `stremio://` clicks directly into the already-running AetherPlayer window before Tokio/GPUI startup, cleanly bypasses single-instance locking for `--smoke-test`, `--demo-showcase`, and `--updated-from`, and releases the Mutex (`release_single_instance_mutex`) immediately prior to self-update binary swaps.
+  - **Pure COM Desktop & Start Menu Shortcuts**: Creates `AetherPlayer.lnk` shortcuts on Desktop and Start Menu via native `IShellLinkW` + `IPersistFile` (`CoCreateInstance`) with zero PowerShell, VBScript, or `cmd.exe` spawns.
+- **Background Pre-Staged `<1s` Auto-Updates (`src/core/updater.rs`, `src/ui/shell.rs`, `src/app.rs`)**:
+  - Silently downloads, SHA-256 + PE32+ GUI verifies (with UTF-8 BOM tolerant `parse_sha256sums`), and pre-stages newer releases into `aether-gpui.new.exe` + `aether-gpui.new.json` (`StagedUpdateMeta`).
+  - Preserves verified pre-staged updates across restarts (`detect_valid_staged_update_in_dir`) and presents a calm `"Yeniden Başlat ve Güncelle (<1 sn)"` top banner in `shell.rs` for instant updates.
+- **Unified 4-Engine Health Dashboard & System Integration (`src/ui/addons_settings.rs`)**:
+  - Consolidates engine diagnostics into a single **`Otomatik Kurulum & Motor Sağlığı`** 4-row card (Video Engine, P2P Streaming Server, FFmpeg Extractor, `8/8` Starter Pack) with zero-PII source labels, per-engine & batch install controls, **`Akıllı Güncelleyici`** toggles, and zero-UAC **`Sistem Entegrasyonu`** controls (`stremio://` handler & Desktop/Start Menu shortcuts).
+- **Automated GitHub Releases Pipeline (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**:
+  - Adds tag-triggered (`v*`) and `workflow_dispatch` (with `dry_run`) Windows x64 release workflow enforcing Tag == `Cargo.toml` SemVer guard, `RUSTFLAGS=-D warnings`, full offline unit + integration test suite (including `v060_*`), `cargo build --release --locked`, PE32+ `Subsystem == 2` (`WINDOWS_GUI`) verification, flat 4-file ZIP layout, strict UTF-8 no-BOM LF GNU `SHA256SUMS.txt` validation, and idempotent GitHub Release publishing with extracted `CHANGELOG.md` notes and checksum table.
+
+### Fixed
+- **Behind-HUD Always-on-Top Z-Order Race (`src/player/video_host.rs`)**: Replaced racy cross-thread `SWP_ASYNCWINDOWPOS` demotion with FIFO `WM_APP_DEMOTE_NOTOPMOST` + pure Z-order `SetWindowPos` enforcement so unpinning always keeps `AetherVideoHost` strictly behind the GPUI HUD.
+- **Responsive UI Polish at `1280×827` (`src/app.rs`, `src/ui/addons_settings.rs`)**: Prevented orphan button wrapping in the `libmpv` guide modal, prevented `"Stremio hesabı bağlı değil"` label truncation in the `Eklentiler` account bar, and populated clean zero-PII ready health snapshots in `--demo-showcase` mode.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

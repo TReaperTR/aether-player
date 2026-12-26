@@ -587,7 +587,77 @@ pub fn cli_updated_from_version() -> Option<String> {
     parse_updated_from_arg(std::env::args().skip(1))
 }
 
+/// Returns `true` when single-instance Mutex acquisition/forwarding should be bypassed
+/// (automated `--smoke-test`, `--demo-showcase`, or post-self-update `--updated-from` relaunch).
+pub fn should_bypass_single_instance<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args
+        .into_iter()
+        .map(|a| a.as_ref().trim().to_string())
+        .collect();
+    if collected
+        .iter()
+        .any(|a| a == "--smoke-test" || a == "--demo-showcase")
+    {
+        return true;
+    }
+    parse_updated_from_arg(&collected).is_some()
+}
+
+#[cfg(has_core)]
+static SINGLE_INSTANCE_IPC_RX: OnceLock<
+    parking_lot::Mutex<
+        Option<tokio::sync::mpsc::UnboundedReceiver<crate::core::win_integration::IpcCommand>>,
+    >,
+> = OnceLock::new();
+
+static CLI_INITIAL_DEEP_LINK: OnceLock<parking_lot::Mutex<Option<String>>> = OnceLock::new();
+
+/// Takes the single-instance IPC receiver initialized at startup (called once by `app.rs`).
+#[cfg(has_core)]
+pub fn take_single_instance_ipc_rx(
+) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::core::win_integration::IpcCommand>> {
+    SINGLE_INSTANCE_IPC_RX
+        .get_or_init(|| parking_lot::Mutex::new(None))
+        .lock()
+        .take()
+}
+
+/// Takes any cold-start CLI deep link (`--install-addon` or positional `stremio://...`).
+pub fn take_cli_initial_deep_link() -> Option<String> {
+    CLI_INITIAL_DEEP_LINK
+        .get_or_init(|| parking_lot::Mutex::new(None))
+        .lock()
+        .take()
+}
+
 fn main() {
+    #[cfg(has_core)]
+    {
+        let cli_args: Vec<String> = std::env::args().collect();
+        let cli_deep_link = crate::core::win_integration::parse_install_addon_arg(&cli_args);
+        if !should_bypass_single_instance(cli_args.iter().skip(1)) {
+            match crate::core::win_integration::acquire_single_instance_or_forward(
+                cli_deep_link.as_deref(),
+            ) {
+                None => return,
+                Some(rx) => {
+                    *SINGLE_INSTANCE_IPC_RX
+                        .get_or_init(|| parking_lot::Mutex::new(None))
+                        .lock() = Some(rx);
+                }
+            }
+        }
+        if let Some(link) = cli_deep_link {
+            *CLI_INITIAL_DEEP_LINK
+                .get_or_init(|| parking_lot::Mutex::new(None))
+                .lock() = Some(link);
+        }
+    }
+
     prune_disk_image_cache_if_needed(DISK_IMAGE_CACHE_MAX_FILES, DISK_IMAGE_CACHE_MAX_BYTES);
     #[cfg(has_core)]
     crate::core::updater::cleanup_old_update_artifacts_async();
@@ -635,7 +705,7 @@ mod bootstrap_tests {
         let ua = gpui::http_client::HttpClient::user_agent(&client)
             .and_then(|v| v.to_str().ok());
         assert_eq!(ua, Some(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))));
-        assert_eq!(ua, Some("AetherPlayer/0.5.0"));
+        assert_eq!(ua, Some("AetherPlayer/0.6.0"));
     }
 
     #[test]
@@ -656,18 +726,45 @@ mod bootstrap_tests {
     #[test]
     fn parse_updated_from_cli_flag_handles_equals_space_and_absent_forms() {
         assert_eq!(
-            parse_updated_from_arg(["--updated-from=0.4.0"]),
-            Some("0.4.0".to_string())
+            parse_updated_from_arg(["--updated-from=0.5.0"]),
+            Some("0.5.0".to_string())
         );
         assert_eq!(
-            parse_updated_from_arg(["--smoke-test", "--updated-from", "0.4.0"]),
-            Some("0.4.0".to_string())
+            parse_updated_from_arg(["--smoke-test", "--updated-from", "0.5.0"]),
+            Some("0.5.0".to_string())
         );
         assert_eq!(parse_updated_from_arg(["--updated-from="]), None);
         assert_eq!(parse_updated_from_arg(["--updated-from"]), None);
         assert_eq!(parse_updated_from_arg(["--smoke-test"]), None);
         let empty: [&str; 0] = [];
         assert_eq!(parse_updated_from_arg(empty), None);
+    }
+
+    #[test]
+    fn single_instance_bypass_detects_smoke_demo_and_updated_from_flags() {
+        assert!(should_bypass_single_instance(["--smoke-test"]));
+        assert!(should_bypass_single_instance(["--demo-showcase"]));
+        assert!(should_bypass_single_instance(["--updated-from=0.5.0"]));
+        assert!(should_bypass_single_instance(["--updated-from", "0.5.0"]));
+        assert!(!should_bypass_single_instance([
+            "--install-addon",
+            "stremio://v3-cinemeta.strem.io/manifest.json"
+        ]));
+        assert!(!should_bypass_single_instance(["--windowed"]));
+        let empty: [&str; 0] = [];
+        assert!(!should_bypass_single_instance(empty));
+    }
+
+    #[test]
+    fn cli_initial_deep_link_slot_take_is_single_use() {
+        *CLI_INITIAL_DEEP_LINK
+            .get_or_init(|| parking_lot::Mutex::new(None))
+            .lock() = Some("stremio://v3-cinemeta.strem.io/manifest.json".to_string());
+        assert_eq!(
+            take_cli_initial_deep_link().as_deref(),
+            Some("stremio://v3-cinemeta.strem.io/manifest.json")
+        );
+        assert_eq!(take_cli_initial_deep_link(), None);
     }
 
     #[test]

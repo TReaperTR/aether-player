@@ -827,6 +827,7 @@ impl MpvInitConfig {
 /// 4. `%LOCALAPPDATA%\Programs\Stremio\libmpv-2.dll`
 /// 5. Common standalone mpv locations (`%LOCALAPPDATA%\mpv\libmpv-2.dll`, `C:\Program Files\mpv\libmpv-2.dll`)
 /// 6. Every directory listed in `PATH`
+/// 7. Managed AetherPlayer runtime (`%APPDATA%\aether-gpui\runtime\libmpv-2.dll`)
 pub fn libmpv_search_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
@@ -871,6 +872,17 @@ pub fn libmpv_search_candidates() -> Vec<PathBuf> {
                 candidates.push(dir.join("mpv-2.dll"));
             }
         }
+    }
+
+    if let Some(roaming) =
+        dirs::config_dir().or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+    {
+        candidates.push(
+            roaming
+                .join("aether-gpui")
+                .join("runtime")
+                .join("libmpv-2.dll"),
+        );
     }
 
     candidates
@@ -975,7 +987,7 @@ impl MpvLib {
         } else {
             // Final fallback: ask OS loader to resolve from default DLL search path
             Arc::new(Self::load_from_path(Path::new("libmpv-2.dll")).with_context(|| {
-                "libmpv-2.dll not found in app dir, stremio-enhanced, Stremio, or PATH"
+                "libmpv-2.dll not found in app dir, stremio-enhanced, Stremio, PATH, or managed runtime"
             })?)
         };
 
@@ -6397,6 +6409,33 @@ mod tests {
             "shutdown with wait_event_raw(-1.0) must wake & join cleanly without hanging"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn libmpv_search_candidates_appends_managed_runtime_as_priority_7() {
+        let candidates = libmpv_search_candidates();
+        let expected_suffix = Path::new("aether-gpui")
+            .join("runtime")
+            .join("libmpv-2.dll");
+        let last = candidates
+            .last()
+            .expect("libmpv_search_candidates must be non-empty");
+        assert!(
+            last.ends_with(&expected_suffix),
+            "expected managed runtime libmpv-2.dll at priority 7 (tail), got {}",
+            last.display()
+        );
+        // Existing Stremio/local search candidates MUST precede Priority 7 managed runtime.
+        let stremio_pos = candidates
+            .iter()
+            .position(|p| p.ends_with(Path::new("Programs").join("Stremio").join("libmpv-2.dll")));
+        let managed_pos = candidates.len() - 1;
+        if let Some(pos) = stremio_pos {
+            assert!(
+                pos < managed_pos,
+                "existing Stremio libmpv-2.dll must precede managed runtime"
+            );
+        }
     }
 }
 
