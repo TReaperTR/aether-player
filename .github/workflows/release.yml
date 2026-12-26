@@ -417,20 +417,18 @@ jobs:
             & gh release upload $tag $zipPath $sumsPath --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            $editFlags = if ($isPrerelease) {
-              @('--prerelease', '--latest=false')
+            if ($isPrerelease) {
+              & gh release edit $tag --title "AetherPlayer $tag" --notes-file $notesPath --prerelease --latest=false
             } else {
-              @('--prerelease=false', '--latest')
+              & gh release edit $tag --title "AetherPlayer $tag" --notes-file $notesPath --prerelease=false --latest
             }
-            & gh release edit $tag --title "AetherPlayer $tag" --notes-file $notesPath @editFlags
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Host "Creating GitHub Release $tag (prerelease=$isPrerelease)..."
-            $createFlags = if ($isPrerelease) {
-              @('--prerelease')
+            if ($isPrerelease) {
+              & gh release create $tag $zipPath $sumsPath --target $env:GITHUB_SHA --title "AetherPlayer $tag" --notes-file $notesPath --prerelease
             } else {
-              @('--latest')
+              & gh release create $tag $zipPath $sumsPath --target $env:GITHUB_SHA --title "AetherPlayer $tag" --notes-file $notesPath --latest
             }
-            & gh release create $tag $zipPath $sumsPath --target $env:GITHUB_SHA --title "AetherPlayer $tag" --notes-file $notesPath @createFlags
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
