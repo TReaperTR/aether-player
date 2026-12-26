@@ -2015,6 +2015,11 @@ mod tests {
             .any(|&(k, v)| k == "stream-lavf-o" && v.contains("reconnect=1")));
 
         // 3. Live PreviewTrailerPlayer verifies options applied AND user-agent resets to "libmpv"
+        if crate::player::mpv_ffi::discover_libmpv_path().is_none()
+            && std::env::var_os("CI").is_some()
+        {
+            return;
+        }
         let player = PreviewTrailerPlayer::new();
         let mut custom_hdrs = BTreeMap::new();
         custom_hdrs.insert("User-Agent".to_string(), "PoisonedAgent/9.9".to_string());
