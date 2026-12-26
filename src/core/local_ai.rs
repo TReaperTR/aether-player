@@ -1111,6 +1111,172 @@ pub fn extract_llama_runtime_zip_bytes(zip_bytes: &[u8], dest_dir: &Path) -> Res
     Ok(extracted)
 }
 
+/// Extracts a single file entry matching `target_basename` (case-insensitive basename match,
+/// regardless of directory nesting inside the ZIP) using the fast 64-bit Huffman DEFLATE +
+/// ZIP64 Central Directory + IEEE CRC32 reader, enforcing `max_bytes` strictly.
+pub(crate) fn extract_zip_entry_bytes(
+    zip_bytes: &[u8],
+    target_basename: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let target = target_basename.trim();
+    if target.is_empty() || target.contains(['/', '\\']) || target == "." || target == ".." {
+        bail!("Geçersiz ZIP hedef dosya adı: '{target_basename}'");
+    }
+    if max_bytes == 0 {
+        bail!("ZIP çıkartma boyut sınırı sıfır olamaz.");
+    }
+
+    let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+        buf.get(off..off + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        buf.get(off..off + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_u64 = |buf: &[u8], off: usize| -> Option<u64> {
+        buf.get(off..off + 8)
+            .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    };
+
+    if zip_bytes.len() < 22 {
+        bail!("ZIP arşivi geçersiz (çok kısa).");
+    }
+    let search_start = zip_bytes.len().saturating_sub(65_557);
+    let mut eocd_pos: Option<usize> = None;
+    for i in (search_start..=zip_bytes.len() - 22).rev() {
+        if &zip_bytes[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = read_u16(zip_bytes, i + 20).unwrap_or(0) as usize;
+            if i + 22 + comment_len == zip_bytes.len() {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| anyhow!("ZIP EOCD imzası bulunamadı."))?;
+
+    let cd_size = read_u32(zip_bytes, eocd + 12)
+        .ok_or_else(|| anyhow!("ZIP cd_size eksik"))? as usize;
+    let cd_offset = read_u32(zip_bytes, eocd + 16)
+        .ok_or_else(|| anyhow!("ZIP cd_offset eksik"))? as usize;
+    if cd_offset > zip_bytes.len() {
+        bail!("ZIP merkezi dizin konumu aralık dışında.");
+    }
+    let cd_end = cd_offset.saturating_add(cd_size).min(zip_bytes.len());
+
+    let mut pos = cd_offset;
+    while pos + 46 <= cd_end && &zip_bytes[pos..pos + 4] == b"PK\x01\x02" {
+        let method = read_u16(zip_bytes, pos + 10).unwrap_or(0);
+        let expected_crc = read_u32(zip_bytes, pos + 16).unwrap_or(0);
+        let mut comp_size = read_u32(zip_bytes, pos + 20).unwrap_or(0) as u64;
+        let mut uncomp_size = read_u32(zip_bytes, pos + 24).unwrap_or(0) as u64;
+        let name_len = read_u16(zip_bytes, pos + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16(zip_bytes, pos + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16(zip_bytes, pos + 32).unwrap_or(0) as usize;
+        let mut local_off = read_u32(zip_bytes, pos + 42).unwrap_or(0) as u64;
+
+        let name_start = pos + 46;
+        let name_end = name_start.saturating_add(name_len);
+        let extra_end = name_end.saturating_add(extra_len);
+        let next_pos = extra_end.saturating_add(comment_len);
+        if next_pos > zip_bytes.len() {
+            break;
+        }
+
+        // Parse optional ZIP64 Extended Information Extra Field (0x0001)
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF || local_off == 0xFFFF_FFFF {
+            let mut ep = name_end;
+            while ep + 4 <= extra_end {
+                let hdr_id = read_u16(zip_bytes, ep).unwrap_or(0);
+                let field_len = read_u16(zip_bytes, ep + 2).unwrap_or(0) as usize;
+                let mut fp = ep + 4;
+                let fend = fp.saturating_add(field_len).min(extra_end);
+                if hdr_id == 0x0001 {
+                    if uncomp_size == 0xFFFF_FFFF && fp + 8 <= fend {
+                        uncomp_size = read_u64(zip_bytes, fp).unwrap_or(0);
+                        fp += 8;
+                    }
+                    if comp_size == 0xFFFF_FFFF && fp + 8 <= fend {
+                        comp_size = read_u64(zip_bytes, fp).unwrap_or(0);
+                        fp += 8;
+                    }
+                    if local_off == 0xFFFF_FFFF && fp + 8 <= fend {
+                        local_off = read_u64(zip_bytes, fp).unwrap_or(0);
+                    }
+                    break;
+                }
+                ep = fend;
+            }
+        }
+
+        let entry_name = String::from_utf8_lossy(&zip_bytes[name_start..name_end]);
+        let is_dir = entry_name.ends_with('/') || entry_name.ends_with('\\');
+        let basename = entry_name.rsplit(['/', '\\']).next().unwrap_or("");
+        if !is_dir && !basename.is_empty() && basename.eq_ignore_ascii_case(target) {
+            if uncomp_size > max_bytes as u64 {
+                bail!(
+                    "ZIP girdisi izin verilen boyut sınırını aşıyor ({basename}: {uncomp_size} > {max_bytes})"
+                );
+            }
+            let loff = usize::try_from(local_off)
+                .map_err(|_| anyhow!("ZIP yerel başlık ofseti taşmış: {basename}"))?;
+            if loff.checked_add(30).map_or(true, |end| end > zip_bytes.len())
+                || &zip_bytes[loff..loff + 4] != b"PK\x03\x04"
+            {
+                bail!("ZIP yerel dosya başlığı geçersiz: {basename}");
+            }
+            let l_name_len = read_u16(zip_bytes, loff + 26).unwrap_or(0) as usize;
+            let l_extra_len = read_u16(zip_bytes, loff + 28).unwrap_or(0) as usize;
+            let comp_usize = usize::try_from(comp_size)
+                .map_err(|_| anyhow!("ZIP sıkıştırılmış boyut taşmış: {basename}"))?;
+            let data_start = loff
+                .checked_add(30)
+                .and_then(|v| v.checked_add(l_name_len))
+                .and_then(|v| v.checked_add(l_extra_len))
+                .ok_or_else(|| anyhow!("ZIP veri başlangıcı taşmış: {basename}"))?;
+            let data_end = data_start
+                .checked_add(comp_usize)
+                .ok_or_else(|| anyhow!("ZIP veri sonu taşmış: {basename}"))?;
+            if data_end > zip_bytes.len() {
+                bail!("ZIP sıkıştırılmış veri aralığı taşmış: {basename}");
+            }
+            let payload = &zip_bytes[data_start..data_end];
+
+            let uncomp_hint = (uncomp_size as usize).min(max_bytes);
+            let raw_bytes: Vec<u8> = match method {
+                0 => {
+                    if payload.len() > max_bytes {
+                        bail!("ZIP girdisi boyut sınırını aşıyor: {basename}");
+                    }
+                    payload.to_vec()
+                }
+                8 => inflate_rfc1951_fast(payload, uncomp_hint, max_bytes)
+                    .with_context(|| format!("ZIP deflate açılamadı: {basename}"))?,
+                other => bail!("Desteklenmeyen ZIP sıkıştırma yöntemi ({other}): {basename}"),
+            };
+
+            if raw_bytes.len() as u64 != uncomp_size || raw_bytes.len() > max_bytes {
+                bail!(
+                    "ZIP boyut uyuşmazlığı ({basename}): beklenen {uncomp_size}, açılan {}",
+                    raw_bytes.len()
+                );
+            }
+            let actual_crc = crc32_ieee(&raw_bytes);
+            if actual_crc != expected_crc {
+                bail!(
+                    "ZIP CRC32 doğrulaması başarısız ({basename}): beklenen {expected_crc:#010x}, gerçek {actual_crc:#010x}"
+                );
+            }
+            return Ok(raw_bytes);
+        }
+
+        pos = next_pos;
+    }
+
+    bail!("ZIP arşivinde '{target}' bulunamadı.")
+}
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
@@ -1462,120 +1628,128 @@ fn inflate_rfc1951_fast(input: &[u8], size_hint: usize, max_bytes: usize) -> Res
 // ============================================================================
 
 #[cfg(test)]
+pub(crate) fn build_test_zip_for_crate(entries: &[(&str, u16, &[u8], &[u8])]) -> Vec<u8> {
+    // Each tuple: (name, method, uncompressed_bytes, compressed_payload)
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+
+    for &(name, method, uncomp, comp) in entries {
+        let local_off = out.len() as u32;
+        let crc = crc32_ieee(uncomp);
+        let name_b = name.as_bytes();
+
+        // Local file header
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(comp);
+
+        // Central directory header
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&local_off.to_le_bytes());
+        cd.extend_from_slice(name_b);
+    }
+
+    let cd_off = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+
+    let count = entries.len() as u16;
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn deflate_fixed_huffman_for_crate(data: &[u8]) -> Vec<u8> {
+    struct BitWriter {
+        buf: Vec<u8>,
+        cur: u64,
+        cnt: u8,
+    }
+    impl BitWriter {
+        fn write_bits(&mut self, val: u32, n: u8) {
+            self.cur |= u64::from(val) << self.cnt;
+            self.cnt += n;
+            while self.cnt >= 8 {
+                self.buf.push((self.cur & 0xFF) as u8);
+                self.cur >>= 8;
+                self.cnt -= 8;
+            }
+        }
+        fn write_huff_msb(&mut self, code: u32, len: u8) {
+            let rev = reverse_low_bits(code, len) as u32;
+            self.write_bits(rev, len);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.cnt > 0 {
+                self.buf.push((self.cur & 0xFF) as u8);
+            }
+            self.buf
+        }
+    }
+
+    let mut bw = BitWriter {
+        buf: Vec::new(),
+        cur: 0,
+        cnt: 0,
+    };
+    bw.write_bits(1, 1); // BFINAL = 1
+    bw.write_bits(1, 2); // BTYPE = 01 (fixed Huffman)
+
+    for &b in data {
+        let sym = u32::from(b);
+        if sym <= 143 {
+            bw.write_huff_msb(0x30 + sym, 8);
+        } else {
+            bw.write_huff_msb(0x190 + (sym - 144), 9);
+        }
+    }
+    bw.write_huff_msb(0, 7);
+    bw.finish()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Helper to build a valid ZIP archive with both Stored (method=0) and Deflate (method=8) entries.
     fn build_test_zip(entries: &[(&str, u16, &[u8], &[u8])]) -> Vec<u8> {
-        // Each tuple: (name, method, uncompressed_bytes, compressed_payload)
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
-
-        for &(name, method, uncomp, comp) in entries {
-            let local_off = out.len() as u32;
-            let crc = crc32_ieee(uncomp);
-            let name_b = name.as_bytes();
-
-            // Local file header
-            out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name_b);
-            out.extend_from_slice(comp);
-
-            // Central directory header
-            cd.extend_from_slice(b"PK\x01\x02");
-            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
-            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
-            cd.extend_from_slice(&method.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
-            cd.extend_from_slice(&crc.to_le_bytes());
-            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
-            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
-            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-            cd.extend_from_slice(&local_off.to_le_bytes());
-            cd.extend_from_slice(name_b);
-        }
-
-        let cd_off = out.len() as u32;
-        let cd_size = cd.len() as u32;
-        out.extend_from_slice(&cd);
-
-        // End of Central Directory
-        let count = entries.len() as u16;
-        out.extend_from_slice(b"PK\x05\x06");
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
+        build_test_zip_for_crate(entries)
     }
 
     /// Encodes arbitrary bytes using valid RFC 1951 Fixed-Huffman DEFLATE (BTYPE=01),
     /// exercising our fast 9-bit LUT + Huffman decoder path on real compressed bytes.
     fn deflate_fixed_huffman(data: &[u8]) -> Vec<u8> {
-        struct BitWriter {
-            buf: Vec<u8>,
-            cur: u64,
-            cnt: u8,
-        }
-        impl BitWriter {
-            fn write_bits(&mut self, val: u32, n: u8) {
-                self.cur |= u64::from(val) << self.cnt;
-                self.cnt += n;
-                while self.cnt >= 8 {
-                    self.buf.push((self.cur & 0xFF) as u8);
-                    self.cur >>= 8;
-                    self.cnt -= 8;
-                }
-            }
-            fn write_huff_msb(&mut self, code: u32, len: u8) {
-                let rev = reverse_low_bits(code, len) as u32;
-                self.write_bits(rev, len);
-            }
-            fn finish(mut self) -> Vec<u8> {
-                if self.cnt > 0 {
-                    self.buf.push((self.cur & 0xFF) as u8);
-                }
-                self.buf
-            }
-        }
-
-        let mut bw = BitWriter {
-            buf: Vec::new(),
-            cur: 0,
-            cnt: 0,
-        };
-        bw.write_bits(1, 1); // BFINAL = 1
-        bw.write_bits(1, 2); // BTYPE = 01 (fixed Huffman)
-
-        for &b in data {
-            let sym = u32::from(b);
-            if sym <= 143 {
-                bw.write_huff_msb(0x30 + sym, 8);
-            } else {
-                bw.write_huff_msb(0x190 + (sym - 144), 9);
-            }
-        }
-        // End-of-block symbol 256 -> 7-bit code 0b0000000
-        bw.write_huff_msb(0, 7);
-        bw.finish()
+        deflate_fixed_huffman_for_crate(data)
     }
 
     #[test]
@@ -1645,6 +1819,51 @@ mod tests {
         assert!(!dir.join("README.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_zip_entry_bytes_matches_case_insensitively_and_validates_crc_and_max_bytes() {
+        let exe_bytes = b"MZ-AETHER-GPUI-RELEASE-BINARY-0123456789".repeat(64);
+        let exe_deflated = deflate_fixed_huffman(&exe_bytes);
+        let readme_bytes = b"# AetherPlayer v0.5.0\n";
+
+        let zip = build_test_zip(&[
+            ("nested/README.md", 0, readme_bytes, readme_bytes),
+            ("release/Aether-GPUI.EXE", 8, &exe_bytes, &exe_deflated),
+        ]);
+
+        // Case-insensitive basename extraction (Deflate)
+        let extracted =
+            extract_zip_entry_bytes(&zip, "aether-gpui.exe", 1024 * 1024).expect("extract exe");
+        assert_eq!(extracted, exe_bytes);
+
+        // Stored entry extraction
+        let readme =
+            extract_zip_entry_bytes(&zip, "readme.md", 1024).expect("extract stored readme");
+        assert_eq!(readme, readme_bytes);
+
+        // Missing entry rejected
+        assert!(extract_zip_entry_bytes(&zip, "missing.exe", 1024).is_err());
+
+        // Strict max_bytes limit enforced
+        assert!(extract_zip_entry_bytes(&zip, "aether-gpui.exe", exe_bytes.len() - 1).is_err());
+
+        // Corrupted CRC32 rejected
+        let mut bad_crc_zip = zip.clone();
+        // Flip a bit in the Central Directory entry's CRC32 for the second entry
+        let cd_marker = b"PK\x01\x02";
+        let mut hits = Vec::new();
+        for i in 0..bad_crc_zip.len().saturating_sub(4) {
+            if &bad_crc_zip[i..i + 4] == cd_marker {
+                hits.push(i);
+            }
+        }
+        assert_eq!(hits.len(), 2);
+        bad_crc_zip[hits[1] + 16] ^= 0xFF;
+        assert!(
+            extract_zip_entry_bytes(&bad_crc_zip, "aether-gpui.exe", 1024 * 1024).is_err(),
+            "corrupted CRC32 must be rejected"
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::api::stremio::{
     metahub_background_url, metahub_logo_url, EpisodeInfo, MetaDetail,
 };
 use crate::app::{AetherApp, OpenDropdown, Route};
-use crate::core::library::WatchStatus;
+use crate::core::library::{LibraryEntry, WatchStatus};
 use crate::core::stream_ranker::{
     RankedStream, Resolution, SpeedTier, StreamFilter, StreamMetadata,
 };
@@ -33,21 +33,25 @@ enum EpisodeWatchState {
 fn episode_watch_state(
     ep_season: u32,
     ep_episode: u32,
-    last_watched_ep: Option<(u32, u32)>,
-    resume_ratio: f32,
+    entry: Option<&LibraryEntry>,
 ) -> EpisodeWatchState {
-    let Some((ls, le)) = last_watched_ep else {
+    let Some(entry) = entry else {
         return EpisodeWatchState::Unwatched;
     };
-    if ep_season == ls && ep_episode == le {
-        EpisodeWatchState::Current {
-            progress_ratio: resume_ratio.clamp(0.0, 1.0),
-        }
-    } else if ep_season < ls || (ep_season == ls && ep_episode < le) {
-        EpisodeWatchState::Watched
-    } else {
-        EpisodeWatchState::Unwatched
+    if entry.is_episode_watched(ep_season, ep_episode) {
+        return EpisodeWatchState::Watched;
     }
+    if let (Some(ls), Some(le)) = (entry.last_season, entry.last_episode_num) {
+        if ep_season == ls && ep_episode == le {
+            let ratio = entry.progress_ratio().clamp(0.0, 1.0);
+            if ratio > 0.0 || entry.resume_position_sec > 0.0 {
+                return EpisodeWatchState::Current {
+                    progress_ratio: ratio,
+                };
+            }
+        }
+    }
+    EpisodeWatchState::Unwatched
 }
 
 const SECONDARY_STREAM_FILTERS_ALL: &[StreamFilter] = &[
@@ -1655,9 +1659,22 @@ fn render_episodes_section(
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
     let season_eps = meta.episodes_for_season(app.selected_season);
+    let selected_season = app.selected_season;
+    let season_ep_nums: Vec<u32> = season_eps
+        .iter()
+        .filter(|e| e.episode > 0)
+        .map(|e| e.episode)
+        .collect();
+    let can_toggle_season = selected_season > 0 && !season_ep_nums.is_empty();
+    let season_all_watched = can_toggle_season
+        && app
+            .library
+            .is_season_all_watched(&meta.id, selected_season, &season_ep_nums);
     let lib_entry = app.library.get(&meta.id);
-    let last_watched_ep = lib_entry.and_then(|e| e.last_season.zip(e.last_episode_num));
-    let resume_ratio = lib_entry.map(|e| e.progress_ratio()).unwrap_or(0.0);
+    let control_hover = t.bg_control_hover;
+    let border_strong = t.border_strong;
+    let text_primary = t.text_primary;
+    let ok_hover_bg = t.status_ok.alpha(0.22);
 
     let fallback_art_url = meta
         .background
@@ -1680,10 +1697,10 @@ fn render_episodes_section(
         for ep in chunk {
             row = row.child(render_episode_card(
                 app,
+                meta,
                 ep,
                 fallback_art_url.as_deref(),
-                last_watched_ep,
-                resume_ratio,
+                lib_entry,
                 still_h,
                 t,
                 cx,
@@ -1702,7 +1719,7 @@ fn render_episodes_section(
         .flex()
         .flex_col()
         .gap(t.s(18.0))
-        // Header: "Bölümler" + inline borderless Season Strip left, "{n} bölüm" right
+        // Header: "Bölümler" + inline borderless Season Strip left, ghost season-watched pill + "{n} bölüm" right
         .child(
             div()
                 .w_full()
@@ -1768,9 +1785,73 @@ fn render_episodes_section(
                     div()
                         .flex_shrink_0()
                         .pb(px(4.0))
-                        .text_size(t.s(12.0))
-                        .text_color(t.text_muted)
-                        .child(format!("{} bölüm", season_eps.len())),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(10.0))
+                        .when(can_toggle_season, |row| {
+                            row.child(
+                                div()
+                                    .id("detail-season-watched-toggle")
+                                    .h(t.s(28.0))
+                                    .px(t.s(11.0))
+                                    .rounded(t.pill_radius())
+                                    .bg(if season_all_watched {
+                                        t.status_ok.alpha(0.14)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .border_1()
+                                    .border_color(if season_all_watched {
+                                        t.status_ok.alpha(0.38)
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(t.s(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if season_all_watched {
+                                        t.status_ok
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        if season_all_watched {
+                                            s.bg(ok_hover_bg)
+                                        } else {
+                                            s.bg(control_hover)
+                                                .border_color(border_strong)
+                                                .text_color(text_primary)
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_season_watched(selected_season, cx);
+                                    }))
+                                    .child(icon_check(
+                                        t.s(11.5),
+                                        if season_all_watched {
+                                            t.status_ok
+                                        } else {
+                                            t.text_muted
+                                        },
+                                    ))
+                                    .child(if season_all_watched {
+                                        "Sezon İşaretini Kaldır"
+                                    } else {
+                                        "Sezonu İzlendi İşaretle"
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(t.s(12.0))
+                                .text_color(t.text_muted)
+                                .child(format!("{} bölüm", season_eps.len())),
+                        ),
                 ),
         )
         // Responsive 3-col / 4-col borderless 16:9 widescreen grid (zero cramped nested scrollbox!)
@@ -1786,15 +1867,16 @@ fn render_episodes_section(
         .into_any_element()
 }
 
-/// Borderless 16:9 widescreen episode card with real still, bottom scrim, `Kaynaklar` micro-button,
-/// flush 3px progress rail on current episode, and editorial decoded title + date + Turkish overview.
+/// Borderless 16:9 widescreen episode card with real still, top-left watched toggle, bottom scrim,
+/// `Kaynaklar` micro-button, flush 3px progress rail on current episode, and editorial decoded title
+/// + date + Turkish overview.
 #[allow(clippy::too_many_arguments)]
 fn render_episode_card(
     app: &AetherApp,
+    meta: &MetaDetail,
     ep: &EpisodeInfo,
     fallback_art_url: Option<&str>,
-    last_watched_ep: Option<(u32, u32)>,
-    resume_ratio: f32,
+    lib_entry: Option<&LibraryEntry>,
     still_h: Pixels,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
@@ -1802,11 +1884,19 @@ fn render_episode_card(
     let ep_s = ep.season;
     let ep_e = ep.episode;
     let selected = app.selected_episode == Some((ep_s, ep_e));
-    let watch_state = episode_watch_state(ep_s, ep_e, last_watched_ep, resume_ratio);
+    let watch_state = episode_watch_state(ep_s, ep_e, lib_entry);
+    let is_watched = watch_state == EpisodeWatchState::Watched;
     let current_progress = match watch_state {
         EpisodeWatchState::Current { progress_ratio } => Some(progress_ratio.max(0.05)),
         _ => None,
     };
+
+    let detail_id = meta.id.clone();
+    let media_type = meta.media_type.clone();
+    let show_title = meta.name.clone();
+    let show_poster = meta.poster.clone();
+    let ok_border = t.status_ok.alpha(0.75);
+    let ok_hover_border = t.status_ok;
 
     let decoded_ep_title = decode_html_entities(ep.title.trim());
     let ep_heading = if decoded_ep_title.is_empty() {
@@ -1905,6 +1995,67 @@ fn render_episode_card(
                             linear_color_stop(rgba(0x000000b8), 1.0),
                         )),
                 )
+                // Top-left 26×26 circular per-episode watched toggle (1-click mark watched without playback)
+                .when(ep_s > 0 && ep_e > 0, |still| {
+                    still.child(
+                        div()
+                            .id(SharedString::from(format!("ep-watch-{ep_s}-{ep_e}")))
+                            .absolute()
+                            .top(t.s(8.0))
+                            .left(t.s(8.0))
+                            .w(t.s(26.0))
+                            .h(t.s(26.0))
+                            .rounded_full()
+                            .bg(if is_watched {
+                                rgba(0x0b261cd9)
+                            } else {
+                                rgba(0x09090ca8)
+                            })
+                            .border_1()
+                            .border_color(if is_watched {
+                                ok_border
+                            } else {
+                                rgba(0xffffff28)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if is_watched {
+                                    s.bg(rgba(0x103828eb)).border_color(ok_hover_border)
+                                } else {
+                                    s.bg(rgba(0x161822eb)).border_color(rgba(0xffffff5c))
+                                }
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_episode_watched(
+                                    &detail_id,
+                                    &media_type,
+                                    &show_title,
+                                    show_poster.clone(),
+                                    ep_s,
+                                    ep_e,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_check(
+                                t.s(11.5),
+                                if is_watched {
+                                    t.status_ok
+                                } else {
+                                    rgba(0xf5f5f766)
+                                },
+                            )),
+                    )
+                })
                 // Top-right frosted `Kaynaklar` micro-button (1-click stream picker for this ep)
                 .child(
                     div()
@@ -3372,9 +3523,49 @@ mod tests {
         format_stream_tech_headline, speed_tier_dot_color, EpisodeWatchState,
     };
     use crate::core::config::{ThemeId, UiScale};
+    use crate::core::library::{episode_key, LibraryEntry};
     use crate::core::stream_ranker::{Resolution, SourceType, SpeedTier, StreamMetadata};
     use crate::core::translate::decode_html_entities;
     use crate::ui::theme::ThemeTokens;
+    use chrono::Utc;
+
+    fn sample_series_entry() -> LibraryEntry {
+        LibraryEntry {
+            id: "tt0903747".to_string(),
+            media_type: "series".to_string(),
+            title: "Breaking Bad".to_string(),
+            poster: None,
+            background: None,
+            year: Some("2008".to_string()),
+            imdb_rating: Some("9.5".to_string()),
+            genres: Vec::new(),
+            runtime_min: None,
+            status: None,
+            favorite: false,
+            rating: None,
+            collections: Vec::new(),
+            last_episode: Some("S2 E4".to_string()),
+            last_season: Some(2),
+            last_episode_num: Some(4),
+            resume_position_sec: 1260.0,
+            duration_sec: 3000.0,
+            updated_at: Utc::now(),
+            in_stremio_library: false,
+            stremio_temp: false,
+            added_at: Utc::now(),
+            last_watched_at: None,
+            times_watched: 0,
+            flagged_watched: false,
+            time_watched_ms: 0,
+            overall_time_watched_ms: 0,
+            stremio_watched_bitfield: None,
+            stremio_video_id: None,
+            stremio_poster_shape: None,
+            stremio_no_notif: false,
+            synced_from_stremio: false,
+            watched_episodes: std::collections::HashSet::new(),
+        }
+    }
 
     #[test]
     fn clean_synopsis_removes_cinemeta_mid_word_cut() {
@@ -3385,19 +3576,73 @@ mod tests {
     }
 
     #[test]
-    fn episode_watch_state_classifies_current_earlier_and_upcoming() {
-        let last = Some((2, 4));
+    fn episode_watch_state_checks_watched_episodes_and_legacy_fallback_preserving_progress() {
+        // Legacy entry without explicit watched_episodes
+        let legacy = sample_series_entry();
         assert_eq!(
-            episode_watch_state(2, 4, last, 0.42),
+            episode_watch_state(2, 4, Some(&legacy)),
             EpisodeWatchState::Current {
                 progress_ratio: 0.42
             }
         );
-        assert_eq!(episode_watch_state(1, 8, last, 0.42), EpisodeWatchState::Watched);
-        assert_eq!(episode_watch_state(2, 3, last, 0.42), EpisodeWatchState::Watched);
-        assert_eq!(episode_watch_state(2, 5, last, 0.42), EpisodeWatchState::Unwatched);
-        assert_eq!(episode_watch_state(3, 1, last, 0.42), EpisodeWatchState::Unwatched);
-        assert_eq!(episode_watch_state(1, 1, None, 0.0), EpisodeWatchState::Unwatched);
+        assert_eq!(
+            episode_watch_state(1, 8, Some(&legacy)),
+            EpisodeWatchState::Watched
+        );
+        assert_eq!(
+            episode_watch_state(2, 3, Some(&legacy)),
+            EpisodeWatchState::Watched
+        );
+        assert_eq!(
+            episode_watch_state(2, 5, Some(&legacy)),
+            EpisodeWatchState::Unwatched
+        );
+        assert_eq!(
+            episode_watch_state(3, 1, Some(&legacy)),
+            EpisodeWatchState::Unwatched
+        );
+        assert_eq!(
+            episode_watch_state(1, 1, None),
+            EpisodeWatchState::Unwatched
+        );
+
+        // Explicit watched_episodes takes precedence while preserving in-progress current episode
+        let mut explicit = sample_series_entry();
+        explicit.watched_episodes.insert(episode_key(1, 1));
+        explicit.watched_episodes.insert(episode_key(2, 6));
+        assert_eq!(
+            episode_watch_state(1, 1, Some(&explicit)),
+            EpisodeWatchState::Watched
+        );
+        assert_eq!(
+            episode_watch_state(2, 6, Some(&explicit)),
+            EpisodeWatchState::Watched
+        );
+        assert_eq!(
+            episode_watch_state(2, 3, Some(&explicit)),
+            EpisodeWatchState::Unwatched
+        );
+        assert_eq!(
+            episode_watch_state(2, 4, Some(&explicit)),
+            EpisodeWatchState::Current {
+                progress_ratio: 0.42
+            }
+        );
+
+        // Explicitly marking the current in-progress episode as watched flips it to Watched
+        explicit.watched_episodes.insert(episode_key(2, 4));
+        assert_eq!(
+            episode_watch_state(2, 4, Some(&explicit)),
+            EpisodeWatchState::Watched
+        );
+
+        // Zeroed resume after unmarking current episode resolves cleanly to Unwatched
+        let mut unmarked = sample_series_entry();
+        unmarked.resume_position_sec = 0.0;
+        assert_eq!(
+            episode_watch_state(2, 4, Some(&unmarked)),
+            EpisodeWatchState::Unwatched
+        );
     }
 
     #[test]

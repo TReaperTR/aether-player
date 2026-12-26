@@ -3,48 +3,197 @@ use gpui::{
     ScrollEvent, SharedString,
 };
 
-use crate::api::stremio::{extract_url_host, AddonHealthStatus};
+use crate::api::stremio::{
+    extract_url_host, AddonCatalogCategory, AddonCatalogEntry, AddonCatalogTab, AddonHealthStatus,
+    InstalledAddon,
+};
 use crate::app::{ActiveInput, AetherApp, SettingsTab};
 use crate::core::config::{
     AiSubtitleProvider, AiSubtitleTone, HoverDelayMode, LocalAiModelPreset, PreferredLang,
     StreamProfile, SubtitleStylePreset, ThemeId, UiScale,
 };
-use crate::core::updater::{UpdateCheckOutcome, APP_VERSION};
+use crate::core::updater::{
+    UpdateCheckOutcome, UpdateProgress, APP_VERSION, GITHUB_RELEASES_URL,
+};
 use crate::ui::image_cache::DEFAULT_MAX_IMAGES;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    format_relative_time_tr, icon_check, icon_plus, render_pro_text_input, render_text_tab,
-    ProTextInputSpec,
+    format_relative_time_tr, icon_check, icon_plus, icon_search_glass, render_pro_text_input,
+    render_text_tab, truncate_words, ProTextInputSpec,
 };
 
 // ============================================================================
-// EKLENTİLER (ADDONS + HEALTH SCANNER + STREMIO LOGIN)
+// EKLENTİLER (1:1 STREMIO ADDONS HUB + HEALTH SCANNER + STREMIO LOGIN)
 // ============================================================================
+
+const MAX_CATALOG_ROWS_DISPLAYED: usize = 120;
+
+fn addons_tab_slug(tab: AddonCatalogTab) -> &'static str {
+    match tab {
+        AddonCatalogTab::Installed => "installed",
+        AddonCatalogTab::Community => "community",
+        AddonCatalogTab::Official => "official",
+    }
+}
+
+fn addons_category_slug(cat: AddonCatalogCategory) -> &'static str {
+    match cat {
+        AddonCatalogCategory::All => "all",
+        AddonCatalogCategory::Featured => "featured",
+        AddonCatalogCategory::Streams => "streams",
+        AddonCatalogCategory::Catalogs => "catalogs",
+        AddonCatalogCategory::Subtitles => "subtitles",
+        AddonCatalogCategory::Movies => "movies",
+        AddonCatalogCategory::Series => "series",
+        AddonCatalogCategory::Anime => "anime",
+    }
+}
+
+fn addon_monogram(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let initials: String = if words.len() >= 2 {
+        let mut s = String::new();
+        if let Some(c1) = words[0].chars().next() {
+            s.push(c1);
+        }
+        if let Some(c2) = words[1].chars().next() {
+            s.push(c2);
+        }
+        s
+    } else if let Some(first) = words.first() {
+        first.chars().take(2).collect()
+    } else {
+        "AD".to_string()
+    };
+    let upper: String = initials.chars().flat_map(|c| c.to_uppercase()).collect();
+    if upper.is_empty() {
+        "AD".to_string()
+    } else {
+        upper.chars().take(2).collect()
+    }
+}
+
+fn is_raster_logo_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    !path_only.to_ascii_lowercase().ends_with(".svg")
+}
+
+fn render_addon_monogram_box(monogram: String, t: &ThemeTokens) -> AnyElement {
+    div()
+        .size_full()
+        .bg(t.bg_surface)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(t.s(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_secondary)
+        .child(monogram)
+        .into_any_element()
+}
+
+fn render_addon_logo(name: &str, logo_url: Option<&str>, t: &ThemeTokens) -> AnyElement {
+    let sz = t.s(36.0);
+    let monogram = addon_monogram(name);
+    let raster_url = logo_url
+        .map(str::trim)
+        .filter(|u| is_raster_logo_url(u))
+        .map(str::to_string);
+
+    let container = div()
+        .flex_shrink_0()
+        .w(sz)
+        .h(sz)
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(t.bg_surface)
+        .border_1()
+        .border_color(t.border_hairline);
+
+    if let Some(url) = raster_url {
+        let load_mono = monogram.clone();
+        let fallback_mono = monogram;
+        let tok = *t;
+        container
+            .child(
+                img(url)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .with_loading(move || render_addon_monogram_box(load_mono.clone(), &tok))
+                    .with_fallback(move || render_addon_monogram_box(fallback_mono.clone(), &tok)),
+            )
+            .into_any_element()
+    } else {
+        container
+            .child(render_addon_monogram_box(monogram, t))
+            .into_any_element()
+    }
+}
+
+fn addon_entry_micro_tags(resources: &[String], types: &[String]) -> Vec<&'static str> {
+    let mut tags: Vec<&'static str> = Vec::new();
+    let mut push_unique = |label: &'static str| {
+        if !tags.contains(&label) {
+            tags.push(label);
+        }
+    };
+    for r in resources {
+        if r.eq_ignore_ascii_case("stream") {
+            push_unique("Akış");
+        } else if r.eq_ignore_ascii_case("subtitles") {
+            push_unique("Altyazı");
+        } else if r.eq_ignore_ascii_case("catalog") {
+            push_unique("Katalog");
+        }
+    }
+    for ty in types {
+        if ty.eq_ignore_ascii_case("movie") {
+            push_unique("Film");
+        } else if ty.eq_ignore_ascii_case("series") {
+            push_unique("Dizi");
+        } else if ty.eq_ignore_ascii_case("anime") {
+            push_unique("Anime");
+        }
+    }
+    tags
+}
+
+fn find_installed_addon_url(entry: &AddonCatalogEntry, installed: &[InstalledAddon]) -> String {
+    let norm_entry = entry
+        .transport_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let id_low = entry.id.trim().to_ascii_lowercase();
+    installed
+        .iter()
+        .find(|a| {
+            a.transport_url
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                == norm_entry
+                || (!id_low.is_empty() && a.id.trim().eq_ignore_ascii_case(&id_low))
+        })
+        .map(|a| a.transport_url.clone())
+        .unwrap_or_else(|| entry.transport_url.clone())
+}
 
 pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let hover_control = t.bg_control_hover;
     let hover_border = t.border_strong;
-    let hover_row = rgba(0xffffff06);
-    let hover_surface = t.bg_surface_hover;
-    let status_err = t.status_err;
 
     let total_addons = app.session.addons.len();
     let enabled_addons = app.session.addons.iter().filter(|a| a.enabled).count();
-    let ok_count = app
-        .health_results
-        .iter()
-        .filter(|r| r.status == AddonHealthStatus::Healthy)
-        .count();
-    let slow_count = app
-        .health_results
-        .iter()
-        .filter(|r| r.status == AddonHealthStatus::Slow)
-        .count();
-    let err_count = app
-        .health_results
-        .iter()
-        .filter(|r| r.status == AddonHealthStatus::Error)
-        .count();
+    let community_count = app.addons_catalog_bundle.community.len();
+    let official_count = app.addons_catalog_bundle.official.len();
 
     let server_summary = if app.server_starting {
         "Başlatılıyor...".to_string()
@@ -61,22 +210,8 @@ pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
     };
     let server_online = app.server_health.as_ref().map(|h| h.online).unwrap_or(false);
 
-    let visible_addons: Vec<(usize, &crate::api::stremio::InstalledAddon)> = app
-        .session
-        .addons
-        .iter()
-        .enumerate()
-        .filter(|(_, addon)| {
-            if !app.health_only_errors {
-                return true;
-            }
-            app.health_results
-                .iter()
-                .find(|r| r.transport_url.eq_ignore_ascii_case(&addon.transport_url))
-                .map(|h| h.status == AddonHealthStatus::Error)
-                .unwrap_or(false)
-        })
-        .collect();
+    let show_starter_pack = app.addons_tab == AddonCatalogTab::Community
+        || (app.addons_tab == AddonCatalogTab::Installed && total_addons < 5);
 
     div()
         .flex_1()
@@ -85,86 +220,163 @@ pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
         .flex()
         .flex_col()
         .overflow_hidden()
-        // 1. Fixed Minimal Header Bar (22px Bold matching Takvim & Ayarlar)
+        // 1. Fixed Minimal Header Bar + 3-Tab Switcher (Yüklü / Topluluk / Resmi)
         .child(
             div()
                 .flex_shrink_0()
                 .w_full()
                 .px(t.s(28.0))
                 .pt(t.s(20.0))
-                .pb(t.s(14.0))
                 .border_b_1()
                 .border_color(t.border_hairline)
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(t.s(16.0))
+                .flex_col()
+                .gap(t.s(12.0))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .flex_row()
-                        .items_baseline()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
                         .gap(t.s(12.0))
-                        .min_w_0()
                         .child(
                             div()
-                                .text_size(t.s(22.0))
-                                .line_height(t.s(26.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.text_primary)
-                                .child("Eklentiler"),
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(t.s(12.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(t.s(22.0))
+                                        .line_height(t.s(26.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text_primary)
+                                        .child("Eklentiler"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_muted)
+                                        .truncate()
+                                        .child(format!("{enabled_addons} / {total_addons} aktif")),
+                                ),
                         )
+                        // Right utility cluster: Dizini Yenile + Streaming Server
                         .child(
                             div()
-                                .text_size(t.s(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_muted)
-                                .truncate()
-                                .child(format!("{enabled_addons} / {total_addons} aktif")),
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .child(
+                                    div()
+                                        .id("addons-refresh-catalog")
+                                        .h(t.s(30.0))
+                                        .px(t.s(11.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.bg_control)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if app.addons_catalog_loading {
+                                            t.text_muted
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(hover_control).border_color(hover_border)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_addon_catalog(true, cx);
+                                        }))
+                                        .child(if app.addons_catalog_loading {
+                                            "Yenileniyor..."
+                                        } else {
+                                            "Dizini Yenile"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("addons-refresh-server")
+                                        .h(t.s(30.0))
+                                        .px(t.s(11.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.bg_control)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(hover_control).border_color(hover_border)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ensure_streaming_server_ready_interactive(cx);
+                                        }))
+                                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                                            if server_online {
+                                                t.status_ok
+                                            } else if app.server_starting {
+                                                t.status_warn
+                                            } else {
+                                                t.text_muted
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .child(format!("Streaming Server: {server_summary}")),
+                                        ),
+                                ),
                         ),
                 )
-                // Quiet monochrome Streaming Server status control
+                // 3-Tab Borderless Switcher: Yüklü | Topluluk | Resmi
                 .child(
                     div()
-                        .id("addons-refresh-server")
-                        .flex_shrink_0()
-                        .h(t.s(30.0))
-                        .px(t.s(11.0))
-                        .rounded(px(8.0))
-                        .bg(t.bg_control)
-                        .border_1()
-                        .border_color(t.border_hairline)
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(7.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_control).border_color(hover_border))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ensure_streaming_server_ready_interactive(cx);
-                        }))
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
-                            if server_online {
-                                t.status_ok
-                            } else if app.server_starting {
-                                t.status_warn
-                            } else {
-                                t.text_muted
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(t.s(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_secondary)
-                                .child(format!("Streaming Server: {server_summary}")),
-                        ),
+                        .gap(t.s(22.0))
+                        .children(AddonCatalogTab::ALL.iter().map(|&tab| {
+                            let active = app.addons_tab == tab;
+                            let count = match tab {
+                                AddonCatalogTab::Installed => total_addons,
+                                AddonCatalogTab::Community => community_count,
+                                AddonCatalogTab::Official => official_count,
+                            };
+                            render_text_tab(
+                                format!("addons-tab-{}", addons_tab_slug(tab)),
+                                tab.label(),
+                                Some(count),
+                                active,
+                                t,
+                                move |this, _, _, cx| {
+                                    this.set_addons_tab(tab, cx);
+                                },
+                                cx,
+                            )
+                        })),
                 ),
         )
-        // 2. Slim 52px Stremio Account Hairline Bar (ZERO duplicated password form!)
+        // 2. Slim Stremio Account Hairline Bar (100% optional — works standalone without Stremio!)
         .child(render_addons_stremio_account_bar(app, t, cx))
-        // 3. Smooth-scrolling body: 44px Custom Addon Bar + Quiet Health Bar + Flat Hairline Addon List
+        // 3. Smooth-scrolling body: Custom Manifest URL + Starter Pack Card + Active Tab Content
         .child(
             div()
                 .id("addons-scroll-root")
@@ -192,425 +404,1252 @@ pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                         .flex()
                         .flex_col()
                         .gap(t.s(14.0))
-                        // Slim 44px Single-Row "Özel Eklenti Ekle" Bar
+                        // Slim Single-Row "Özel Eklenti Ekle" Bar
                         .child(render_addons_custom_url_bar(app, t, cx))
-                        // Quiet Monochrome Health Summary & Filter Toolbar (ZERO oval pill soup!)
+                        // 1-Click "Hızlı Başlangıç Paketi" Card
+                        .when(show_starter_pack, |col| {
+                            col.child(render_starter_pack_card(app, t, cx))
+                        })
+                        // Active Tab Section
+                        .child(match app.addons_tab {
+                            AddonCatalogTab::Installed => {
+                                render_addons_installed_section(app, t, cx)
+                            }
+                            AddonCatalogTab::Community | AddonCatalogTab::Official => {
+                                render_addons_catalog_section(app, t, cx)
+                            }
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 1-Click Starter Pack Card equipping brand-new / non-Stremio users with 8 verified free addons.
+fn render_starter_pack_card(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let cta_hover = t.cta_bg_hover;
+    let hover_control = t.bg_control_hover;
+    let starter_entries: Vec<&AddonCatalogEntry> = app
+        .addons_catalog_bundle
+        .featured
+        .iter()
+        .filter(|e| e.starter_pack)
+        .collect();
+    let starter_total = starter_entries.len().max(8);
+    let starter_installed = starter_entries
+        .iter()
+        .filter(|e| e.is_installed_in(&app.session.addons))
+        .count();
+    let all_installed = !starter_entries.is_empty() && starter_installed >= starter_entries.len();
+    let installing = app.starter_pack_installing;
+
+    div()
+        .id("addons-starter-pack-card")
+        .w_full()
+        .p(t.s(16.0))
+        .rounded(t.panel_radius())
+        .bg(t.bg_elevated)
+        .border_1()
+        .border_color(t.border_subtle)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(t.s(14.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(t.s(280.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(8.0))
                         .child(
                             div()
-                                .w_full()
-                                .min_h(t.s(44.0))
-                                .py(t.s(8.0))
-                                .border_b_1()
-                                .border_color(t.border_hairline)
+                                .flex_shrink_0()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(if all_installed { t.status_ok } else { t.accent }),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child("Hızlı Başlangıç Paketi"),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if all_installed {
+                                    t.status_ok_bg
+                                } else {
+                                    rgba(0xffffff0e)
+                                })
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if all_installed {
+                                    t.status_ok
+                                } else {
+                                    t.text_secondary
+                                })
+                                .child(format!("{starter_installed}/{starter_total} kurulu")),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .text_color(t.text_muted)
+                                .child("Ücretsiz · Hesap Gerektirmez"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(t.s(12.0))
+                        .line_height(t.s(17.0))
+                        .text_color(t.text_secondary)
+                        .child("Tek tıkla 8 doğrulanmış ücretsiz eklentiyi kurun: Torrentio, Comet, MediaFusion, TMDB, Streaming Catalogs, Anime Kitsu, OpenSubtitles v3 ve Cinemeta."),
+                ),
+        )
+        .child(
+            div()
+                .id("addons-install-starter-pack")
+                .flex_shrink_0()
+                .h(t.s(34.0))
+                .px(t.s(16.0))
+                .rounded(t.pill_radius())
+                .bg(if installing {
+                    t.bg_control
+                } else if all_installed {
+                    t.bg_surface
+                } else {
+                    t.cta_bg
+                })
+                .border_1()
+                .border_color(if installing {
+                    t.border_hairline
+                } else if all_installed {
+                    t.border_subtle
+                } else {
+                    t.cta_bg
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .text_size(t.s(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if installing {
+                    t.text_muted
+                } else if all_installed {
+                    t.text_primary
+                } else {
+                    t.cta_text
+                })
+                .when(!installing, |btn| {
+                    btn.cursor_pointer().hover(move |s| {
+                        if all_installed {
+                            s.bg(hover_control)
+                        } else {
+                            s.bg(cta_hover)
+                        }
+                    })
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.starter_pack_installing {
+                        this.install_starter_addon_pack(cx);
+                    }
+                }))
+                .when(all_installed && !installing, |btn| {
+                    btn.child(icon_check(t.s(11.0), t.status_ok))
+                })
+                .child(if installing {
+                    "Başlangıç Paketi Kuruluyor..."
+                } else if all_installed {
+                    "Tüm Paket Kurulu (Yenile)"
+                } else {
+                    "Hızlı Başlangıç Paketini Kur"
+                }),
+        )
+        .into_any_element()
+}
+
+/// Tab 1 (`Yüklü`): Health scanner toolbar + upgraded flat hairline rows with 36x36 logos and Yapılandır action.
+fn render_addons_installed_section(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+    let hover_row = rgba(0xffffff06);
+    let hover_surface = t.bg_surface_hover;
+    let text_primary = t.text_primary;
+    let status_err = t.status_err;
+
+    let ok_count = app
+        .health_results
+        .iter()
+        .filter(|r| r.status == AddonHealthStatus::Healthy)
+        .count();
+    let slow_count = app
+        .health_results
+        .iter()
+        .filter(|r| r.status == AddonHealthStatus::Slow)
+        .count();
+    let err_count = app
+        .health_results
+        .iter()
+        .filter(|r| r.status == AddonHealthStatus::Error)
+        .count();
+
+    let visible_addons: Vec<(usize, &InstalledAddon)> = app
+        .session
+        .addons
+        .iter()
+        .enumerate()
+        .filter(|(_, addon)| {
+            if !app.health_only_errors {
+                return true;
+            }
+            app.health_results
+                .iter()
+                .find(|r| r.transport_url.eq_ignore_ascii_case(&addon.transport_url))
+                .map(|h| h.status == AddonHealthStatus::Error)
+                .unwrap_or(false)
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(t.s(12.0))
+        // Quiet Monochrome Health Summary & Filter Toolbar
+        .child(
+            div()
+                .w_full()
+                .min_h(t.s(44.0))
+                .py(t.s(8.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(14.0))
+                        .child(
+                            div()
+                                .id("addons-run-health-scan")
+                                .h(t.s(30.0))
+                                .px(t.s(13.0))
+                                .rounded(px(8.0))
+                                .bg(t.bg_control)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if app.health_scanning {
+                                    t.text_muted
+                                } else {
+                                    t.text_primary
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_addon_health_scan(cx);
+                                }))
+                                .child(if app.health_scanning {
+                                    "Taranıyor..."
+                                } else {
+                                    "Sağlık Taraması"
+                                }),
+                        )
+                        .child(
+                            div()
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
                                 .items_center()
-                                .justify_between()
-                                .gap(t.s(12.0))
+                                .gap(t.s(10.0))
+                                .child(render_health_dot_counter(
+                                    "Sağlıklı",
+                                    ok_count,
+                                    t.status_ok,
+                                    t,
+                                ))
                                 .child(
                                     div()
+                                        .text_size(t.s(12.0))
+                                        .text_color(t.text_muted)
+                                        .child("·"),
+                                )
+                                .child(render_health_dot_counter(
+                                    "Yavaş",
+                                    slow_count,
+                                    t.status_warn,
+                                    t,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.0))
+                                        .text_color(t.text_muted)
+                                        .child("·"),
+                                )
+                                .child(render_health_dot_counter(
+                                    "Hatalı",
+                                    err_count,
+                                    t.status_err,
+                                    t,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("addons-filter-errors")
+                        .h(t.s(30.0))
+                        .px(t.s(11.0))
+                        .rounded(px(8.0))
+                        .bg(if app.health_only_errors {
+                            rgba(0xffffff14)
+                        } else {
+                            t.bg_control
+                        })
+                        .border_1()
+                        .border_color(if app.health_only_errors {
+                            t.border_strong
+                        } else {
+                            t.border_hairline
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(t.s(12.0))
+                        .font_weight(if app.health_only_errors {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if app.health_only_errors {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.health_only_errors = !this.health_only_errors;
+                            cx.notify();
+                        }))
+                        .when(app.health_only_errors, |btn| {
+                            btn.child(icon_check(t.s(11.0), t.cta_bg))
+                        })
+                        .child("Sadece Hatalılar"),
+                ),
+        )
+        // Clean Hairline-Divided Flat Installed Addon Rows
+        .child(if visible_addons.is_empty() {
+            div()
+                .w_full()
+                .py(t.s(44.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(t.s(10.0))
+                .child(
+                    div()
+                        .text_size(t.s(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(if app.health_only_errors {
+                            "Hatalı eklenti bulunamadı"
+                        } else {
+                            "Kurulu eklenti yok"
+                        }),
+                )
+                .child(if app.health_only_errors {
+                    div()
+                        .id("addons-clear-error-filter")
+                        .h(t.s(30.0))
+                        .px(t.s(12.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_control)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .items_center()
+                        .text_size(t.s(12.0))
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_control))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.health_only_errors = false;
+                            cx.notify();
+                        }))
+                        .child("Tüm Eklentileri Göster")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("addons-browse-community-empty")
+                        .h(t.s(32.0))
+                        .px(t.s(14.0))
+                        .rounded(t.pill_radius())
+                        .bg(t.bg_control)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_addons_tab(AddonCatalogTab::Community, cx);
+                        }))
+                        .child("Topluluk Eklentilerine Göz At")
+                        .into_any_element()
+                })
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(visible_addons.into_iter().map(|(idx, addon)| {
+                    let health = app
+                        .health_results
+                        .iter()
+                        .find(|r| r.transport_url.eq_ignore_ascii_case(&addon.transport_url));
+                    let url_toggle = addon.transport_url.clone();
+                    let url_remove = addon.transport_url.clone();
+                    let cfg_url = addon.configure_url();
+                    let host = extract_url_host(&addon.transport_url);
+                    let enabled = addon.enabled;
+                    let is_debrid = addon.is_debrid_addon();
+                    let has_debrid = app.config.has_debrid;
+                    let can_remove = !addon.is_cinemeta();
+
+                    let dot_color = match health.map(|h| h.status) {
+                        Some(AddonHealthStatus::Healthy) => t.status_ok,
+                        Some(AddonHealthStatus::Slow) => t.status_warn,
+                        Some(AddonHealthStatus::Error) => t.status_err,
+                        None => {
+                            if enabled {
+                                rgba(0xffffff38)
+                            } else {
+                                rgba(0xffffff18)
+                            }
+                        }
+                    };
+
+                    let mut summary_parts: Vec<String> = Vec::new();
+                    if !addon.version.is_empty() {
+                        summary_parts.push(format!("v{}", addon.version));
+                    }
+                    if addon.official {
+                        summary_parts.push("Resmi".to_string());
+                    }
+                    if is_debrid {
+                        summary_parts.push(if has_debrid {
+                            "Debrid".to_string()
+                        } else {
+                            "Debrid (Pasif)".to_string()
+                        });
+                    }
+                    if !host.is_empty() {
+                        summary_parts.push(host);
+                    }
+                    if !addon.resources.is_empty() {
+                        summary_parts.push(addon.resources.join(", "));
+                    }
+                    if let Some(h) = health {
+                        match h.status {
+                            AddonHealthStatus::Healthy => {
+                                summary_parts.push(format!("{} ms", h.latency_ms));
+                            }
+                            AddonHealthStatus::Slow => {
+                                summary_parts.push(format!("{} ms · Yavaş", h.latency_ms));
+                            }
+                            AddonHealthStatus::Error => {
+                                summary_parts.push(format!("Hatalı ({})", h.reason_tr));
+                            }
+                        }
+                    }
+                    let summary_line = summary_parts.join(" · ");
+                    let error_diag = health
+                        .filter(|h| h.status == AddonHealthStatus::Error)
+                        .map(|h| h.diagnostic.clone())
+                        .filter(|d| !d.is_empty());
+
+                    div()
+                        .id(SharedString::from(format!("addon-row-{idx}")))
+                        .w_full()
+                        .px(t.s(8.0))
+                        .py(t.s(12.0))
+                        .border_b_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(14.0))
+                        .hover(move |s| s.bg(hover_row))
+                        // Left: 36x36 logo + crisp 6px health dot + Name + single-line summary
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(12.0))
+                                .child(render_addon_logo(
+                                    &addon.name,
+                                    addon.logo.as_deref(),
+                                    t,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(t.s(14.0))
+                                        .flex_col()
+                                        .gap(px(2.5))
                                         .child(
                                             div()
-                                                .id("addons-run-health-scan")
-                                                .h(t.s(30.0))
-                                                .px(t.s(13.0))
-                                                .rounded(px(8.0))
-                                                .bg(t.bg_control)
-                                                .border_1()
-                                                .border_color(t.border_subtle)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(t.s(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if app.health_scanning {
-                                                    t.text_muted
-                                                } else {
+                                                .text_size(t.s(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if enabled {
                                                     t.text_primary
-                                                })
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(hover_control).border_color(hover_border)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.run_addon_health_scan(cx);
-                                                }))
-                                                .child(if app.health_scanning {
-                                                    "Taranıyor..."
                                                 } else {
-                                                    "Sağlık Taraması"
-                                                }),
+                                                    t.text_muted
+                                                })
+                                                .truncate()
+                                                .child(addon.name.clone()),
                                         )
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(t.s(10.0))
-                                                .child(render_health_dot_counter(
-                                                    "Sağlıklı",
-                                                    ok_count,
-                                                    t.status_ok,
-                                                    t,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(12.0))
-                                                        .text_color(t.text_muted)
-                                                        .child("·"),
-                                                )
-                                                .child(render_health_dot_counter(
-                                                    "Yavaş",
-                                                    slow_count,
-                                                    t.status_warn,
-                                                    t,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(12.0))
-                                                        .text_color(t.text_muted)
-                                                        .child("·"),
-                                                )
-                                                .child(render_health_dot_counter(
-                                                    "Hatalı",
-                                                    err_count,
-                                                    t.status_err,
-                                                    t,
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("addons-filter-errors")
-                                        .h(t.s(30.0))
-                                        .px(t.s(11.0))
-                                        .rounded(px(8.0))
-                                        .bg(if app.health_only_errors {
-                                            rgba(0xffffff14)
-                                        } else {
-                                            t.bg_control
-                                        })
-                                        .border_1()
-                                        .border_color(if app.health_only_errors {
-                                            t.border_strong
-                                        } else {
-                                            t.border_hairline
-                                        })
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(t.s(12.0))
-                                        .font_weight(if app.health_only_errors {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if app.health_only_errors {
-                                            t.text_primary
-                                        } else {
-                                            t.text_secondary
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(hover_control).border_color(hover_border)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.health_only_errors = !this.health_only_errors;
-                                            cx.notify();
-                                        }))
-                                        .when(app.health_only_errors, |btn| {
-                                            btn.child(icon_check(t.s(11.0), t.cta_bg))
-                                        })
-                                        .child("Sadece Hatalılar"),
+                                                .text_size(t.s(11.5))
+                                                .text_color(t.text_muted)
+                                                .truncate()
+                                                .child(summary_line),
+                                        )
+                                        .when_some(error_diag, |col, diag| {
+                                            col.child(
+                                                div()
+                                                    .text_size(t.s(11.0))
+                                                    .text_color(t.status_err)
+                                                    .truncate()
+                                                    .child(diag),
+                                            )
+                                        }),
                                 ),
                         )
-                        // Clean Hairline-Divided Flat Addon Rows
-                        .child(if visible_addons.is_empty() {
+                        // Right: optional Yapılandır + quiet toggle switch + Kaldır slot
+                        .child(
                             div()
-                                .w_full()
-                                .py(t.s(44.0))
+                                .flex_shrink_0()
                                 .flex()
-                                .flex_col()
+                                .flex_row()
                                 .items_center()
-                                .gap(t.s(8.0))
-                                .child(
-                                    div()
-                                        .text_size(t.s(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text_primary)
-                                        .child(if app.health_only_errors {
-                                            "Hatalı eklenti bulunamadı"
-                                        } else {
-                                            "Kurulu eklenti yok"
-                                        }),
-                                )
-                                .when(app.health_only_errors, |col| {
-                                    col.child(
+                                .gap(t.s(10.0))
+                                .when_some(cfg_url, |row, url| {
+                                    row.child(
                                         div()
-                                            .id("addons-clear-error-filter")
-                                            .h(t.s(30.0))
-                                            .px(t.s(12.0))
-                                            .rounded(px(8.0))
+                                            .id(SharedString::from(format!(
+                                                "addon-installed-cfg-{idx}"
+                                            )))
+                                            .h(t.s(26.0))
+                                            .px(t.s(10.0))
+                                            .rounded(px(6.0))
                                             .bg(t.bg_control)
                                             .border_1()
                                             .border_color(t.border_hairline)
                                             .flex()
                                             .items_center()
-                                            .text_size(t.s(12.0))
+                                            .justify_center()
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.text_secondary)
                                             .cursor_pointer()
-                                            .hover(move |s| s.bg(hover_control))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.health_only_errors = false;
-                                                cx.notify();
+                                            .hover(move |s| {
+                                                s.bg(hover_control)
+                                                    .border_color(hover_border)
+                                                    .text_color(text_primary)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_addon_configure_page(url.clone(), cx);
                                             }))
-                                            .child("Tüm Eklentileri Göster"),
+                                            .child("Yapılandır"),
                                     )
                                 })
-                                .into_any_element()
-                        } else {
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .children(visible_addons.into_iter().map(|(idx, addon)| {
-                                    let health = app.health_results.iter().find(|r| {
-                                        r.transport_url.eq_ignore_ascii_case(&addon.transport_url)
-                                    });
-                                    let url_toggle = addon.transport_url.clone();
-                                    let url_remove = addon.transport_url.clone();
-                                    let host = extract_url_host(&addon.transport_url);
-                                    let enabled = addon.enabled;
-                                    let is_debrid = addon.is_debrid_addon();
-                                    let has_debrid = app.config.has_debrid;
-
-                                    let dot_color = match health.map(|h| h.status) {
-                                        Some(AddonHealthStatus::Healthy) => t.status_ok,
-                                        Some(AddonHealthStatus::Slow) => t.status_warn,
-                                        Some(AddonHealthStatus::Error) => t.status_err,
-                                        None => {
-                                            if enabled {
-                                                rgba(0xffffff38)
-                                            } else {
-                                                rgba(0xffffff18)
-                                            }
-                                        }
-                                    };
-
-                                    let mut summary_parts: Vec<String> = Vec::new();
-                                    if !addon.version.is_empty() {
-                                        summary_parts.push(format!("v{}", addon.version));
-                                    }
-                                    if addon.official {
-                                        summary_parts.push("Resmi".to_string());
-                                    }
-                                    if is_debrid {
-                                        summary_parts.push(if has_debrid {
-                                            "Debrid".to_string()
-                                        } else {
-                                            "Debrid (Pasif)".to_string()
-                                        });
-                                    }
-                                    if !host.is_empty() {
-                                        summary_parts.push(host);
-                                    }
-                                    if !addon.resources.is_empty() {
-                                        summary_parts.push(addon.resources.join(", "));
-                                    }
-                                    if let Some(h) = health {
-                                        match h.status {
-                                            AddonHealthStatus::Healthy => {
-                                                summary_parts.push(format!("{} ms", h.latency_ms));
-                                            }
-                                            AddonHealthStatus::Slow => {
-                                                summary_parts
-                                                    .push(format!("{} ms · Yavaş", h.latency_ms));
-                                            }
-                                            AddonHealthStatus::Error => {
-                                                summary_parts.push(format!(
-                                                    "Hatalı ({})",
-                                                    h.reason_tr
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    let summary_line = summary_parts.join(" · ");
-                                    let error_diag = health
-                                        .filter(|h| h.status == AddonHealthStatus::Error)
-                                        .map(|h| h.diagnostic.clone())
-                                        .filter(|d| !d.is_empty());
-
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("addon-row-{idx}")))
-                                        .w_full()
-                                        .px(t.s(8.0))
-                                        .py(t.s(12.0))
-                                        .border_b_1()
-                                        .border_color(t.border_hairline)
+                                        .id(SharedString::from(format!("addon-toggle-{idx}")))
+                                        .w(px(36.0))
+                                        .h(px(20.0))
+                                        .p(px(2.0))
+                                        .rounded_full()
+                                        .bg(if enabled {
+                                            t.cta_bg
+                                        } else {
+                                            rgba(0xffffff1a)
+                                        })
+                                        .border_1()
+                                        .border_color(if enabled {
+                                            t.cta_bg
+                                        } else {
+                                            t.border_subtle
+                                        })
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(t.s(16.0))
-                                        .hover(move |s| s.bg(hover_row))
-                                        // Left: crisp 6px health dot + Addon Name + single-line muted summary
+                                        .justify_end()
+                                        .when(!enabled, |sw| sw.justify_start())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_addon_enabled(url_toggle.clone(), cx);
+                                        }))
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(t.s(12.0))
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(dot_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(2.5))
-                                                        .child(
-                                                            div()
-                                                                .text_size(t.s(13.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(if enabled {
-                                                                    t.text_primary
-                                                                } else {
-                                                                    t.text_muted
-                                                                })
-                                                                .truncate()
-                                                                .child(addon.name.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(t.s(11.5))
-                                                                .text_color(t.text_muted)
-                                                                .truncate()
-                                                                .child(summary_line),
-                                                        )
-                                                        .when_some(error_diag, |col, diag| {
-                                                            col.child(
-                                                                div()
-                                                                    .text_size(t.s(11.0))
-                                                                    .text_color(t.status_err)
-                                                                    .truncate()
-                                                                    .child(diag),
-                                                            )
-                                                        }),
-                                                ),
-                                        )
-                                        // Right: quiet toggle switch + aligned muted "Kaldır" slot
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(t.s(12.0))
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "addon-toggle-{idx}"
-                                                        )))
-                                                        .w(px(36.0))
-                                                        .h(px(20.0))
-                                                        .p(px(2.0))
-                                                        .rounded_full()
-                                                        .bg(if enabled {
-                                                            t.cta_bg
-                                                        } else {
-                                                            rgba(0xffffff1a)
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if enabled {
-                                                            t.cta_bg
-                                                        } else {
-                                                            t.border_subtle
-                                                        })
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_end()
-                                                        .when(!enabled, |sw| sw.justify_start())
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.toggle_addon_enabled(
-                                                                    url_toggle.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .w(px(14.0))
-                                                                .h(px(14.0))
-                                                                .rounded_full()
-                                                                .bg(if enabled {
-                                                                    t.cta_text
-                                                                } else {
-                                                                    t.text_muted
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(t.s(54.0))
-                                                        .flex()
-                                                        .justify_end()
-                                                        .when(!addon.official, |slot| {
-                                                            slot.child(
-                                                                div()
-                                                                    .id(SharedString::from(
-                                                                        format!("addon-del-{idx}"),
-                                                                    ))
-                                                                    .h(t.s(26.0))
-                                                                    .px(t.s(8.0))
-                                                                    .rounded(px(6.0))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .text_size(t.s(11.5))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(t.text_muted)
-                                                                    .cursor_pointer()
-                                                                    .hover(move |s| {
-                                                                        s.bg(hover_surface)
-                                                                            .text_color(status_err)
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.remove_addon(
-                                                                                url_remove.clone(),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                                    .child("Kaldır"),
-                                                            )
-                                                        }),
-                                                ),
-                                        )
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded_full()
+                                                .bg(if enabled {
+                                                    t.cta_text
+                                                } else {
+                                                    t.text_muted
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(t.s(54.0))
+                                        .flex()
+                                        .justify_end()
+                                        .when(can_remove, |slot| {
+                                            slot.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "addon-del-{idx}"
+                                                    )))
+                                                    .h(t.s(26.0))
+                                                    .px(t.s(8.0))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(t.s(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_muted)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| {
+                                                        s.bg(hover_surface).text_color(status_err)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.uninstall_addon_by_url(
+                                                            url_remove.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Kaldır"),
+                                            )
+                                        }),
+                                ),
+                        )
+                }))
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+/// Tabs 2 & 3 (`Topluluk` & `Resmi`): Live search + wrapping category strip + 1:1 Stremio catalog rows.
+fn render_addons_catalog_section(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+    let search_focused = app.active_input == ActiveInput::AddonsCatalogSearch;
+
+    let source_entries: &[AddonCatalogEntry] = match app.addons_tab {
+        AddonCatalogTab::Official => &app.addons_catalog_bundle.official,
+        AddonCatalogTab::Community | AddonCatalogTab::Installed => {
+            &app.addons_catalog_bundle.community
+        }
+    };
+
+    let filtered: Vec<&AddonCatalogEntry> = source_entries
+        .iter()
+        .filter(|entry| {
+            entry.matches_category(app.addons_category)
+                && entry.matches_query(&app.addons_catalog_search)
+        })
+        .collect();
+    let total_matched = filtered.len();
+    let capped_count = total_matched.min(MAX_CATALOG_ROWS_DISPLAYED);
+    let has_more = total_matched > capped_count;
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(t.s(12.0))
+        // Live Search Bar + Category Filter Pills Strip
+        .child(
+            div()
+                .w_full()
+                .pb(t.s(12.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(t.s(10.0))
+                // Search row + live result counter
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            render_pro_text_input(
+                                ProTextInputSpec::new(
+                                    "addons-catalog-search-input",
+                                    ActiveInput::AddonsCatalogSearch,
+                                    &app.addons_catalog_search,
+                                    "Eklenti ara (Torrentio, altyazı, anime, katalog...)",
+                                    app,
+                                    t,
+                                )
+                                .height(t.s(36.0))
+                                .radius(px(9.0))
+                                .font_size(t.s(12.5))
+                                .px_pad(t.s(12.0))
+                                .bg(t.bg_control)
+                                .bg_focused(t.bg_elevated)
+                                .border(t.border_hairline)
+                                .leading_icon(icon_search_glass(
+                                    t.s(13.0),
+                                    if search_focused {
+                                        t.text_primary
+                                    } else {
+                                        t.text_muted
+                                    },
+                                ))
+                                .show_clear_button(true),
+                                t,
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w(t.s(240.0))
+                            .max_w(t.s(460.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .when(app.addons_catalog_loading, |row| {
+                                    row.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(t.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.5))
+                                            .text_color(t.text_muted)
+                                            .child("Dizin güncelleniyor..."),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_muted)
+                                        .child(format!("{total_matched} eklenti")),
+                                ),
+                        ),
+                )
+                // Wrapping Category Pills Strip
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(6.0))
+                        .children(AddonCatalogCategory::ALL.iter().map(|&cat| {
+                            let active = app.addons_category == cat;
+                            div()
+                                .id(SharedString::from(format!(
+                                    "addons-cat-{}",
+                                    addons_category_slug(cat)
+                                )))
+                                .h(t.s(28.0))
+                                .px(t.s(12.0))
+                                .rounded(t.pill_radius())
+                                .bg(if active { t.cta_bg } else { t.bg_control })
+                                .border_1()
+                                .border_color(if active {
+                                    t.cta_bg
+                                } else {
+                                    t.border_hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(11.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    t.cta_text
+                                } else {
+                                    t.text_secondary
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    if active {
+                                        s
+                                    } else {
+                                        s.bg(hover_control).border_color(hover_border)
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_addons_category(cat, cx);
                                 }))
-                                .into_any_element()
+                                .child(cat.label())
+                        })),
+                ),
+        )
+        // Hairline Catalog Rows or Empty State
+        .child(if filtered.is_empty() {
+            div()
+                .w_full()
+                .py(t.s(44.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(t.s(10.0))
+                .child(
+                    div()
+                        .text_size(t.s(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child("Filtreye uygun eklenti bulunamadı"),
+                )
+                .child(
+                    div()
+                        .id("addons-catalog-reset-filters")
+                        .h(t.s(30.0))
+                        .px(t.s(13.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_control)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.addons_catalog_search.clear();
+                            this.set_addons_category(AddonCatalogCategory::All, cx);
+                        }))
+                        .child("Filtreleri Sıfırla"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(
+                    filtered
+                        .into_iter()
+                        .take(capped_count)
+                        .enumerate()
+                        .map(|(idx, entry)| render_catalog_addon_row(idx, entry, app, t, cx)),
+                )
+                .when(has_more, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .py(t.s(14.0))
+                            .flex()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .text_color(t.text_muted)
+                            .child(format!(
+                                "İlk {capped_count} / {total_matched} eklenti gösteriliyor — daraltmak için kategori veya arama kullanın."
+                            )),
+                    )
+                })
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+fn render_catalog_addon_row(
+    idx: usize,
+    entry: &AddonCatalogEntry,
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_row = rgba(0xffffff06);
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+    let hover_surface = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
+    let text_primary = t.text_primary;
+    let status_err = t.status_err;
+
+    let installed = entry.is_installed_in(&app.session.addons);
+    let url_key = entry.transport_url.trim().to_ascii_lowercase();
+    let installing = app.addons_installing_urls.contains(&url_key);
+    let cfg_url = entry.configure_url();
+    let install_url = entry.transport_url.clone();
+    let uninstall_url = if installed {
+        find_installed_addon_url(entry, &app.session.addons)
+    } else {
+        entry.transport_url.clone()
+    };
+    let can_remove = !entry.id.eq_ignore_ascii_case("com.linvo.cinemeta");
+    let desc_clean = truncate_words(entry.description.trim(), 180);
+    let micro_tags = addon_entry_micro_tags(&entry.resources, &entry.types);
+    let is_recommended = entry.featured || entry.starter_pack;
+    let is_configurable = entry.configurable || entry.configuration_required;
+
+    div()
+        .id(SharedString::from(format!("catalog-addon-row-{idx}")))
+        .w_full()
+        .px(t.s(8.0))
+        .py(t.s(13.0))
+        .border_b_1()
+        .border_color(t.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(t.s(14.0))
+        .hover(move |s| s.bg(hover_row))
+        // Left: 36x36 logo + Name/Version/Pills + 1-2 line Description + Micro-tags
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(t.s(12.0))
+                .child(render_addon_logo(&entry.name, entry.logo.as_deref(), t))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        // Title + version + subtle badges
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(t.s(6.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(entry.name.clone()),
+                                )
+                                .when(!entry.version.trim().is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .text_color(t.text_muted)
+                                            .child(format!("v{}", entry.version.trim())),
+                                    )
+                                })
+                                .when(entry.official, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(t.status_info_bg)
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.status_info)
+                                            .child("Resmi"),
+                                    )
+                                })
+                                .when(is_recommended, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0xffffff0f))
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .child("Önerilen"),
+                                    )
+                                })
+                                .when(is_configurable, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(t.bg_control)
+                                            .border_1()
+                                            .border_color(t.border_hairline)
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_muted)
+                                            .child("Yapılandırılabilir"),
+                                    )
+                                }),
+                        )
+                        // 1-2 line truncated description
+                        .when(!desc_clean.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(t.s(12.0))
+                                    .line_height(t.s(16.5))
+                                    .text_color(t.text_secondary)
+                                    .line_clamp(2)
+                                    .child(desc_clean),
+                            )
+                        })
+                        // Resource & type micro-tags
+                        .when(!micro_tags.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .pt(px(1.0))
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .children(micro_tags.into_iter().map(|tag| {
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0xffffff08))
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_muted)
+                                            .child(tag)
+                                    })),
+                            )
                         }),
                 ),
         )
+        // Right Action Cluster
+        .child(if installed {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .h(t.s(28.0))
+                        .px(t.s(10.0))
+                        .rounded(t.pill_radius())
+                        .bg(t.status_ok_bg)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(icon_check(t.s(10.5), t.status_ok))
+                        .child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.status_ok)
+                                .child("Kurulu"),
+                        ),
+                )
+                .when_some(cfg_url, |row, url| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("catalog-cfg-inst-{idx}")))
+                            .h(t.s(28.0))
+                            .px(t.s(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(hover_control)
+                                    .border_color(hover_border)
+                                    .text_color(text_primary)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_addon_configure_page(url.clone(), cx);
+                            }))
+                            .child("Yapılandır"),
+                    )
+                })
+                .when(can_remove, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("catalog-uninstall-{idx}")))
+                            .h(t.s(28.0))
+                            .px(t.s(9.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_surface).text_color(status_err))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.uninstall_addon_by_url(uninstall_url.clone(), cx);
+                            }))
+                            .child("Kaldır"),
+                    )
+                })
+                .into_any_element()
+        } else {
+            let show_pre_configure = entry.configuration_required;
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(8.0))
+                .when_some(
+                    cfg_url.filter(|_| show_pre_configure),
+                    |row, url| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("catalog-cfg-pre-{idx}")))
+                                .h(t.s(30.0))
+                                .px(t.s(11.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.bg_control)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_addon_configure_page(url.clone(), cx);
+                                }))
+                                .child("Yapılandır"),
+                        )
+                    },
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("catalog-install-{idx}")))
+                        .h(t.s(30.0))
+                        .px(t.s(15.0))
+                        .rounded(t.pill_radius())
+                        .bg(if installing { t.bg_control } else { t.cta_bg })
+                        .border_1()
+                        .border_color(if installing {
+                            t.border_hairline
+                        } else {
+                            t.cta_bg
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if installing {
+                            t.text_muted
+                        } else {
+                            t.cta_text
+                        })
+                        .when(!installing, |btn| {
+                            btn.cursor_pointer().hover(move |s| s.bg(cta_hover))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this
+                                .addons_installing_urls
+                                .contains(&install_url.trim().to_ascii_lowercase())
+                            {
+                                this.install_catalog_addon(install_url.clone(), cx);
+                            }
+                        }))
+                        .child(if installing { "Kuruluyor..." } else { "Kur" }),
+                )
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -642,15 +1681,17 @@ fn render_addons_stremio_account_bar(
         return div()
             .flex_shrink_0()
             .w_full()
-            .h(t.s(52.0))
+            .min_h(t.s(50.0))
             .px(t.s(28.0))
+            .py(t.s(8.0))
             .border_b_1()
             .border_color(t.border_hairline)
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(t.s(14.0))
+            .gap(t.s(12.0))
             .child(
                 div()
                     .flex_1()
@@ -754,16 +1795,18 @@ fn render_addons_stremio_account_bar(
         return div()
             .flex_shrink_0()
             .w_full()
-            .h(t.s(52.0))
+            .min_h(t.s(50.0))
             .px(t.s(28.0))
+            .py(t.s(8.0))
             .bg(rgba(0xffffff06))
             .border_b_1()
             .border_color(t.border_hairline)
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(t.s(14.0))
+            .gap(t.s(12.0))
             .child(
                 div()
                     .flex()
@@ -870,20 +1913,22 @@ fn render_addons_stremio_account_bar(
     div()
         .flex_shrink_0()
         .w_full()
-        .h(t.s(52.0))
+        .min_h(t.s(50.0))
         .px(t.s(28.0))
+        .py(t.s(8.0))
         .bg(rgba(0xffffff05))
         .border_b_1()
         .border_color(t.border_hairline)
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(t.s(16.0))
+        .gap(t.s(12.0))
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(t.s(240.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -904,7 +1949,7 @@ fn render_addons_stremio_account_bar(
                         .truncate()
                         .child(match guest_status_hint {
                             Some(msg) => format!("· {msg}"),
-                            None => "· Eklentilerini ve bulut kütüphaneni eşitle".to_string(),
+                            None => "· Hesapsız tüm eklentileri kurabilir veya hesabınla eşitleyebilirsin".to_string(),
                         }),
                 ),
         )
@@ -1059,9 +2104,10 @@ fn render_addons_custom_url_bar(
 
     div()
         .w_full()
-        .h(t.s(44.0))
+        .min_h(t.s(44.0))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(t.s(12.0))
         .child(
@@ -1072,7 +2118,7 @@ fn render_addons_custom_url_bar(
                 .text_color(t.text_secondary)
                 .child("Özel Eklenti Ekle"),
         )
-        .child(input_bar)
+        .child(input_bar.min_w(t.s(260.0)))
         .into_any_element()
 }
 
@@ -1938,12 +2984,26 @@ fn render_settings_playback_gpu_tab(
                 .child(render_toggle_row(
                     "tog-autoload-sub",
                     "Otomatik Altyazı Eşleştirme",
-                    "OpenSubtitles v3 ve TheSubtitleDB üzerinden en uyumlu sürümü otomatik yükler",
+                    "OpenSubtitles v3, TheSubtitleDB, YIFYSubtitles ve Gestdown üzerinden en uyumlu sürümü otomatik yükler",
                     app.config.auto_load_sub,
                     true,
                     t,
                     cx.listener(|this, _, _, cx| {
                         this.update_config(|c| c.auto_load_sub = !c.auto_load_sub, cx);
+                    }),
+                ))
+                .child(render_toggle_row(
+                    "tog-auto-play-next-ep",
+                    "Otomatik Sonraki Bölüm (10 sn Geri Sayım)",
+                    "Dizi bölümü biterken 10 saniyelik geri sayım ile sıradaki bölümü otomatik başlatır",
+                    app.config.auto_play_next_episode,
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_config(
+                            |c| c.auto_play_next_episode = !c.auto_play_next_episode,
+                            cx,
+                        );
                     }),
                 ))
                 .child(render_toggle_row(
@@ -2022,6 +3082,25 @@ fn render_settings_playback_gpu_tab(
                             cx,
                         );
                     }),
+                ))
+                .child(render_toggle_row(
+                    "tog-auto-skip-recap",
+                    "Özeti Otomatik Atla",
+                    "Bölüm başındaki önceki bölüm özeti (Recap) tespit edildiğinde otomatik olarak atlar",
+                    app.config.auto_skip_recap,
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_config(
+                            |c| {
+                                c.auto_skip_recap = !c.auto_skip_recap;
+                                if c.auto_skip_recap {
+                                    c.skip_intro_enabled = true;
+                                }
+                            },
+                            cx,
+                        );
+                    }),
                 )),
         )
         .into_any_element()
@@ -2045,6 +3124,9 @@ fn render_settings_ai_subtitles_tab(
                 .bg(t.bg_elevated)
                 .border_1()
                 .border_color(t.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
                 .child(render_toggle_row(
                     "tog-autotranslate",
                     "Türkçe Eksikse AI Canlı Çeviri (EN -> TR)",
@@ -2058,6 +3140,20 @@ fn render_settings_ai_subtitles_tab(
                             cx,
                         );
                     }),
+                ))
+                .child(render_toggle_row(
+                    "tog-ai-strip-sdh",
+                    "SDH / İşitme Engelli Etiketlerini Temizle",
+                    "Çeviri öncesi [müzik], (iç çeker) ve konuşmacı etiketlerini temizleyerek hızı ve doğallığı artırır",
+                    app.config.ai_sub.strip_sdh,
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_config(
+                            |c| c.ai_sub.strip_sdh = !c.ai_sub.strip_sdh,
+                            cx,
+                        );
+                    }),
                 )),
         )
         // Primary Zero-Config Free AI Card + Collapsible Optional Model & API Key Card
@@ -2066,30 +3162,79 @@ fn render_settings_ai_subtitles_tab(
         .into_any_element()
 }
 
+fn format_settings_update_progress(progress: Option<&UpdateProgress>) -> (String, f32, String) {
+    let Some(p) = progress else {
+        return (
+            "Güncelleme hazırlanıyor...".to_string(),
+            0.04,
+            "Başlatılıyor...".to_string(),
+        );
+    };
+    let phase = p.phase_text();
+    let dl = p.downloaded();
+    let total = p.total();
+    let fill = if total > 0 {
+        p.fraction().clamp(0.03, 1.0)
+    } else {
+        0.18
+    };
+    let stats = if total > 0 {
+        let pct = p.percent();
+        let dl_mb = dl as f64 / (1024.0 * 1024.0);
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        format!("{pct}% · {dl_mb:.1} / {total_mb:.1} MB")
+    } else if dl > 0 {
+        let dl_mb = dl as f64 / (1024.0 * 1024.0);
+        format!("{dl_mb:.1} MB")
+    } else {
+        "Başlatılıyor...".to_string()
+    };
+    (phase, fill, stats)
+}
+
 fn render_settings_backup_system_tab(
     app: &AetherApp,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
     let hover_bg = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
     let text_primary = t.text_primary;
     let accent = t.accent;
     let ram_summary = format_ram_cache_summary(app.ram_image_cache_len(cx));
     let disk_summary = format_disk_cache_summary(app.disk_cache_stats.as_ref());
 
     let mpv_ready = app.libmpv_available;
-    let mpv_path_label = app
-        .libmpv_path
-        .as_deref()
-        .unwrap_or("libmpv-2.dll sistem yolunda bulunamadı");
+    let mpv_path_label = if app.demo_showcase {
+        if mpv_ready {
+            "libmpv-2.dll (Sistem kurulumu · Hazır)"
+        } else {
+            "libmpv-2.dll sistem yolunda bulunamadı"
+        }
+    } else {
+        app.libmpv_path
+            .as_deref()
+            .unwrap_or("libmpv-2.dll sistem yolunda bulunamadı")
+    };
     let ffmpeg_ready = app.ffmpeg_available;
     let update_busy = app.update_check_busy;
+    let update_downloading = app.update_downloading;
+    let avail_release = app.update_available.as_ref().or_else(|| {
+        match app.update_check_outcome.as_ref() {
+            Some(UpdateCheckOutcome::UpdateAvailable(info)) => Some(info),
+            _ => None,
+        }
+    });
+    let fallback_release_url = avail_release
+        .map(|r| r.html_url.clone())
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
 
     div()
         .flex()
         .flex_col()
         .gap(t.s(20.0))
-        // 1. Sleek AetherPlayer Brand & Engine Card
+        // 1. Sleek AetherPlayer Brand, 1-Click Auto-Updater & Engine Card
         .child(
             div()
                 .p(t.s(20.0))
@@ -2104,7 +3249,7 @@ fn render_settings_backup_system_tab(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(t.s(10.0))
+                        .gap(t.s(12.0))
                         .child(
                             div()
                                 .flex()
@@ -2165,71 +3310,311 @@ fn render_settings_backup_system_tab(
                                                 ),
                                         ),
                                 )
-                                // Right-aligned quiet GitHub Releases update checker button
+                                // Right-aligned 1-Click Auto-Updater controls
                                 .child(
                                     div()
-                                        .id("settings-check-updates-btn")
-                                        .h(t.s(32.0))
-                                        .px(t.s(14.0))
-                                        .rounded(t.pill_radius())
-                                        .bg(t.bg_surface)
-                                        .border_1()
-                                        .border_color(t.border_subtle)
                                         .flex()
+                                        .flex_row()
+                                        .flex_wrap()
                                         .items_center()
-                                        .justify_center()
-                                        .text_size(t.s(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if update_busy {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
+                                        .gap(t.s(8.0))
+                                        .when(avail_release.is_some() && !update_downloading, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("settings-install-update-btn")
+                                                    .h(t.s(32.0))
+                                                    .px(t.s(15.0))
+                                                    .rounded(t.pill_radius())
+                                                    .bg(t.cta_bg)
+                                                    .text_color(t.cta_text)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(t.s(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(cta_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_in_app_update(cx);
+                                                    }))
+                                                    .child("Şimdi Güncelle"),
+                                            )
                                         })
-                                        .when(!update_busy, |btn| {
-                                            btn.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.update_check_busy {
-                                                this.check_for_app_updates(cx);
-                                            }
-                                        }))
-                                        .child(if update_busy {
-                                            "Kontrol ediliyor..."
-                                        } else {
-                                            "Güncellemeleri Kontrol Et"
-                                        }),
+                                        .child(
+                                            div()
+                                                .id("settings-check-updates-btn")
+                                                .h(t.s(32.0))
+                                                .px(t.s(14.0))
+                                                .rounded(t.pill_radius())
+                                                .bg(t.bg_surface)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(t.s(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if update_busy || update_downloading {
+                                                    t.text_muted
+                                                } else {
+                                                    t.text_primary
+                                                })
+                                                .when(!update_busy && !update_downloading, |btn| {
+                                                    btn.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if !this.update_check_busy
+                                                        && !this.update_downloading
+                                                    {
+                                                        this.check_for_app_updates(cx);
+                                                    }
+                                                }))
+                                                .child(if update_busy {
+                                                    "Denetleniyor..."
+                                                } else {
+                                                    "Güncellemeleri Denetle"
+                                                }),
+                                        ),
                                 ),
                         )
-                        // Clean inline update check outcome
-                        .when_some(app.update_check_outcome.as_ref(), |col, outcome| {
-                            col.child(match outcome {
-                                UpdateCheckOutcome::UpToDate { .. } => div()
+                        // Live 1-Click Auto-Updater Progress / Error / Status strip
+                        .when(update_downloading, |col| {
+                            let (phase_text, fill_ratio, stats_text) =
+                                format_settings_update_progress(app.update_progress.as_deref());
+                            col.child(
+                                div()
+                                    .id("settings-update-progress-box")
+                                    .p(t.s(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_surface)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(7.0))
+                                    .flex_col()
+                                    .gap(t.s(8.0))
                                     .child(
                                         div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(t.s(10.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(t.accent),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(t.s(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_primary)
+                                                            .child(phase_text),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(t.s(10.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(t.s(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_secondary)
+                                                            .child(stats_text),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-update-cancel-btn")
+                                                            .h(t.s(26.0))
+                                                            .px(t.s(11.0))
+                                                            .rounded(t.pill_radius())
+                                                            .bg(t.bg_control)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(t.s(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_primary)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_bg))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cancel_in_app_update(cx);
+                                                            }))
+                                                            .child("İptal"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(5.0))
                                             .rounded_full()
-                                            .bg(t.status_ok),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(t.s(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_secondary)
-                                            .child("Güncel"),
-                                    )
-                                    .into_any_element(),
-                                UpdateCheckOutcome::UpdateAvailable(info) => {
-                                    let dl_url = info.html_url.clone();
-                                    let label = format!(
-                                        "Yeni sürüm mevcut: {} · İndir →",
-                                        info.tag_name
-                                    );
+                                            .bg(t.bg_base)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(fill_ratio))
+                                                    .rounded_full()
+                                                    .bg(t.accent),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when_some(
+                            app.update_error.as_ref().filter(|_| !update_downloading),
+                            |col, err_msg| {
+                                let gh_url = fallback_release_url.clone();
+                                col.child(
                                     div()
+                                        .p(t.s(11.0))
+                                        .rounded(px(9.0))
+                                        .bg(t.status_err_bg)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(t.s(10.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(t.s(200.0))
+                                                .text_size(t.s(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.status_err)
+                                                .child(err_msg.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(t.s(8.0))
+                                                .child(
+                                                    div()
+                                                        .id("settings-update-retry-btn")
+                                                        .h(t.s(28.0))
+                                                        .px(t.s(12.0))
+                                                        .rounded(t.pill_radius())
+                                                        .bg(t.cta_bg)
+                                                        .text_color(t.cta_text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(t.s(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(cta_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.start_in_app_update(cx);
+                                                        }))
+                                                        .child("Tekrar Dene"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("settings-update-gh-fallback")
+                                                        .h(t.s(28.0))
+                                                        .px(t.s(11.0))
+                                                        .rounded(t.pill_radius())
+                                                        .bg(t.bg_surface)
+                                                        .border_1()
+                                                        .border_color(t.border_subtle)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(t.s(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(t.text_primary)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(hover_bg))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_release_download_url(
+                                                                    gh_url.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("GitHub'dan İndir"),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
+                        // Clean inline update check status when idle (not downloading and no error)
+                        .when(!update_downloading && app.update_error.is_none(), |col| {
+                            if let Some(info) = avail_release {
+                                let dl_url = fallback_release_url.clone();
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(t.s(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(t.text_primary)
+                                                        .child(format!(
+                                                            "Yeni sürüm hazır: v{}",
+                                                            info.version
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-update-download-link")
+                                                .text_size(t.s(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.text_color(accent).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_release_download_url(
+                                                        dl_url.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("GitHub'dan İndir"),
+                                        ),
+                                )
+                            } else if let Some(outcome) = app.update_check_outcome.as_ref() {
+                                col.child(match outcome {
+                                    UpdateCheckOutcome::UpToDate { .. } => div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -2239,33 +3624,44 @@ fn render_settings_backup_system_tab(
                                                 .w(px(6.0))
                                                 .h(px(6.0))
                                                 .rounded_full()
-                                                .bg(accent),
+                                                .bg(t.status_ok),
                                         )
                                         .child(
                                             div()
-                                                .id("settings-update-download-link")
                                                 .text_size(t.s(12.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text_primary)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.text_color(accent).underline())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_release_download_url(
-                                                        dl_url.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(label),
+                                                .text_color(t.text_secondary)
+                                                .child("Güncel"),
                                         )
-                                        .into_any_element()
-                                }
-                                UpdateCheckOutcome::Unavailable => div()
-                                    .text_size(t.s(12.0))
-                                    .text_color(t.text_muted)
-                                    .child("Şu an kontrol edilemedi")
-                                    .into_any_element(),
-                            })
-                        }),
+                                        .into_any_element(),
+                                    UpdateCheckOutcome::UpdateAvailable(_) => {
+                                        div().into_any_element()
+                                    }
+                                    UpdateCheckOutcome::Unavailable => div()
+                                        .text_size(t.s(12.0))
+                                        .text_color(t.text_muted)
+                                        .child("Şu an kontrol edilemedi")
+                                        .into_any_element(),
+                                })
+                            } else {
+                                col
+                            }
+                        })
+                        // Auto-check updates toggle
+                        .child(render_toggle_row(
+                            "tog-auto-check-updates",
+                            "Açılışta Otomatik Güncelleme Kontrolü",
+                            "Uygulama açıldığında GitHub Releases üzerinden yeni sürümleri sessizce denetler",
+                            app.config.auto_check_updates,
+                            true,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_config(
+                                    |c| c.auto_check_updates = !c.auto_check_updates,
+                                    cx,
+                                );
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -4188,9 +5584,14 @@ fn render_toggle_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_disk_cache_summary, format_ram_cache_summary, settings_tab_slug};
+    use super::{
+        addon_entry_micro_tags, addon_monogram, format_disk_cache_summary, format_ram_cache_summary,
+        format_settings_update_progress, is_raster_logo_url, settings_tab_slug,
+    };
     use crate::app::SettingsTab;
+    use crate::core::updater::UpdateProgress;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn settings_cache_summaries_format_cleanly() {
@@ -4211,5 +5612,30 @@ mod tests {
         assert_eq!(settings_tab_slug(SettingsTab::PlaybackGpu), "playback");
         assert_eq!(settings_tab_slug(SettingsTab::AiSubtitles), "ai");
         assert_eq!(settings_tab_slug(SettingsTab::BackupSystem), "backup");
+    }
+
+    #[test]
+    fn addon_logo_monogram_and_micro_tags_behave_cleanly() {
+        assert_eq!(addon_monogram("Torrentio"), "TO");
+        assert_eq!(addon_monogram("OpenSubtitles v3"), "OV");
+        assert_eq!(addon_monogram("TMDB Addon"), "TA");
+        assert!(is_raster_logo_url("https://example.com/logo.png"));
+        assert!(!is_raster_logo_url("https://example.com/logo.svg?v=2"));
+        assert!(!is_raster_logo_url("javascript:alert(1)"));
+
+        let tags = addon_entry_micro_tags(
+            &["stream".into(), "subtitles".into(), "catalog".into()],
+            &["movie".into(), "series".into(), "anime".into()],
+        );
+        assert_eq!(tags, vec!["Akış", "Altyazı", "Katalog", "Film", "Dizi", "Anime"]);
+
+        let prog = UpdateProgress::new(20 * 1024 * 1024);
+        prog.downloaded_bytes
+            .store(10 * 1024 * 1024, Ordering::Relaxed);
+        prog.set_phase("Doğrulanıyor...");
+        let (phase, fill, stats) = format_settings_update_progress(Some(&prog));
+        assert_eq!(phase, "Doğrulanıyor...");
+        assert!((fill - 0.5).abs() < 0.02);
+        assert_eq!(stats, "50% · 10.0 / 20.0 MB");
     }
 }

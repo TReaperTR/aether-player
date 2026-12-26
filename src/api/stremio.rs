@@ -17,6 +17,13 @@ use crate::core::config::app_data_dir;
 
 pub const STREMIO_API_BASE: &str = "https://api.strem.io/api";
 pub const STREMIO_LINK_API_BASE: &str = "https://link.stremio.com/api/v2";
+pub const STREMIO_OFFICIAL_ADDON_CATALOG_URL: &str =
+    "https://v3-cinemeta.strem.io/addon_catalog/all/official.json";
+pub const STREMIO_COMMUNITY_ADDON_CATALOG_URL: &str =
+    "https://v3-cinemeta.strem.io/addon_catalog/all/community.json";
+pub const STREMIO_ADDONS_COLLECTION_FALLBACK_URL: &str =
+    "https://api.strem.io/addonscollection.json";
+pub const ADDON_CATALOG_CACHE_TTL_SECS: u64 = 30 * 60;
 pub const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
 pub const CINEMETA_CATALOG_HOST: &str = "https://cinemeta-catalogs.strem.io";
 pub const CINEMETA_CATALOGS_BASE: &str = "https://cinemeta-catalogs.strem.io/top";
@@ -250,14 +257,17 @@ fn fold_search_text(s: &str) -> String {
         .collect()
 }
 
-/// Normalizes Stremio addon manifest URLs (`stremio://` -> `https://`).
+/// Normalizes Stremio addon manifest URLs (`stremio://` -> `https://`) safely for all UTF-8 inputs.
 pub fn normalize_manifest_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("stremio://") {
-        format!("https://{}", &trimmed[10..])
+    let normalized = if trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("stremio://"))
+    {
+        format!("https://{}", trimmed.get(10..).unwrap_or(""))
     } else {
         trimmed.to_string()
     };
@@ -265,6 +275,29 @@ pub fn normalize_manifest_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+fn normalized_addon_url_key(url: &str) -> String {
+    normalize_manifest_url(url)
+        .unwrap_or_else(|| url.trim().to_string())
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn addon_configure_url_from_transport(transport_url: &str) -> Option<String> {
+    let norm = normalize_manifest_url(transport_url)?;
+    let no_query = norm.split('?').next().unwrap_or(&norm);
+    let lower = no_query.to_ascii_lowercase();
+    let base = if let Some(pos) = lower.rfind("/manifest.json") {
+        no_query[..pos].trim_end_matches('/')
+    } else {
+        no_query.trim_end_matches('/')
+    };
+    if base.is_empty() {
+        None
+    } else {
+        Some(format!("{base}/configure"))
+    }
 }
 
 /// Extracts host label from a URL without panicking on malformed strings.
@@ -338,6 +371,8 @@ pub struct InstalledAddon {
     pub description: String,
     pub transport_url: String,
     #[serde(default)]
+    pub logo: Option<String>,
+    #[serde(default)]
     pub resources: Vec<String>,
     #[serde(default)]
     pub types: Vec<String>,
@@ -347,6 +382,10 @@ pub struct InstalledAddon {
     pub official: bool,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub configurable: bool,
+    #[serde(default)]
+    pub configuration_required: bool,
 }
 
 fn default_enabled() -> bool {
@@ -364,6 +403,14 @@ impl InstalledAddon {
         } else {
             no_query.trim_end_matches('/').to_string()
         }
+    }
+
+    /// Returns the addon's web configuration URL (`.../configure`) when the addon is configurable.
+    pub fn configure_url(&self) -> Option<String> {
+        if !self.configurable && !self.configuration_required {
+            return None;
+        }
+        addon_configure_url_from_transport(&self.transport_url)
     }
 
     pub fn supports_resource(&self, resource: &str) -> bool {
@@ -607,11 +654,14 @@ pub fn default_guest_addons() -> Vec<InstalledAddon> {
             version: "3.0.14".to_string(),
             description: "Official Stremio movie & series catalog and metadata".to_string(),
             transport_url: format!("{CINEMETA_BASE}/manifest.json"),
+            logo: None,
             resources: vec!["catalog".into(), "meta".into()],
             types: vec!["movie".into(), "series".into()],
             catalogs: default_cinemeta_catalogs(),
             official: true,
             enabled: true,
+            configurable: false,
+            configuration_required: false,
         },
         InstalledAddon {
             id: "org.stremio.opensubtitlesv3".to_string(),
@@ -619,11 +669,14 @@ pub fn default_guest_addons() -> Vec<InstalledAddon> {
             version: "1.0.0".to_string(),
             description: "Official OpenSubtitles v3 subtitle addon".to_string(),
             transport_url: "https://opensubtitles-v3.strem.io/manifest.json".to_string(),
+            logo: Some("https://www.strem.io/images/addons/opensubtitles-logo.png".to_string()),
             resources: vec!["subtitles".into()],
             types: vec!["movie".into(), "series".into()],
             catalogs: Vec::new(),
             official: true,
             enabled: true,
+            configurable: false,
+            configuration_required: false,
         },
         InstalledAddon {
             id: "com.stremio.torrentio.lite".to_string(),
@@ -631,13 +684,714 @@ pub fn default_guest_addons() -> Vec<InstalledAddon> {
             version: "0.0.15".to_string(),
             description: "Public Torrentio Lite stream provider (Guest Mode)".to_string(),
             transport_url: "https://torrentio.strem.fun/lite/manifest.json".to_string(),
+            logo: Some("https://torrentio.strem.fun/images/logo_v1.png".to_string()),
             resources: vec!["stream".into()],
             types: vec!["movie".into(), "series".into()],
             catalogs: Vec::new(),
             official: false,
             enabled: true,
+            configurable: true,
+            configuration_required: false,
         },
     ]
+}
+
+fn is_default_guest_addon(addon: &InstalledAddon) -> bool {
+    let url_key = normalized_addon_url_key(&addon.transport_url);
+    let id_low = addon.id.trim().to_ascii_lowercase();
+    default_guest_addons().iter().any(|def| {
+        normalized_addon_url_key(&def.transport_url) == url_key
+            || (!id_low.is_empty() && def.id.eq_ignore_ascii_case(&id_low))
+    })
+}
+
+// ============================================================================
+// 1:1 STREMIO OFFICIAL & COMMUNITY ADDONS DIRECTORY MODELS
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AddonCatalogTab {
+    #[default]
+    Installed,
+    Community,
+    Official,
+}
+
+impl AddonCatalogTab {
+    pub const ALL: &'static [AddonCatalogTab] = &[
+        AddonCatalogTab::Installed,
+        AddonCatalogTab::Community,
+        AddonCatalogTab::Official,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AddonCatalogTab::Installed => "Yüklü",
+            AddonCatalogTab::Community => "Topluluk",
+            AddonCatalogTab::Official => "Resmi",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AddonCatalogCategory {
+    #[default]
+    All,
+    Featured,
+    Streams,
+    Catalogs,
+    Subtitles,
+    Movies,
+    Series,
+    Anime,
+}
+
+impl AddonCatalogCategory {
+    pub const ALL: &'static [AddonCatalogCategory] = &[
+        AddonCatalogCategory::All,
+        AddonCatalogCategory::Featured,
+        AddonCatalogCategory::Streams,
+        AddonCatalogCategory::Catalogs,
+        AddonCatalogCategory::Subtitles,
+        AddonCatalogCategory::Movies,
+        AddonCatalogCategory::Series,
+        AddonCatalogCategory::Anime,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AddonCatalogCategory::All => "Tümü",
+            AddonCatalogCategory::Featured => "Önerilen",
+            AddonCatalogCategory::Streams => "Akış",
+            AddonCatalogCategory::Catalogs => "Katalog",
+            AddonCatalogCategory::Subtitles => "Altyazı",
+            AddonCatalogCategory::Movies => "Filmler",
+            AddonCatalogCategory::Series => "Diziler",
+            AddonCatalogCategory::Anime => "Anime",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonCatalogEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub transport_url: String,
+    #[serde(default)]
+    pub logo: Option<String>,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub types: Vec<String>,
+    #[serde(default)]
+    pub official: bool,
+    #[serde(default)]
+    pub featured: bool,
+    #[serde(default)]
+    pub starter_pack: bool,
+    #[serde(default)]
+    pub configurable: bool,
+    #[serde(default)]
+    pub configuration_required: bool,
+}
+
+impl AddonCatalogEntry {
+    pub fn has_resource(&self, resource: &str) -> bool {
+        self.resources
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(resource))
+    }
+
+    pub fn has_type(&self, media_type: &str) -> bool {
+        self.types.iter().any(|t| t.eq_ignore_ascii_case(media_type))
+    }
+
+    /// Returns the addon's web configuration URL (`.../configure`) when the addon is configurable.
+    pub fn configure_url(&self) -> Option<String> {
+        if !self.configurable && !self.configuration_required {
+            return None;
+        }
+        addon_configure_url_from_transport(&self.transport_url)
+    }
+
+    pub fn matches_category(&self, cat: AddonCatalogCategory) -> bool {
+        match cat {
+            AddonCatalogCategory::All => true,
+            AddonCatalogCategory::Featured => self.featured || self.starter_pack,
+            AddonCatalogCategory::Streams => self.has_resource("stream"),
+            AddonCatalogCategory::Catalogs => self.has_resource("catalog"),
+            AddonCatalogCategory::Subtitles => self.has_resource("subtitles"),
+            AddonCatalogCategory::Movies => self.has_type("movie"),
+            AddonCatalogCategory::Series => self.has_type("series"),
+            AddonCatalogCategory::Anime => {
+                self.has_type("anime")
+                    || fold_search_text(&self.name).contains("anime")
+                    || fold_search_text(&self.description).contains("anime")
+                    || fold_search_text(&self.id).contains("anime")
+                    || fold_search_text(&self.id).contains("kitsu")
+            }
+        }
+    }
+
+    /// Matches search text against addon name, description, id, resources, and types using
+    /// Turkish-aware case folding (`İ/I/ı`, `Ş/ş`, `Ğ/ğ`, `Ü/ü`, `Ö/ö`, `Ç/ç`).
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q_folded = fold_search_text(query.trim());
+        if q_folded.is_empty() {
+            return true;
+        }
+        let mut hay = String::with_capacity(
+            self.name.len() + self.description.len() + self.id.len() + 64,
+        );
+        hay.push_str(&self.name);
+        hay.push(' ');
+        hay.push_str(&self.description);
+        hay.push(' ');
+        hay.push_str(&self.id);
+        hay.push(' ');
+        for r in &self.resources {
+            hay.push_str(r);
+            hay.push(' ');
+            if r.eq_ignore_ascii_case("stream") {
+                hay.push_str("akis ");
+            } else if r.eq_ignore_ascii_case("subtitles") {
+                hay.push_str("altyazi ");
+            } else if r.eq_ignore_ascii_case("catalog") {
+                hay.push_str("katalog ");
+            }
+        }
+        for t in &self.types {
+            hay.push_str(t);
+            hay.push(' ');
+            if t.eq_ignore_ascii_case("movie") {
+                hay.push_str("film filmler ");
+            } else if t.eq_ignore_ascii_case("series") {
+                hay.push_str("dizi diziler ");
+            }
+        }
+        let hay_folded = fold_search_text(&hay);
+        q_folded
+            .split_whitespace()
+            .all(|tok| hay_folded.contains(tok))
+    }
+
+    /// Returns `true` when this directory entry is already present in `installed` by normalized
+    /// `transport_url` or exact manifest `id`.
+    pub fn is_installed_in(&self, installed: &[InstalledAddon]) -> bool {
+        let url_key = normalized_addon_url_key(&self.transport_url);
+        let id_low = self.id.trim().to_ascii_lowercase();
+        installed.iter().any(|a| {
+            normalized_addon_url_key(&a.transport_url) == url_key
+                || (!id_low.is_empty() && a.id.trim().eq_ignore_ascii_case(&id_low))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddonCatalogBundle {
+    pub official: Vec<AddonCatalogEntry>,
+    pub community: Vec<AddonCatalogEntry>,
+    pub featured: Vec<AddonCatalogEntry>,
+    pub fetched_at: Option<Instant>,
+}
+
+/// 15 live-verified HTTP 200 Stremio addons powering the Curated Featured & 1-Click Starter Pack
+/// (including the 8 zero-config-required starter addons).
+pub fn curated_featured_addons() -> Vec<AddonCatalogEntry> {
+    vec![
+        // --- 8 Starter Pack (zero-config-required) ---
+        AddonCatalogEntry {
+            id: "com.linvo.cinemeta".to_string(),
+            name: "Cinemeta".to_string(),
+            version: "3.0.14".to_string(),
+            description: "Resmi Stremio film ve dizi kataloğu ile zengin meta veri sağlayıcısı."
+                .to_string(),
+            transport_url: "https://v3-cinemeta.strem.io/manifest.json".to_string(),
+            logo: None,
+            resources: vec!["catalog".into(), "meta".into(), "addon_catalog".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: true,
+            featured: true,
+            starter_pack: true,
+            configurable: false,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "org.stremio.opensubtitlesv3".to_string(),
+            name: "OpenSubtitles v3".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Resmi OpenSubtitles v3 çok dilli altyazı eklentisi (Türkçe dahil)."
+                .to_string(),
+            transport_url: "https://opensubtitles-v3.strem.io/manifest.json".to_string(),
+            logo: Some("https://www.strem.io/images/addons/opensubtitles-logo.png".to_string()),
+            resources: vec!["subtitles".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: true,
+            featured: true,
+            starter_pack: true,
+            configurable: false,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "com.stremio.torrentio.addon".to_string(),
+            name: "Torrentio".to_string(),
+            version: "0.0.15".to_string(),
+            description:
+                "YTS, EZTV, 1337x, RARBG, Nyaa ve daha fazlası için en popüler ücretsiz torrent akış sağlayıcısı."
+                    .to_string(),
+            transport_url: "https://torrentio.strem.fun/manifest.json".to_string(),
+            logo: Some("https://torrentio.strem.fun/images/logo_v1.png".to_string()),
+            resources: vec!["stream".into()],
+            types: vec!["movie".into(), "series".into(), "anime".into(), "other".into()],
+            official: false,
+            featured: true,
+            starter_pack: true,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "comet.elfhosted.com".to_string(),
+            name: "Comet | ElfHosted".to_string(),
+            version: "2.0.0".to_string(),
+            description: "Stremio için yüksek hızlı torrent ve Debrid akış arama eklentisi."
+                .to_string(),
+            transport_url: "https://comet.elfhosted.com/manifest.json".to_string(),
+            logo: Some(
+                "https://raw.githubusercontent.com/g0ldyy/comet/refs/heads/main/comet/assets/icon.png"
+                    .to_string(),
+            ),
+            resources: vec!["stream".into()],
+            types: vec!["movie".into(), "series".into(), "anime".into(), "other".into()],
+            official: false,
+            featured: true,
+            starter_pack: true,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "stremio.addons.mediafusion|elfhosted".to_string(),
+            name: "MediaFusion | ElfHosted".to_string(),
+            version: "6.3.0".to_string(),
+            description:
+                "Evrensel torrent, katalog ve Debrid destekli çok yönlü Stremio akış eklentisi."
+                    .to_string(),
+            transport_url: "https://mediafusion.elfhosted.com/manifest.json".to_string(),
+            logo: Some(
+                "https://raw.githubusercontent.com/mhdzumair/MediaFusion/main/resources/images/mediafusion_logo.png"
+                    .to_string(),
+            ),
+            resources: vec!["catalog".into(), "stream".into(), "meta".into()],
+            types: vec!["movie".into(), "series".into(), "tv".into(), "events".into()],
+            official: false,
+            featured: true,
+            starter_pack: true,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "tmdb-addon".to_string(),
+            name: "TMDB Addon (ElfHosted)".to_string(),
+            version: "3.1.7".to_string(),
+            description:
+                "The Movie Database üzerinden çok dilli film/dizi katalogları ve zengin meta veriler."
+                    .to_string(),
+            transport_url: "https://tmdb.elfhosted.com/manifest.json".to_string(),
+            logo: Some("https://tmdb.elfhosted.com/logo.png".to_string()),
+            resources: vec!["catalog".into(), "meta".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: false,
+            featured: true,
+            starter_pack: true,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "pw.ers.netflix-catalog".to_string(),
+            name: "Streaming Catalogs".to_string(),
+            version: "1.1.1".to_string(),
+            description:
+                "Netflix, HBO Max, Disney+, Apple TV+ ve diğer platformlardaki trend film ve diziler."
+                    .to_string(),
+            transport_url:
+                "https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club/manifest.json"
+                    .to_string(),
+            logo: Some(
+                "https://play-lh.googleusercontent.com/TBRwjS_qfJCSj1m7zZB93FnpJM5fSpMA_wUlFDLxWAb45T9RmwBvQd5cWR5viJJOhkI"
+                    .to_string(),
+            ),
+            resources: vec!["catalog".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: false,
+            featured: true,
+            starter_pack: true,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "community.anime.kitsu".to_string(),
+            name: "Anime Kitsu".to_string(),
+            version: "0.0.10".to_string(),
+            description: "Kitsu.io tabanlı kapsamlı anime kataloğu, bölüm listeleri ve meta veri."
+                .to_string(),
+            transport_url: "https://anime-kitsu.strem.fun/manifest.json".to_string(),
+            logo: Some("https://i.imgur.com/7N6XGoO.png".to_string()),
+            resources: vec!["catalog".into(), "meta".into(), "subtitles".into()],
+            types: vec!["anime".into(), "movie".into(), "series".into()],
+            official: false,
+            featured: true,
+            starter_pack: true,
+            configurable: false,
+            configuration_required: false,
+        },
+        // --- 7 Additional Curated Featured ---
+        AddonCatalogEntry {
+            id: "com.stremio.torrentio.lite".to_string(),
+            name: "Torrentio Lite".to_string(),
+            version: "0.0.15".to_string(),
+            description: "Hafif ve hızlı genel Torrentio akış sağlayıcısı (düşük bant genişliği dostu)."
+                .to_string(),
+            transport_url: "https://torrentio.strem.fun/lite/manifest.json".to_string(),
+            logo: Some("https://torrentio.strem.fun/images/logo_v1.png".to_string()),
+            resources: vec!["stream".into()],
+            types: vec!["movie".into(), "series".into(), "anime".into(), "other".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "community.trakt-tv".to_string(),
+            name: "Trakt Tv".to_string(),
+            version: "0.2.7".to_string(),
+            description:
+                "Trakt herkese açık listeleri, kişiye özel öneriler ve izleme listesi katalogları."
+                    .to_string(),
+            transport_url: "https://2ecbbd610840-trakt.baby-beamup.club/manifest.json".to_string(),
+            logo: Some(
+                "https://2ecbbd610840-trakt.baby-beamup.club/public/logoPS.png?ver=0.2.7"
+                    .to_string(),
+            ),
+            resources: vec!["catalog".into(), "meta".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: false,
+        },
+        AddonCatalogEntry {
+            id: "community.opensubtitlesv3.pro".to_string(),
+            name: "opensubtitles PRO".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Reklamsız ve spam filtrelenmiş gelişmiş OpenSubtitles altyazı eklentisi."
+                .to_string(),
+            transport_url: "https://opensubtitlesv3-pro.dexter21767.com/manifest.json".to_string(),
+            logo: Some("https://i.imgur.com/cGc1DXB.png".to_string()),
+            resources: vec!["subtitles".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: true,
+        },
+        AddonCatalogEntry {
+            id: "community.subdl.subtitles".to_string(),
+            name: "SubDL Subtitles".to_string(),
+            version: "1.2.2".to_string(),
+            description: "SubDL.com veritabanından film, dizi ve anime altyazıları."
+                .to_string(),
+            transport_url: "https://subdl.strem.top/manifest.json".to_string(),
+            logo: Some(
+                "https://raw.githubusercontent.com/nexusdiscord/tv-logo/master/download.jpg"
+                    .to_string(),
+            ),
+            resources: vec!["subtitles".into()],
+            types: vec!["movie".into(), "series".into(), "anime".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: true,
+        },
+        AddonCatalogEntry {
+            id: "community.subsource.subtitles".to_string(),
+            name: "SubSource Subtitles".to_string(),
+            version: "1.4.2".to_string(),
+            description: "SubSource.net üzerinden geniş film, dizi ve anime altyazı arşivi."
+                .to_string(),
+            transport_url: "https://subsource.strem.top/manifest.json".to_string(),
+            logo: Some(
+                "https://raw.githubusercontent.com/nexusdiscord/tv-logo/master/ss.png".to_string(),
+            ),
+            resources: vec!["subtitles".into()],
+            types: vec!["movie".into(), "series".into(), "anime".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: true,
+        },
+        AddonCatalogEntry {
+            id: "org.community.turkcealtyaziorg".to_string(),
+            name: "TurkceAltyazi.Org".to_string(),
+            version: "1.1.1".to_string(),
+            description:
+                "TurkceAltyazi.org üzerindeki tüm Türkçe film ve dizi altyazılarını getirir."
+                    .to_string(),
+            transport_url:
+                "https://5a0d1888fa64-turkcealtyaziorg.baby-beamup.club/manifest.json".to_string(),
+            logo: Some(
+                "https://raw.githubusercontent.com/gorlev/turkcealtyaziorg-stremio-addon/master/images/logo.png"
+                    .to_string(),
+            ),
+            resources: vec!["subtitles".into()],
+            types: vec!["movie".into(), "series".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: true,
+        },
+        AddonCatalogEntry {
+            id: "com.elfhosted.stremthru.torz".to_string(),
+            name: "StremThru Torz".to_string(),
+            version: "0.106.0".to_string(),
+            description:
+                "Topluluk kaynaklı hızlı Torz akış ve Debrid entegrasyon eklentisi."
+                    .to_string(),
+            transport_url: "https://stremthru.elfhosted.com/stremio/torz/manifest.json"
+                .to_string(),
+            logo: Some("https://emojiapi.dev/api/v1/sparkles/256.png".to_string()),
+            resources: vec!["stream".into()],
+            types: vec!["movie".into(), "series".into(), "anime".into()],
+            official: false,
+            featured: true,
+            starter_pack: false,
+            configurable: true,
+            configuration_required: true,
+        },
+    ]
+}
+
+/// Parses Stremio official/community addon catalog JSON payloads:
+/// - `{"addons": [...]}` (`v3-cinemeta.strem.io/addon_catalog/all/{official,community}.json`)
+/// - Raw JSON array `[...]` (`api.strem.io/addonscollection.json` fallback mirror)
+pub fn parse_addon_catalog_json(json: &Value, default_official: bool) -> Vec<AddonCatalogEntry> {
+    let raw_items = json
+        .get("addons")
+        .and_then(|a| a.as_array())
+        .or_else(|| json.as_array());
+    let Some(items) = raw_items else {
+        return Vec::new();
+    };
+
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+
+    for item in items {
+        let Some(transport_url) = item
+            .get("transportUrl")
+            .and_then(|v| v.as_str())
+            .and_then(normalize_manifest_url)
+        else {
+            continue;
+        };
+        let url_key = normalized_addon_url_key(&transport_url);
+        if !seen_urls.insert(url_key) {
+            continue;
+        }
+
+        let manifest = item.get("manifest").unwrap_or(item);
+        let id = extract_str(manifest, "id").unwrap_or_else(|| extract_url_host(&transport_url));
+        let name = extract_decoded_str(manifest, "name")
+            .unwrap_or_else(|| extract_url_host(&transport_url));
+        let version = extract_str(manifest, "version").unwrap_or_default();
+        let description = extract_decoded_str(manifest, "description").unwrap_or_default();
+        let logo = extract_str(manifest, "logo");
+
+        let mut resources = Vec::new();
+        if let Some(Value::Array(arr)) = manifest.get("resources") {
+            for r in arr {
+                let name_opt = r
+                    .as_str()
+                    .map(str::trim)
+                    .or_else(|| r.get("name").and_then(|v| v.as_str()).map(str::trim));
+                if let Some(res_name) = name_opt.filter(|s| !s.is_empty()) {
+                    if !resources.iter().any(|x: &String| x.eq_ignore_ascii_case(res_name)) {
+                        resources.push(res_name.to_string());
+                    }
+                }
+            }
+        }
+        if manifest
+            .get("catalogs")
+            .and_then(|c| c.as_array())
+            .is_some_and(|a| !a.is_empty())
+            && !resources.iter().any(|r| r.eq_ignore_ascii_case("catalog"))
+        {
+            resources.push("catalog".to_string());
+        }
+
+        let types = extract_string_vec(manifest, "types", 16);
+        let hints = manifest.get("behaviorHints");
+        let configuration_required = hints
+            .and_then(|h| h.get("configurationRequired"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let configurable = hints
+            .and_then(|h| h.get("configurable"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || configuration_required;
+
+        let official = item
+            .get("flags")
+            .and_then(|f| f.get("official"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default_official);
+
+        out.push(AddonCatalogEntry {
+            id,
+            name,
+            version,
+            description,
+            transport_url,
+            logo,
+            resources,
+            types,
+            official,
+            featured: false,
+            starter_pack: false,
+            configurable,
+            configuration_required,
+        });
+    }
+
+    out
+}
+
+/// Merges live `official.json` and `community.json` entries with [`curated_featured_addons()`],
+/// deduplicating cleanly by normalized URL / `id` and guaranteeing `Torrentio`, `Comet`,
+/// `MediaFusion`, and `TMDB Addon (ElfHosted)` appear at the top of `community`.
+pub fn merge_addon_catalog_bundle(
+    remote_official: Vec<AddonCatalogEntry>,
+    remote_community: Vec<AddonCatalogEntry>,
+    fetched_at: Option<Instant>,
+) -> AddonCatalogBundle {
+    let curated = curated_featured_addons();
+
+    let curated_by_url: HashMap<String, &AddonCatalogEntry> = curated
+        .iter()
+        .map(|e| (normalized_addon_url_key(&e.transport_url), e))
+        .collect();
+    let curated_by_id: HashMap<String, &AddonCatalogEntry> = curated
+        .iter()
+        .map(|e| (e.id.trim().to_ascii_lowercase(), e))
+        .collect();
+
+    // 1. Official catalog: preserve remote order, enrich featured/starter flags, backfill any
+    //    missing curated official addons (handles offline fallback seamlessly).
+    let mut official = Vec::with_capacity(remote_official.len() + 2);
+    let mut seen_off_urls = HashSet::new();
+    let mut seen_off_ids = HashSet::new();
+    for mut entry in remote_official {
+        let ukey = normalized_addon_url_key(&entry.transport_url);
+        let ikey = entry.id.trim().to_ascii_lowercase();
+        if !seen_off_urls.insert(ukey.clone()) {
+            continue;
+        }
+        entry.official = true;
+        if let Some(cur) = curated_by_url.get(&ukey).or_else(|| curated_by_id.get(&ikey)) {
+            entry.featured = entry.featured || cur.featured;
+            entry.starter_pack = entry.starter_pack || cur.starter_pack;
+            if entry.logo.is_none() {
+                entry.logo = cur.logo.clone();
+            }
+        }
+        if !ikey.is_empty() {
+            seen_off_ids.insert(ikey);
+        }
+        official.push(entry);
+    }
+    for cur in curated.iter().filter(|e| e.official) {
+        let ukey = normalized_addon_url_key(&cur.transport_url);
+        let ikey = cur.id.trim().to_ascii_lowercase();
+        if !seen_off_urls.contains(&ukey) && !seen_off_ids.contains(&ikey) {
+            seen_off_urls.insert(ukey);
+            if !ikey.is_empty() {
+                seen_off_ids.insert(ikey);
+            }
+            official.push(cur.clone());
+        }
+    }
+
+    // 2. Community catalog: lead with curated non-official Featured/Starter addons (Torrentio,
+    //    Comet, MediaFusion, TMDB, Streaming Catalogs, Anime Kitsu, TurkceAltyazi.Org, etc.),
+    //    then append all remaining live community addons deduped by normalized URL & id.
+    let mut community = Vec::with_capacity(remote_community.len() + curated.len());
+    let mut seen_com_urls = HashSet::new();
+    let mut seen_com_ids = HashSet::new();
+    for cur in curated.iter().filter(|e| !e.official) {
+        let ukey = normalized_addon_url_key(&cur.transport_url);
+        let ikey = cur.id.trim().to_ascii_lowercase();
+        if seen_com_urls.insert(ukey) {
+            if !ikey.is_empty() {
+                seen_com_ids.insert(ikey);
+            }
+            community.push(cur.clone());
+        }
+    }
+    for mut entry in remote_community {
+        let ukey = normalized_addon_url_key(&entry.transport_url);
+        let ikey = entry.id.trim().to_ascii_lowercase();
+        if seen_com_urls.contains(&ukey)
+            || (!ikey.is_empty() && seen_com_ids.contains(&ikey))
+        {
+            continue;
+        }
+        seen_com_urls.insert(ukey);
+        if !ikey.is_empty() {
+            seen_com_ids.insert(ikey);
+        }
+        entry.official = false;
+        community.push(entry);
+    }
+
+    AddonCatalogBundle {
+        official,
+        community,
+        featured: curated,
+        fetched_at,
+    }
+}
+
+fn addon_catalog_bundle_cache() -> &'static RwLock<Option<AddonCatalogBundle>> {
+    static CACHE: OnceLock<RwLock<Option<AddonCatalogBundle>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Returns the cached 30-minute in-memory [`AddonCatalogBundle`] if still fresh (`0ms` RAM hit).
+pub fn cached_addon_catalog_bundle() -> Option<AddonCatalogBundle> {
+    let ttl = Duration::from_secs(ADDON_CATALOG_CACHE_TTL_SECS);
+    let guard = addon_catalog_bundle_cache().read();
+    let bundle = guard.as_ref()?;
+    let fetched = bundle.fetched_at?;
+    if fetched.elapsed() < ttl {
+        Some(bundle.clone())
+    } else {
+        None
+    }
+}
+
+/// Clears the in-memory addon directory cache (useful for force-refresh and unit tests).
+pub fn clear_addon_catalog_cache() {
+    *addon_catalog_bundle_cache().write() = None;
 }
 
 /// Persisted Stremio authentication session + installed addons (`%APPDATA%\aether-gpui\session.json`).
@@ -754,6 +1508,66 @@ impl StremioSession {
         } else {
             self.addons.push(addon);
         }
+        self.updated_at = Utc::now();
+    }
+
+    /// Merges remote Stremio Cloud addons into this session without wiping custom local/guest
+    /// addons or local enable/disable toggles:
+    /// - Preserves remote cloud ordering and manifest metadata
+    /// - Preserves local `enabled` flags for matching normalized `transport_url`
+    /// - Appends any non-default guest/local addons not already present by normalized URL or `id`
+    pub fn merge_synced_addons(&mut self, remote: Vec<InstalledAddon>) {
+        if remote.is_empty() {
+            if self.addons.is_empty() {
+                self.addons = default_guest_addons();
+            }
+            return;
+        }
+
+        let local_enabled: HashMap<String, bool> = self
+            .addons
+            .iter()
+            .map(|a| (normalized_addon_url_key(&a.transport_url), a.enabled))
+            .collect();
+
+        let mut merged = Vec::with_capacity(remote.len() + self.addons.len());
+        let mut seen_urls = HashSet::new();
+        let mut seen_ids = HashSet::new();
+
+        for mut addon in remote {
+            let url_key = normalized_addon_url_key(&addon.transport_url);
+            if !seen_urls.insert(url_key.clone()) {
+                continue;
+            }
+            if let Some(&was_enabled) = local_enabled.get(&url_key) {
+                addon.enabled = was_enabled;
+            }
+            let id_key = addon.id.trim().to_ascii_lowercase();
+            if !id_key.is_empty() {
+                seen_ids.insert(id_key);
+            }
+            merged.push(addon);
+        }
+
+        for local in std::mem::take(&mut self.addons) {
+            if is_default_guest_addon(&local) {
+                continue;
+            }
+            let url_key = normalized_addon_url_key(&local.transport_url);
+            let id_key = local.id.trim().to_ascii_lowercase();
+            if seen_urls.contains(&url_key)
+                || (!id_key.is_empty() && seen_ids.contains(&id_key))
+            {
+                continue;
+            }
+            seen_urls.insert(url_key);
+            if !id_key.is_empty() {
+                seen_ids.insert(id_key);
+            }
+            merged.push(local);
+        }
+
+        self.addons = merged;
         self.updated_at = Utc::now();
     }
 
@@ -3040,6 +3854,17 @@ pub fn parse_manifest_to_addon(manifest: &Value, transport_url: &str, official: 
     let name = extract_str(manifest, "name").unwrap_or_else(|| extract_url_host(&norm_url));
     let version = extract_str(manifest, "version").unwrap_or_default();
     let description = extract_str(manifest, "description").unwrap_or_default();
+    let logo = extract_str(manifest, "logo");
+    let hints = manifest.get("behaviorHints");
+    let configuration_required = hints
+        .and_then(|h| h.get("configurationRequired"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let configurable = hints
+        .and_then(|h| h.get("configurable"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || configuration_required;
 
     let mut resources = Vec::new();
     if let Some(Value::Array(arr)) = manifest.get("resources") {
@@ -3061,11 +3886,14 @@ pub fn parse_manifest_to_addon(manifest: &Value, transport_url: &str, official: 
         version,
         description,
         transport_url: norm_url,
+        logo,
         resources,
         types,
         catalogs,
         official,
         enabled: true,
+        configurable,
+        configuration_required,
     })
 }
 
@@ -5168,6 +5996,69 @@ impl StremioClient {
         parse_manifest_to_addon(&body, &url, false)
     }
 
+    /// Fetches the 1:1 Stremio Official & Community Addons Directory in parallel
+    /// (`official.json` + `community.json`, with `api.strem.io/addonscollection.json` fallback),
+    /// merges [`curated_featured_addons()`] cleanly, caches in RAM for 30 minutes, and falls back
+    /// gracefully to the 15 curated verified addons when offline.
+    pub async fn fetch_addon_catalog_bundle(
+        &self,
+        force_refresh: bool,
+    ) -> Result<AddonCatalogBundle> {
+        if !force_refresh {
+            if let Some(cached) = cached_addon_catalog_bundle() {
+                return Ok(cached);
+            }
+        }
+        let bundle = self
+            .fetch_addon_catalog_bundle_from_urls(
+                STREMIO_OFFICIAL_ADDON_CATALOG_URL,
+                STREMIO_COMMUNITY_ADDON_CATALOG_URL,
+                STREMIO_ADDONS_COLLECTION_FALLBACK_URL,
+            )
+            .await;
+        if bundle.fetched_at.is_some() {
+            *addon_catalog_bundle_cache().write() = Some(bundle.clone());
+        }
+        Ok(bundle)
+    }
+
+    async fn fetch_addon_catalog_bundle_from_urls(
+        &self,
+        official_url: &str,
+        community_url: &str,
+        community_fallback_url: &str,
+    ) -> AddonCatalogBundle {
+        let official_fut = async {
+            fetch_json_single_url_resilient(official_url, 8)
+                .await
+                .ok()
+                .map(|v| parse_addon_catalog_json(&v, true))
+        };
+        let community_fut = async {
+            if let Ok(v) = fetch_json_single_url_resilient(community_url, 8).await {
+                let parsed = parse_addon_catalog_json(&v, false);
+                if !parsed.is_empty() {
+                    return Some(parsed);
+                }
+            }
+            fetch_json_single_url_resilient(community_fallback_url, 8)
+                .await
+                .ok()
+                .map(|v| parse_addon_catalog_json(&v, false))
+                .filter(|list| !list.is_empty())
+        };
+
+        let (official_opt, community_opt) = tokio::join!(official_fut, community_fut);
+        let any_remote_ok = official_opt.is_some() || community_opt.is_some();
+        let fetched_at = any_remote_ok.then(Instant::now);
+
+        merge_addon_catalog_bundle(
+            official_opt.unwrap_or_default(),
+            community_opt.unwrap_or_default(),
+            fetched_at,
+        )
+    }
+
     // ---------------- Generalized Addon & Cinemeta v3 Catalogs ----------------
 
     /// Generalized Stremio Addon Protocol catalog fetcher supporting ANY addon base URL,
@@ -7048,11 +7939,14 @@ mod tests {
             version: "0.0.15".into(),
             description: String::new(),
             transport_url: "https://torrentio.strem.fun/realdebrid=xyz/manifest.json".into(),
+            logo: None,
             resources: vec!["stream".into()],
             types: vec!["movie".into()],
             catalogs: Vec::new(),
             official: false,
             enabled: true,
+            configurable: true,
+            configuration_required: false,
         };
         let generic_addon = InstalledAddon {
             id: "org.generic.streams".into(),
@@ -7060,11 +7954,14 @@ mod tests {
             version: "1.0".into(),
             description: String::new(),
             transport_url: "https://random.example/manifest.json".into(),
+            logo: None,
             resources: vec!["stream".into()],
             types: vec!["movie".into()],
             catalogs: Vec::new(),
             official: false,
             enabled: true,
+            configurable: false,
+            configuration_required: false,
         };
         assert_eq!(stream_addon_priority_tier(&rd_addon, 0), 0);
         assert_eq!(stream_addon_priority_tier(&generic_addon, 0), 2);
@@ -7152,11 +8049,14 @@ mod tests {
                 version: "1.0".into(),
                 description: String::new(),
                 transport_url: format!("http://{addr}/manifest.json"),
+                logo: None,
                 resources: vec!["stream".into()],
                 types: vec!["movie".into()],
                 catalogs: Vec::new(),
                 official: false,
                 enabled: true,
+                configurable: false,
+                configuration_required: false,
             };
             let addons = vec![
                 mk_addon("mock.fast.rd", "Torrentio RD", fast_addr),
@@ -7239,11 +8139,14 @@ mod tests {
             version: "1.0".into(),
             description: String::new(),
             transport_url: url.into(),
+            logo: None,
             resources: vec!["stream".into()],
             types: vec!["movie".into(), "series".into()],
             catalogs: Vec::new(),
             official: false,
             enabled: true,
+            configurable: false,
+            configuration_required: false,
         };
 
         // Debrid addons MUST be detected accurately
@@ -7687,11 +8590,14 @@ mod tests {
             version: "1.0".into(),
             description: String::new(),
             transport_url: url.into(),
+            logo: None,
             resources: vec!["stream".into()],
             types: vec!["movie".into(), "series".into()],
             catalogs: Vec::new(),
             official: false,
             enabled: true,
+            configurable: false,
+            configuration_required: false,
         };
 
         // Heroku URLs MUST NEVER enter Tier 0 even if name matches an elite provider
@@ -7900,11 +8806,14 @@ mod tests {
                 version: "1.0".into(),
                 description: String::new(),
                 transport_url: format!("http://{addr}/manifest.json"),
+                logo: None,
                 resources: vec!["stream".into()],
                 types: vec!["movie".into()],
                 catalogs: Vec::new(),
                 official: false,
                 enabled: true,
+                configurable: false,
+                configuration_required: false,
             };
 
             let addons = vec![
@@ -8080,6 +8989,7 @@ mod tests {
                 version: "1.0".into(),
                 description: String::new(),
                 transport_url: format!("http://{addr}/manifest.json"),
+                logo: None,
                 resources: vec!["catalog".into()],
                 types: vec!["movie".into(), "series".into()],
                 catalogs: vec![AddonCatalogDef {
@@ -8093,6 +9003,8 @@ mod tests {
                 }],
                 official: false,
                 enabled: true,
+                configurable: false,
+                configuration_required: false,
             };
 
             let open_addon = mk_cat_addon("org.dead.cat", "DeadCat", a_open);
@@ -8449,5 +9361,390 @@ mod tests {
         let filtered = filter_released_new_releases(raw, today);
         let ids: Vec<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["tt27777777", "tt26666666"]);
+    }
+
+    #[test]
+    fn normalize_manifest_url_is_utf8_safe_for_turkish_and_multibyte_strings() {
+        // Multi-byte Turkish characters where byte index 10 splits a UTF-8 codepoint must NEVER panic
+        assert_eq!(normalize_manifest_url("ŞölenİçinTürkçe"), None);
+        assert_eq!(normalize_manifest_url("ÜçÇiçekÖrücü"), None);
+        assert_eq!(normalize_manifest_url("İĞÜŞÖÇığüşöç"), None);
+        assert_eq!(
+            normalize_manifest_url("STREMIO://torrentio.strem.fun/manifest.json"),
+            Some("https://torrentio.strem.fun/manifest.json".to_string())
+        );
+        assert_eq!(
+            normalize_manifest_url("  stremio://comet.elfhosted.com/manifest.json  "),
+            Some("https://comet.elfhosted.com/manifest.json".to_string())
+        );
+    }
+
+    #[test]
+    fn installed_addon_parses_logo_configurable_and_builds_configure_url() {
+        let manifest = json!({
+            "id": "com.stremio.torrentio.addon",
+            "name": "Torrentio",
+            "version": "0.0.15",
+            "description": "Streams",
+            "logo": "https://torrentio.strem.fun/images/logo_v1.png",
+            "resources": ["stream"],
+            "types": ["movie", "series"],
+            "behaviorHints": {
+                "configurable": true,
+                "configurationRequired": false
+            }
+        });
+        let addon = parse_manifest_to_addon(
+            &manifest,
+            "stremio://torrentio.strem.fun/manifest.json",
+            false,
+        )
+        .expect("parse manifest");
+
+        assert_eq!(
+            addon.logo.as_deref(),
+            Some("https://torrentio.strem.fun/images/logo_v1.png")
+        );
+        assert!(addon.configurable);
+        assert!(!addon.configuration_required);
+        assert_eq!(
+            addon.configure_url().as_deref(),
+            Some("https://torrentio.strem.fun/configure")
+        );
+
+        // Legacy session JSON without new fields deserializes seamlessly (backward-compatible)
+        let legacy_json = json!({
+            "id": "com.linvo.cinemeta",
+            "name": "Cinemeta",
+            "transport_url": "https://v3-cinemeta.strem.io/manifest.json"
+        });
+        let legacy: InstalledAddon =
+            serde_json::from_value(legacy_json).expect("legacy InstalledAddon deserializes");
+        assert_eq!(legacy.logo, None);
+        assert!(!legacy.configurable);
+        assert!(!legacy.configuration_required);
+        assert_eq!(legacy.configure_url(), None);
+        assert!(legacy.enabled);
+    }
+
+    #[test]
+    fn stremio_session_merge_synced_addons_preserves_order_enabled_flags_and_guest_addons() {
+        let mk = |id: &str, name: &str, url: &str, enabled: bool| InstalledAddon {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            transport_url: url.into(),
+            logo: None,
+            resources: vec!["stream".into()],
+            types: vec!["movie".into()],
+            catalogs: Vec::new(),
+            official: false,
+            enabled,
+            configurable: false,
+            configuration_required: false,
+        };
+
+        let mut session = StremioSession::guest();
+        // User toggled Cinemeta off locally, kept guest Torrentio Lite default, AND installed
+        // custom Comet + TurkceAltyazi.Org + MediaFusion while in guest mode.
+        session.addons[0].enabled = false;
+        session.add_or_update_addon(mk(
+            "comet.elfhosted.com",
+            "Comet | ElfHosted",
+            "https://comet.elfhosted.com/manifest.json",
+            true,
+        ));
+        session.add_or_update_addon(mk(
+            "org.community.turkcealtyaziorg",
+            "TurkceAltyazi.Org",
+            "https://5a0d1888fa64-turkcealtyaziorg.baby-beamup.club/manifest.json",
+            true,
+        ));
+        session.add_or_update_addon(mk(
+            "stremio.addons.mediafusion|elfhosted",
+            "MediaFusion",
+            "https://mediafusion.elfhosted.com/manifest.json",
+            true,
+        ));
+
+        // Remote Stremio account has Cinemeta, Torrentio RD, and MediaFusion (with custom RD URL)
+        let remote = vec![
+            mk(
+                "com.linvo.cinemeta",
+                "Cinemeta",
+                "https://v3-cinemeta.strem.io/manifest.json",
+                true,
+            ),
+            mk(
+                "com.stremio.torrentio.addon",
+                "Torrentio RD",
+                "https://torrentio.strem.fun/realdebrid=SECRET/manifest.json",
+                true,
+            ),
+            mk(
+                "stremio.addons.mediafusion|elfhosted",
+                "MediaFusion RD",
+                "https://mediafusion.elfhosted.com/D-token/manifest.json",
+                true,
+            ),
+        ];
+
+        session.merge_synced_addons(remote);
+
+        let ids: Vec<&str> = session.addons.iter().map(|a| a.id.as_str()).collect();
+        // Remote order preserved first (Cinemeta, Torrentio RD, MediaFusion RD),
+        // then non-default local addons not already matched by URL or id (Comet, TurkceAltyazi.Org).
+        // Default guest Torrentio Lite is NOT leaked; local MediaFusion is deduped by id!
+        assert_eq!(
+            ids,
+            vec![
+                "com.linvo.cinemeta",
+                "com.stremio.torrentio.addon",
+                "stremio.addons.mediafusion|elfhosted",
+                "comet.elfhosted.com",
+                "org.community.turkcealtyaziorg",
+            ]
+        );
+        // Local `enabled = false` preserved on matching Cinemeta URL
+        assert!(!session.addons[0].enabled);
+        assert!(session.addons[1].enabled);
+    }
+
+    #[test]
+    fn addon_catalog_curated_categories_turkish_search_and_configure_urls() {
+        let curated = curated_featured_addons();
+        assert_eq!(curated.len(), 15);
+
+        let starter_count = curated.iter().filter(|a| a.starter_pack).count();
+        assert_eq!(starter_count, 8, "expected 8 zero-config starter pack addons");
+        assert!(
+            curated
+                .iter()
+                .filter(|a| a.starter_pack)
+                .all(|a| !a.configuration_required),
+            "every starter pack addon must be zero-config-required"
+        );
+
+        // Tab & Category Turkish labels
+        assert_eq!(AddonCatalogTab::Installed.label(), "Yüklü");
+        assert_eq!(AddonCatalogTab::Community.label(), "Topluluk");
+        assert_eq!(AddonCatalogTab::Official.label(), "Resmi");
+        assert_eq!(AddonCatalogCategory::Featured.label(), "Önerilen");
+        assert_eq!(AddonCatalogCategory::Subtitles.label(), "Altyazı");
+
+        // Category filters
+        let torrentio = curated.iter().find(|a| a.name == "Torrentio").unwrap();
+        assert!(torrentio.matches_category(AddonCatalogCategory::All));
+        assert!(torrentio.matches_category(AddonCatalogCategory::Featured));
+        assert!(torrentio.matches_category(AddonCatalogCategory::Streams));
+        assert!(torrentio.matches_category(AddonCatalogCategory::Movies));
+        assert!(torrentio.matches_category(AddonCatalogCategory::Series));
+        assert!(torrentio.matches_category(AddonCatalogCategory::Anime));
+        assert!(!torrentio.matches_category(AddonCatalogCategory::Subtitles));
+        assert_eq!(
+            torrentio.configure_url().as_deref(),
+            Some("https://torrentio.strem.fun/configure")
+        );
+
+        let tr_sub = curated
+            .iter()
+            .find(|a| a.name == "TurkceAltyazi.Org")
+            .unwrap();
+        assert!(tr_sub.matches_category(AddonCatalogCategory::Subtitles));
+        assert!(!tr_sub.matches_category(AddonCatalogCategory::Streams));
+        assert!(tr_sub.configuration_required);
+        assert_eq!(
+            tr_sub.configure_url().as_deref(),
+            Some("https://5a0d1888fa64-turkcealtyaziorg.baby-beamup.club/configure")
+        );
+
+        // Turkish case-folding search (İ/I/ı/Ş/Ğ/Ü/Ö/Ç)
+        assert!(tr_sub.matches_query("TÜRKÇE ALTYAZI"));
+        assert!(tr_sub.matches_query("türkçe"));
+        assert!(tr_sub.matches_query("altyazı"));
+        let kitsu = curated.iter().find(|a| a.name == "Anime Kitsu").unwrap();
+        assert!(kitsu.matches_category(AddonCatalogCategory::Anime));
+        assert!(kitsu.matches_query("ANİME KİTSU"));
+        assert_eq!(kitsu.configure_url(), None);
+    }
+
+    #[test]
+    fn parse_official_community_fallback_and_mock_http_addon_catalog_bundle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let official_json = json!({
+            "addons": [
+                {
+                    "transportUrl": "https://v3-cinemeta.strem.io/manifest.json",
+                    "manifest": {
+                        "id": "com.linvo.cinemeta",
+                        "name": "Cinemeta",
+                        "version": "3.0.14",
+                        "description": "Official catalog",
+                        "resources": ["catalog", "meta"],
+                        "types": ["movie", "series"]
+                    },
+                    "flags": { "official": true }
+                },
+                {
+                    "transportUrl": "https://watchhub.strem.io/manifest.json",
+                    "manifest": {
+                        "id": "com.stremio.watchhub",
+                        "name": "WatchHub",
+                        "version": "1.0.0",
+                        "description": "Find where to watch",
+                        "resources": [{"name": "stream", "types": ["movie", "series"]}],
+                        "types": ["movie", "series"]
+                    },
+                    "flags": { "official": true }
+                }
+            ]
+        });
+
+        let community_json = json!({
+            "addons": [
+                {
+                    "transportUrl": "https://api.rwind.app/manifest.json",
+                    "manifest": {
+                        "id": "app.rwind",
+                        "name": "Rwind",
+                        "version": "1.14.0",
+                        "description": "Up Next & lists",
+                        "logo": "https://rwind.app/addon-logo.png",
+                        "resources": ["catalog", {"name": "meta"}],
+                        "types": ["movie", "series"],
+                        "behaviorHints": {
+                            "configurable": true,
+                            "configurationRequired": true
+                        }
+                    }
+                }
+            ]
+        });
+
+        // Raw JSON array mirror (api.strem.io/addonscollection.json)
+        let fallback_array_json = json!([
+            {
+                "transportUrl": "https://fallback-community.example/manifest.json",
+                "manifest": {
+                    "id": "org.fallback.addon",
+                    "name": "Fallback Community Addon",
+                    "version": "2.0.0",
+                    "description": "From addonscollection.json mirror",
+                    "resources": ["subtitles"],
+                    "types": ["movie"]
+                }
+            }
+        ]);
+
+        let parsed_off = parse_addon_catalog_json(&official_json, true);
+        assert_eq!(parsed_off.len(), 2);
+        assert!(parsed_off.iter().all(|a| a.official));
+        assert_eq!(parsed_off[1].resources, vec!["stream"]);
+
+        let parsed_com = parse_addon_catalog_json(&community_json, false);
+        assert_eq!(parsed_com.len(), 1);
+        assert!(parsed_com[0].configurable);
+        assert!(parsed_com[0].configuration_required);
+        assert_eq!(
+            parsed_com[0].configure_url().as_deref(),
+            Some("https://api.rwind.app/configure")
+        );
+
+        let parsed_fb = parse_addon_catalog_json(&fallback_array_json, false);
+        assert_eq!(parsed_fb.len(), 1);
+        assert_eq!(parsed_fb[0].id, "org.fallback.addon");
+
+        // End-to-end mock HTTP fetch + fallback + offline resilience
+        crate::tokio_runtime().block_on(async {
+            let off_str = Arc::new(official_json.to_string());
+            let com_str = Arc::new(community_json.to_string());
+            let fb_str = Arc::new(fallback_array_json.to_string());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let o = Arc::clone(&off_str);
+            let c = Arc::clone(&com_str);
+            let f = Arc::clone(&fb_str);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let o = Arc::clone(&o);
+                    let c = Arc::clone(&c);
+                    let f = Arc::clone(&f);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, body) = match path {
+                            "/official.json" => ("200 OK", o.as_str()),
+                            "/community.json" => ("200 OK", c.as_str()),
+                            "/fallback.json" => ("200 OK", f.as_str()),
+                            _ => ("500 Internal Server Error", "{}"),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let client = StremioClient::new();
+
+            // 1. Primary official + community merge includes curated Torrentio/Comet/MediaFusion/TMDB + live Rwind
+            let b1 = client
+                .fetch_addon_catalog_bundle_from_urls(
+                    &format!("http://{addr}/official.json"),
+                    &format!("http://{addr}/community.json"),
+                    &format!("http://{addr}/fallback.json"),
+                )
+                .await;
+            assert!(b1.fetched_at.is_some());
+            assert!(b1.official.iter().any(|a| a.id == "com.stremio.watchhub"));
+            assert!(b1.community.iter().any(|a| a.id == "com.stremio.torrentio.addon"));
+            assert!(b1.community.iter().any(|a| a.id == "comet.elfhosted.com"));
+            assert!(b1.community.iter().any(|a| a.id == "stremio.addons.mediafusion|elfhosted"));
+            assert!(b1.community.iter().any(|a| a.id == "tmdb-addon"));
+            assert!(b1.community.iter().any(|a| a.id == "app.rwind"));
+
+            // 2. When primary community.json returns 500, automatically falls back to addonscollection.json
+            let b2 = client
+                .fetch_addon_catalog_bundle_from_urls(
+                    &format!("http://{addr}/official.json"),
+                    &format!("http://{addr}/broken-community.json"),
+                    &format!("http://{addr}/fallback.json"),
+                )
+                .await;
+            assert!(b2.fetched_at.is_some());
+            assert!(b2.community.iter().any(|a| a.id == "org.fallback.addon"));
+
+            // 3. Offline graceful fallback returns curated addons without error
+            let b_offline = client
+                .fetch_addon_catalog_bundle_from_urls(
+                    &format!("http://{addr}/fail1"),
+                    &format!("http://{addr}/fail2"),
+                    &format!("http://{addr}/fail3"),
+                )
+                .await;
+            assert!(b_offline.fetched_at.is_none());
+            assert_eq!(b_offline.featured.len(), 15);
+            assert!(!b_offline.official.is_empty());
+            assert!(!b_offline.community.is_empty());
+
+            srv.abort();
+        });
     }
 }

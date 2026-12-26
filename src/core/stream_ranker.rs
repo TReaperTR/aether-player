@@ -1357,7 +1357,8 @@ fn has_http_stream_url(stream: &RawAddonStream) -> bool {
 
 fn has_magnet_url(stream: &RawAddonStream) -> bool {
     stream.url.as_deref().map(str::trim).is_some_and(|u| {
-        u.len() >= 7 && u[..7].eq_ignore_ascii_case("magnet:")
+        u.get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
     })
 }
 
@@ -4260,5 +4261,33 @@ mod tests {
         );
         assert!(res_all_bl.best.is_some());
         assert_eq!(res_all_bl.failover_queue.len(), 5);
+    }
+
+    #[test]
+    fn has_magnet_url_handles_non_ascii_utf8_without_panicking() {
+        // Multi-byte UTF-8 where byte index 7 falls inside a 2-byte Turkish char ('ğ' at bytes 6..8)
+        let turkish_url = RawAddonStream {
+            url: Some("Şöhreğ://stream.example/film.mkv".into()),
+            ..Default::default()
+        };
+        assert!(!has_magnet_url(&turkish_url));
+
+        let emoji_url = RawAddonStream {
+            url: Some("🎬🔥📺test".into()),
+            ..Default::default()
+        };
+        assert!(!has_magnet_url(&emoji_url));
+
+        let valid_magnet = RawAddonStream {
+            url: Some("  MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()),
+            ..Default::default()
+        };
+        assert!(has_magnet_url(&valid_magnet));
+
+        let short_url = RawAddonStream {
+            url: Some("şık".into()),
+            ..Default::default()
+        };
+        assert!(!has_magnet_url(&short_url));
     }
 }

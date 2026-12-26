@@ -27,15 +27,15 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub use crate::core::config::{
     AiSubtitleConfig, AiSubtitleProvider, AiSubtitleTone, LocalAiModelPreset,
@@ -46,8 +46,10 @@ use crate::core::local_ai::{
     LocalAiInstallStatus, BUILTIN_LOCAL_AI_ENDPOINT,
 };
 use crate::core::subtitles::{
-    cues_to_dual_vtt, cues_to_vtt, decode_subtitle_bytes, hash_subtitle_key, parse_subtitle_cues,
-    SubtitleCue,
+    cues_to_dual_vtt, cues_to_vtt, decode_subtitle_bytes, download_and_validate_subtitle_to_vtt,
+    hash_subtitle_key, infer_subtitle_referer, is_fake_error_subtitle_url,
+    looks_like_html_or_error_page, parse_subtitle_cues, shift_cues,
+    unpack_subtitle_archive_bytes, write_file_atomic_win32, MAX_SUBTITLE_RAW_BYTES, SubtitleCue,
 };
 
 pub const FAST_START_BATCH_SIZE: usize = 15;
@@ -65,8 +67,10 @@ pub const GOOGLE_TRANSLATE_MODEL_ID: &str = "google-gtx";
 pub const GOOGLE_TRANSLATE_FIRST_BATCH_SIZE: usize = 15;
 pub const GOOGLE_TRANSLATE_STEADY_BATCH_SIZE: usize = 35;
 const FREE_CLOUD_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-const MAX_SUBTITLE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 30;
+const FFMPEG_WINDOW_TIMEOUT_SECS: u64 = 15;
+pub const AI_CACHE_MAX_FILES: usize = 200;
+pub const AI_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const AI_SUBTITLE_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
 
 /// Process-wide pooled HTTP client for AI subtitle translation, Ollama model discovery,
@@ -286,6 +290,272 @@ pub struct AiHealthCheckResult {
     pub model: String,
     pub latency_ms: u64,
     pub sample_translation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTranslateHints {
+    pub title: Option<String>,
+    pub cast_names: Vec<String>,
+    pub strip_sdh: bool,
+}
+
+impl Default for AiTranslateHints {
+    fn default() -> Self {
+        Self {
+            title: None,
+            cast_names: Vec::new(),
+            strip_sdh: true,
+        }
+    }
+}
+
+/// Stable 64-bit FNV-1a hex hash of subtitle cue content (cue count, millisecond timestamps,
+/// and trimmed text) — completely independent of volatile Debrid / CDN stream URLs.
+pub fn hash_cues_content(cues: &[SubtitleCue]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(&(cues.len() as u64).to_le_bytes());
+    for cue in cues {
+        let s_ms = if cue.start_sec.is_finite() && cue.start_sec > 0.0 {
+            (cue.start_sec * 1000.0).round() as u64
+        } else {
+            0
+        };
+        let e_ms = if cue.end_sec.is_finite() && cue.end_sec > 0.0 {
+            (cue.end_sec * 1000.0).round() as u64
+        } else {
+            0
+        };
+        feed(&s_ms.to_le_bytes());
+        feed(&e_ms.to_le_bytes());
+        feed(cue.text.trim().as_bytes());
+        feed(&[0x1F]);
+    }
+    format!("{h:016x}")
+}
+
+/// Smart HI/SDH cleaner stripping `[music]`, `(sighs)`, musical-note spans (`\u{266A}`/`\u{266B}`), and ALL-CAPS
+/// speaker prefixes (`MAN: `, `OLD WOMAN: `, `- GUARD 1: `) while preserving dialogue and
+/// formatting tags cleanly. Returns empty string for pure-SDH cues so callers can skip
+/// LLM tokens while keeping 1-to-1 cue index alignment intact (with empty-file fallback safety).
+pub fn clean_sdh_text(text: &str) -> String {
+    struct SdhRegexes {
+        brackets: Regex,
+        parens: Regex,
+        music_span: Regex,
+        speaker_prefix: Regex,
+        empty_tags: Regex,
+        multi_space: Regex,
+    }
+    static SDH_RE: OnceLock<SdhRegexes> = OnceLock::new();
+    let re = SDH_RE.get_or_init(|| SdhRegexes {
+        brackets: Regex::new(r"\[[^\]]{1,120}\]").unwrap(),
+        parens: Regex::new(r"\([^)]{1,120}\)").unwrap(),
+        music_span: Regex::new(r"[\u{266A}\u{266B}][^\u{266A}\u{266B}\n]*[\u{266A}\u{266B}]").unwrap(),
+        speaker_prefix: Regex::new(r"^([A-Z][A-Z0-9 .'\-#]{1,28})\s*:\s*").unwrap(),
+        empty_tags: Regex::new(r"(?i)<i>\s*</i>|<b>\s*</b>|<u>\s*</u>").unwrap(),
+        multi_space: Regex::new(r"[ \t]{2,}").unwrap(),
+    });
+
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let no_music = re.music_span.replace_all(&normalized, "");
+    let no_notes = no_music.replace(['\u{266A}', '\u{266B}'], "");
+    let no_brackets = re.brackets.replace_all(&no_notes, "");
+    let no_parens = re.parens.replace_all(&no_brackets, "");
+    let pre_clean = re.empty_tags.replace_all(&no_parens, "");
+
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for raw_line in pre_clean.lines() {
+        let mut line = raw_line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Preserve optional leading dialogue dash (`- ` / `— ` / `– `)
+        let mut dash_prefix = "";
+        for dp in ["- ", "— ", "– "] {
+            if let Some(rest) = line.strip_prefix(dp) {
+                dash_prefix = dp;
+                line = rest.trim_start().to_string();
+                break;
+            }
+        }
+        // Preserve optional leading `<i>` / `<b>` opening tag while stripping speaker prefix
+        let mut open_tag = "";
+        for tag in ["<i>", "<I>", "<b>", "<B>"] {
+            if let Some(rest) = line.strip_prefix(tag) {
+                open_tag = tag;
+                line = rest.trim_start().to_string();
+                break;
+            }
+        }
+
+        if let Some(caps) = re.speaker_prefix.captures(&line) {
+            let label = &caps[1];
+            let upper_count = label.chars().filter(|c| c.is_ascii_uppercase()).count();
+            if upper_count >= 2 {
+                let m = caps.get(0).unwrap();
+                line = line[m.end()..].trim_start().to_string();
+            }
+        }
+
+        let mut rebuilt = String::with_capacity(dash_prefix.len() + open_tag.len() + line.len());
+        rebuilt.push_str(dash_prefix);
+        rebuilt.push_str(open_tag);
+        rebuilt.push_str(&line);
+
+        let no_empty_tags = re.empty_tags.replace_all(&rebuilt, "");
+        let collapsed = re.multi_space.replace_all(no_empty_tags.trim(), " ");
+        let final_line = collapsed.trim();
+        if final_line.is_empty()
+            || matches!(
+                final_line,
+                "-" | "—" | "–" | "<i></i>" | "<b></b>" | "<i>" | "</i>" | "<b>" | "</b>"
+            )
+        {
+            continue;
+        }
+        cleaned_lines.push(final_line.to_string());
+    }
+
+    cleaned_lines.join("\n")
+}
+
+/// Fast `< 1ms` pure-Rust glossary pre-pass extracting recurring mid-sentence capitalized proper
+/// nouns (`freq >= 3`) from `cues` plus `title` and `cast_names`, capped at 18 concise terms.
+pub fn extract_proper_noun_glossary(
+    cues: &[SubtitleCue],
+    title: Option<&str>,
+    cast_names: &[String],
+) -> Vec<String> {
+    const MAX_GLOSSARY_TERMS: usize = 18;
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "but", "for", "not", "you", "all", "can", "had", "her", "was", "one", "our",
+        "out", "day", "get", "has", "him", "his", "how", "man", "new", "now", "old", "see", "two",
+        "way", "who", "did", "its", "let", "put", "say", "she", "too", "use", "yes", "hey", "well",
+        "okay", "yeah", "god", "lord", "sir", "ma'am", "mrs", "miss", "doctor", "captain",
+        "general", "professor", "president", "please", "sorry", "thanks", "thank", "wait", "what",
+        "where", "when", "why", "which", "that", "this", "there", "here", "then", "than", "just",
+        "like", "know", "come", "look", "good", "great", "right", "never", "always", "maybe",
+        "really", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "english", "french", "spanish", "german", "turkish",
+        "american", "british", "christmas", "easter", "earth", "hell", "heaven", "chief", "boss",
+        "mom", "dad", "mother", "father", "brother", "sister", "uncle", "aunt", "son", "honey",
+        "baby", "dude", "pal", "mate",
+    ];
+
+    static RE_STRIP: OnceLock<Regex> = OnceLock::new();
+    let re_strip =
+        RE_STRIP.get_or_init(|| Regex::new(r"(?s)<[^>]+>|\[[^\]]*\]|\([^)]*\)").unwrap());
+
+    let mut freq: HashMap<String, (usize, String)> = HashMap::new();
+
+    for cue in cues {
+        let clean = re_strip.replace_all(&cue.text, " ");
+        for line in clean.lines() {
+            let mut at_sentence_start = true;
+            for raw_tok in line.split_whitespace() {
+                if matches!(raw_tok, "-" | "—" | "–") {
+                    at_sentence_start = true;
+                    continue;
+                }
+                let trimmed_start =
+                    raw_tok.trim_start_matches(['"', '\'', '“', '‘', '«', '-', '—', '–']);
+                if raw_tok.starts_with('-') || raw_tok.starts_with('—') {
+                    at_sentence_start = true;
+                }
+                let ends_sentence = trimmed_start.ends_with('.')
+                    || trimmed_start.ends_with('!')
+                    || trimmed_start.ends_with('?')
+                    || trimmed_start.ends_with(':')
+                    || trimmed_start.ends_with('…')
+                    || trimmed_start.ends_with(".\"")
+                    || trimmed_start.ends_with("!\"")
+                    || trimmed_start.ends_with("?\"");
+
+                let core = trimmed_start.trim_end_matches([
+                    '.', ',', '!', '?', ';', ':', '"', '\'', '”', '’', '»', '…',
+                ]);
+                let base = core
+                    .strip_suffix("'s")
+                    .or_else(|| core.strip_suffix("’s"))
+                    .unwrap_or(core);
+
+                if !at_sentence_start {
+                    let mut chars = base.chars();
+                    if let Some(first) = chars.next() {
+                        let char_len = 1 + chars.clone().count();
+                        let has_lower = chars.clone().any(|c| c.is_lowercase());
+                        let valid_chars = base
+                            .chars()
+                            .all(|c| c.is_alphabetic() || c == '\'' || c == '’' || c == '-');
+                        if first.is_uppercase()
+                            && has_lower
+                            && valid_chars
+                            && (3..=28).contains(&char_len)
+                        {
+                            let key = base.to_lowercase();
+                            if !STOPWORDS.contains(&key.as_str()) {
+                                freq.entry(key)
+                                    .and_modify(|(cnt, _)| *cnt += 1)
+                                    .or_insert_with(|| (1, base.to_string()));
+                            }
+                        }
+                    }
+                }
+
+                at_sentence_start = ends_sentence;
+            }
+        }
+    }
+
+    let mut recurring: Vec<(usize, String)> = freq
+        .into_values()
+        .filter(|(cnt, _)| *cnt >= 3)
+        .collect();
+    recurring.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = Vec::with_capacity(MAX_GLOSSARY_TERMS);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |term: &str| {
+        if out.len() >= MAX_GLOSSARY_TERMS {
+            return;
+        }
+        let clean = term.trim();
+        let len = clean.chars().count();
+        if !(2..=32).contains(&len) {
+            return;
+        }
+        let low = clean.to_lowercase();
+        if STOPWORDS.contains(&low.as_str()) {
+            return;
+        }
+        if seen.insert(low) {
+            out.push(clean.to_string());
+        }
+    };
+
+    if let Some(t) = title {
+        push_unique(t);
+    }
+    // Give recurring dialogue proper nouns priority (up to 12 slots) before filling remaining slots with cast names.
+    for (_, term) in recurring.iter().take(12) {
+        push_unique(term);
+    }
+    for name in cast_names {
+        push_unique(name);
+    }
+    for (_, term) in recurring.iter().skip(12) {
+        push_unique(term);
+    }
+
+    out
 }
 
 /// Returns `%APPDATA%\aether-gpui\ai-subs\` (created automatically) for persistent AI VTT caching.
@@ -1007,11 +1277,25 @@ pub fn build_compact_user_prompt(
     media_ctx: &MediaSubtitleContext,
     prev_en_context: &[String],
 ) -> String {
-    let mut out = String::with_capacity(batch.len() * 48 + 128);
+    build_compact_user_prompt_with_glossary(batch, media_ctx, prev_en_context, &[])
+}
+
+pub fn build_compact_user_prompt_with_glossary(
+    batch: &[IndexedCue],
+    media_ctx: &MediaSubtitleContext,
+    prev_en_context: &[String],
+    glossary: &[String],
+) -> String {
+    let mut out = String::with_capacity(batch.len() * 48 + 160);
     let header = media_ctx.prompt_header();
     if !header.is_empty() {
         out.push_str("Yapım: ");
         out.push_str(&header);
+        out.push('\n');
+    }
+    if !glossary.is_empty() {
+        out.push_str("Korunacak özel isimler: ");
+        out.push_str(&glossary.join(", "));
         out.push('\n');
     }
     if !prev_en_context.is_empty() {
@@ -1060,11 +1344,25 @@ pub fn build_user_prompt(
     media_ctx: &MediaSubtitleContext,
     rolling_context: &[(String, String)],
 ) -> String {
+    build_user_prompt_with_glossary(batch, media_ctx, rolling_context, &[])
+}
+
+pub fn build_user_prompt_with_glossary(
+    batch: &[IndexedCue],
+    media_ctx: &MediaSubtitleContext,
+    rolling_context: &[(String, String)],
+    glossary: &[String],
+) -> String {
     let mut out = String::new();
     let header = media_ctx.prompt_header();
     if !header.is_empty() {
         out.push_str("Yapım bilgisi: ");
         out.push_str(&header);
+        out.push_str("\n\n");
+    }
+    if !glossary.is_empty() {
+        out.push_str("Korunacak özel isimler: ");
+        out.push_str(&glossary.join(", "));
         out.push_str("\n\n");
     }
     if !rolling_context.is_empty() {
@@ -2318,6 +2616,7 @@ async fn translate_batch_with_retry(
     backend: &ResolvedAiBackend,
     batch: &[IndexedCue],
     media_ctx: &MediaSubtitleContext,
+    glossary: &[String],
     prev_en_context: &[String],
     rolling_context: &[(String, String)],
     tone: AiSubtitleTone,
@@ -2361,13 +2660,13 @@ async fn translate_batch_with_retry(
     let (system_prompt, user_prompt, use_json_mode) = if compact_mode {
         (
             build_compact_system_prompt(tone),
-            build_compact_user_prompt(batch, media_ctx, prev_en_context),
+            build_compact_user_prompt_with_glossary(batch, media_ctx, prev_en_context, glossary),
             false,
         )
     } else {
         (
             build_system_prompt(tone),
-            build_user_prompt(batch, media_ctx, rolling_context),
+            build_user_prompt_with_glossary(batch, media_ctx, rolling_context, glossary),
             true,
         )
     };
@@ -2400,9 +2699,9 @@ async fn translate_batch_with_retry(
     if !missing.is_empty() && !cancel.load(Ordering::Relaxed) {
         let missing_ids: Vec<usize> = missing.iter().map(|c| c.id).collect();
         let retry_prompt = if compact_mode {
-            build_compact_user_prompt(&missing, media_ctx, prev_en_context)
+            build_compact_user_prompt_with_glossary(&missing, media_ctx, prev_en_context, glossary)
         } else {
-            build_user_prompt(&missing, media_ctx, rolling_context)
+            build_user_prompt_with_glossary(&missing, media_ctx, rolling_context, glossary)
         };
         if let Ok(retry_raw) = invoke_llm_raw(
             http,
@@ -2433,14 +2732,17 @@ async fn translate_batch_with_retry(
 // ============================================================================
 
 /// Collapses identical non-empty trimmed cue texts across the entire episode into unique
-/// representative `IndexedCue`s, returning `(unique_cues, fanout_map)` where
-/// `fanout_map[representative_id]` holds EVERY `1-based` cue ID sharing that exact trimmed text.
-pub fn deduplicate_cues_for_translation(
+/// representative `IndexedCue`s, choosing as representative the earliest occurrence whose
+/// `end_sec >= priority_time_sec` (or the earliest occurrence overall if none are at/after the
+/// cursor) so repeated lines like `"Yes."` / `"Wait."` translate immediately in Batch 0 when
+/// resuming mid-episode.
+pub fn deduplicate_cues_for_translation_with_priority(
     cues: &[SubtitleCue],
+    priority_time_sec: Option<f64>,
 ) -> (Vec<IndexedCue>, HashMap<usize, Vec<usize>>) {
-    let mut unique_cues = Vec::with_capacity(cues.len());
-    let mut fanout_map: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut text_to_rep: HashMap<String, usize> = HashMap::new();
+    let cursor = priority_time_sec.filter(|t| t.is_finite() && *t > 1.0);
+    let mut groups: Vec<(String, Vec<(usize, &SubtitleCue)>)> = Vec::new();
+    let mut text_to_group: HashMap<String, usize> = HashMap::new();
 
     for (idx, cue) in cues.iter().enumerate() {
         let trimmed = cue.text.trim();
@@ -2448,21 +2750,48 @@ pub fn deduplicate_cues_for_translation(
             continue;
         }
         let cue_id = idx + 1;
-        if let Some(&rep_id) = text_to_rep.get(trimmed) {
-            fanout_map.entry(rep_id).or_default().push(cue_id);
+        if let Some(&g_idx) = text_to_group.get(trimmed) {
+            groups[g_idx].1.push((cue_id, cue));
         } else {
-            text_to_rep.insert(trimmed.to_string(), cue_id);
-            unique_cues.push(IndexedCue {
-                id: cue_id,
-                start_sec: cue.start_sec,
-                end_sec: cue.end_sec,
-                text: cue.text.clone(),
-            });
-            fanout_map.insert(cue_id, vec![cue_id]);
+            let g_idx = groups.len();
+            text_to_group.insert(trimmed.to_string(), g_idx);
+            groups.push((trimmed.to_string(), vec![(cue_id, cue)]));
         }
     }
 
+    let mut unique_cues = Vec::with_capacity(groups.len());
+    let mut fanout_map: HashMap<usize, Vec<usize>> = HashMap::with_capacity(groups.len());
+
+    for (_, occurrences) in groups {
+        let (rep_id, rep_cue) = match cursor {
+            Some(t) => occurrences
+                .iter()
+                .find(|(_, c)| c.end_sec >= t)
+                .copied()
+                .unwrap_or(occurrences[0]),
+            None => occurrences[0],
+        };
+        let all_ids: Vec<usize> = occurrences.iter().map(|(id, _)| *id).collect();
+        unique_cues.push(IndexedCue {
+            id: rep_id,
+            start_sec: rep_cue.start_sec,
+            end_sec: rep_cue.end_sec,
+            text: rep_cue.text.clone(),
+        });
+        fanout_map.insert(rep_id, all_ids);
+    }
+
+    unique_cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec).then_with(|| a.id.cmp(&b.id)));
     (unique_cues, fanout_map)
+}
+
+/// Collapses identical non-empty trimmed cue texts across the entire episode into unique
+/// representative `IndexedCue`s, returning `(unique_cues, fanout_map)` where
+/// `fanout_map[representative_id]` holds EVERY `1-based` cue ID sharing that exact trimmed text.
+pub fn deduplicate_cues_for_translation(
+    cues: &[SubtitleCue],
+) -> (Vec<IndexedCue>, HashMap<usize, Vec<usize>>) {
+    deduplicate_cues_for_translation_with_priority(cues, None)
 }
 
 /// Orders unique cues around the user's playback cursor (`priority_time_sec`):
@@ -2606,6 +2935,7 @@ async fn run_single_batch_with_failover(
     google_failover_active: &AtomicBool,
     batch: &[IndexedCue],
     media_ctx: &MediaSubtitleContext,
+    glossary: &[String],
     prev_en_context: &[String],
     rolling_ctx: &[(String, String)],
     tone: AiSubtitleTone,
@@ -2633,6 +2963,7 @@ async fn run_single_batch_with_failover(
         backend,
         batch,
         media_ctx,
+        glossary,
         prev_en_context,
         rolling_ctx,
         tone,
@@ -2658,6 +2989,7 @@ async fn run_single_batch_with_failover(
                 google_fallback,
                 batch,
                 media_ctx,
+                glossary,
                 prev_en_context,
                 rolling_ctx,
                 tone,
@@ -2719,41 +3051,116 @@ pub fn build_fast_start_batches(
 }
 
 fn write_file_atomic(path: &Path, content: &str) -> Result<(), AiSubtitleError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| AiSubtitleError::Network(format!("Önbellek dizini oluşturulamadı: {e}")))?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("ai_sub.vtt"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)
-        .map_err(|e| AiSubtitleError::Network(format!("Geçici altyazı yazılamadı: {e}")))?;
+    write_file_atomic_win32(path, content.as_bytes())
+        .map_err(|e| AiSubtitleError::Network(format!("Altyazı dosyası atomik yazılamadı: {e}")))
+}
 
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(path, content)
-            .map_err(|e| AiSubtitleError::Network(format!("Altyazı dosyası yazılamadı: {e}")))?;
+/// Enforces bounded LRU disk cache caps (`max_files` & `max_bytes`) in `cache_dir`, evicting
+/// oldest-modified `.vtt` files first while protecting `keep_paths`.
+pub fn enforce_ai_cache_limits(
+    cache_dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+    keep_paths: &[&Path],
+) {
+    let Ok(rd) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_vtt = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("vtt"))
+            .unwrap_or(false);
+        if !is_vtt {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let size = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(size);
+            entries.push((path, modified, size));
+        }
     }
-    Ok(())
+
+    if entries.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+
+    // Oldest modified first for LRU eviction.
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut remaining_files = entries.len();
+    for (path, _, size) in entries {
+        if remaining_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if keep_paths.iter().any(|kp| *kp == path.as_path()) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
+}
+
+struct PartialCleanupGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for PartialCleanupGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn live_rolling_context_for_batch(
+    completed: &BTreeMap<usize, (String, String)>,
+    batch: &[IndexedCue],
+    ctx_window: usize,
+) -> Vec<(String, String)> {
+    if ctx_window == 0 || completed.is_empty() {
+        return Vec::new();
+    }
+    let first_id = batch.first().map(|c| c.id).unwrap_or(0);
+    let mut prev: Vec<(String, String)> = completed
+        .range(..first_id)
+        .rev()
+        .take(ctx_window)
+        .map(|(_, pair)| pair.clone())
+        .collect();
+    if prev.is_empty() {
+        prev = completed
+            .iter()
+            .rev()
+            .take(ctx_window)
+            .map(|(_, pair)| pair.clone())
+            .collect();
+    }
+    prev.reverse();
+    prev
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn translate_cues_with_resolved_backend_in_dir<F>(
+async fn translate_cues_with_resolved_backend_in_dir_with_hints<F>(
     http: &reqwest::Client,
     backend: ResolvedAiBackend,
     cfg: &AiSubtitleConfig,
     job_id: u64,
     cues_en: &[SubtitleCue],
     media_ctx: &MediaSubtitleContext,
-    source_key: &str,
+    hints: &AiTranslateHints,
+    _source_key: &str,
     generate_dual: bool,
     priority_time_sec: Option<f64>,
     cancel: Arc<AtomicBool>,
@@ -2771,55 +3178,126 @@ where
     }
 
     let total_cues = cues_en.len();
+    let content_hash = hash_cues_content(cues_en);
+    let sdh_tag = if hints.strip_sdh { "nosdh" } else { "raw" };
+    let make_cache_hash = |backend_tag: &str| -> String {
+        hash_subtitle_key(&format!(
+            "v2|{}|{}|{}|{}",
+            content_hash,
+            backend_tag,
+            cfg.tone.id_str(),
+            sdh_tag
+        ))
+    };
 
-    let cache_hash = hash_subtitle_key(&format!(
-        "v1|{}|{}|{}",
-        source_key,
-        backend.cache_tag(),
-        cfg.tone.id_str()
-    ));
-    let final_tr_path = cache_dir.join(format!("{cache_hash}_tr.vtt"));
-    let final_dual_path = cache_dir.join(format!("{cache_hash}_dual.vtt"));
-    let partial_tr_path = cache_dir.join(format!("{cache_hash}_partial_tr.vtt"));
-    let partial_dual_path = cache_dir.join(format!("{cache_hash}_partial_dual.vtt"));
+    let allow_auto_google_fallback = cfg.provider == AiSubtitleProvider::Auto
+        && backend.provider == AiSubtitleProvider::FreeCloud
+        && backend.base_url.trim() == FREE_CLOUD_REVERSO_URL;
+    let google_fallback = Arc::new(ResolvedAiBackend {
+        provider: AiSubtitleProvider::GoogleTranslate,
+        base_url: GOOGLE_TRANSLATE_GTX_URL.to_string(),
+        api_key: None,
+        model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
+        provider_label: "Google Translate".to_string(),
+    });
 
-    // Instant 0ms disk cache hit!
-    if final_tr_path.is_file() {
-        if let Ok(existing_raw) = fs::read_to_string(&final_tr_path) {
-            let parsed_tr = parse_subtitle_cues(&existing_raw);
-            if !parsed_tr.is_empty() {
-                let dual_opt = if generate_dual {
-                    if !final_dual_path.is_file() {
-                        let _ = write_file_atomic(
-                            &final_dual_path,
-                            &cues_to_dual_vtt(&parsed_tr, cues_en),
-                        );
-                    }
-                    Some(final_dual_path)
-                } else {
-                    None
-                };
-                let progress = AiTranslationProgress {
-                    job_id,
-                    translated_cues: total_cues,
-                    total_cues,
-                    percent: 100,
-                    provider_label: backend.provider_label,
-                    model: backend.model,
-                    vtt_path: final_tr_path,
-                    dual_vtt_path: dual_opt,
-                    is_partial: false,
-                    from_cache: true,
-                };
-                on_progress(progress.clone());
-                return Ok(progress);
+    // Check persistent content-hashed disk cache (primary backend, plus Google fallback if Auto)
+    let mut cache_probe_backends: Vec<&ResolvedAiBackend> = vec![&backend];
+    if allow_auto_google_fallback {
+        cache_probe_backends.push(google_fallback.as_ref());
+    }
+    for cand_backend in cache_probe_backends {
+        let ch = make_cache_hash(&cand_backend.cache_tag());
+        let tr_path = cache_dir.join(format!("{ch}_tr.vtt"));
+        let dual_path = cache_dir.join(format!("{ch}_dual.vtt"));
+        if tr_path.is_file() {
+            if let Ok(existing_raw) = fs::read_to_string(&tr_path) {
+                let parsed_tr = parse_subtitle_cues(&existing_raw);
+                if !parsed_tr.is_empty() {
+                    let dual_opt = if generate_dual {
+                        if !dual_path.is_file() {
+                            let _ = write_file_atomic(
+                                &dual_path,
+                                &cues_to_dual_vtt(&parsed_tr, cues_en),
+                            );
+                        }
+                        Some(dual_path)
+                    } else {
+                        None
+                    };
+                    let progress = AiTranslationProgress {
+                        job_id,
+                        translated_cues: total_cues,
+                        total_cues,
+                        percent: 100,
+                        provider_label: cand_backend.provider_label.clone(),
+                        model: cand_backend.model.clone(),
+                        vtt_path: tr_path,
+                        dual_vtt_path: dual_opt,
+                        is_partial: false,
+                        from_cache: true,
+                    };
+                    on_progress(progress.clone());
+                    return Ok(progress);
+                }
             }
         }
     }
 
-    // 1. Whole-episode exact-string deduplication
-    let (unique_cues, fanout_map) = deduplicate_cues_for_translation(cues_en);
+    let primary_cache_hash = make_cache_hash(&backend.cache_tag());
+    let partial_tr_path = cache_dir.join(format!("{primary_cache_hash}_partial_{job_id}_tr.vtt"));
+    let partial_dual_path =
+        cache_dir.join(format!("{primary_cache_hash}_partial_{job_id}_dual.vtt"));
+    let _partial_cleanup = PartialCleanupGuard {
+        paths: vec![partial_tr_path.clone(), partial_dual_path.clone()],
+    };
+
+    // 0. Smart SDH pre-cleanup (with whole-file empty-after-strip fallback safety!)
+    let prepared_cues: Vec<SubtitleCue> = if hints.strip_sdh {
+        let cleaned: Vec<SubtitleCue> = cues_en
+            .iter()
+            .map(|c| SubtitleCue {
+                start_sec: c.start_sec,
+                end_sec: c.end_sec,
+                text: clean_sdh_text(&c.text),
+            })
+            .collect();
+        let has_any_non_empty = cleaned.iter().any(|c| !c.text.trim().is_empty());
+        if has_any_non_empty {
+            cleaned
+        } else {
+            cues_en.to_vec()
+        }
+    } else {
+        cues_en.to_vec()
+    };
+
+    // Zero-latency proper-noun glossary pre-pass (< 1ms)
+    let title_for_glossary = hints
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = media_ctx.title.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        });
+    let glossary = Arc::new(extract_proper_noun_glossary(
+        &prepared_cues,
+        title_for_glossary,
+        &hints.cast_names,
+    ));
+
+    // 1. Whole-episode exact-string deduplication with playback-cursor representative priority
+    let (unique_cues, fanout_map) =
+        deduplicate_cues_for_translation_with_priority(&prepared_cues, priority_time_sec);
     if unique_cues.is_empty() {
+        let final_tr_path = cache_dir.join(format!("{primary_cache_hash}_tr.vtt"));
+        let final_dual_path = cache_dir.join(format!("{primary_cache_hash}_dual.vtt"));
         let tr_vtt = cues_to_vtt(cues_en);
         write_file_atomic(&final_tr_path, &tr_vtt)?;
         let dual_opt = if generate_dual {
@@ -2852,37 +3330,40 @@ where
 
     let fanout_total: usize = fanout_map.values().map(Vec::len).sum();
     let mut translated_so_far: usize = total_cues.saturating_sub(fanout_total);
-    let mut working_cues: Vec<SubtitleCue> = cues_en.to_vec();
+    let mut working_cues: Vec<SubtitleCue> = prepared_cues.clone();
     let ctx_window = cfg.context_window.clamp(0, 6);
 
     let max_concurrency = provider_max_concurrency(backend.provider);
     let active_limit = Arc::new(AtomicUsize::new(max_concurrency));
     let rate_limit_hits = Arc::new(AtomicUsize::new(0));
 
-    let allow_auto_google_fallback = cfg.provider == AiSubtitleProvider::Auto
-        && backend.provider == AiSubtitleProvider::FreeCloud
-        && backend.base_url.trim() == FREE_CLOUD_REVERSO_URL;
     let google_failover_active = Arc::new(AtomicBool::new(false));
     let primary_backend = Arc::new(backend);
-    let google_fallback = Arc::new(ResolvedAiBackend {
-        provider: AiSubtitleProvider::GoogleTranslate,
-        base_url: GOOGLE_TRANSLATE_GTX_URL.to_string(),
-        api_key: None,
-        model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
-        provider_label: "Google Translate".to_string(),
-    });
+
+    // Live completed-cue context map so every newly spawned Phase 2 batch gets the closest
+    // already-translated preceding dialogue pairs (never frozen at Batch 0!).
+    let mut completed_ctx: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    let mut fallback_batches: usize = 0;
 
     let apply_and_fanout = |working: &mut [SubtitleCue],
                             translated_count: &mut usize,
+                            completed_map: &mut BTreeMap<usize, (String, String)>,
                             batch: &[IndexedCue],
-                            translated_map: &HashMap<usize, String>| {
+                            translated_map: &HashMap<usize, String>|
+     -> bool {
+        let mut translated_in_batch = 0usize;
         for cue in batch {
-            let final_text = translated_map
+            let translated_opt = translated_map
                 .get(&cue.id)
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| cue.text.clone());
+                .filter(|s| !s.is_empty());
+            let final_text = if let Some(tr) = translated_opt {
+                translated_in_batch += 1;
+                completed_map.insert(cue.id, (cue.text.clone(), tr.to_string()));
+                tr.to_string()
+            } else {
+                cue.text.clone()
+            };
 
             if let Some(ids) = fanout_map.get(&cue.id) {
                 for &target_id in ids {
@@ -2898,20 +3379,75 @@ where
                 *translated_count = (*translated_count + 1).min(total_cues);
             }
         }
+        // Returns true if this batch fell back to untranslated raw English (>50% missing).
+        !batch.is_empty() && translated_in_batch * 2 < batch.len()
     };
 
-    let current_backend_labels = || -> (String, String) {
+    let current_backend = || -> &ResolvedAiBackend {
         if google_failover_active.load(Ordering::Relaxed) {
-            (
-                google_fallback.provider_label.clone(),
-                google_fallback.model.clone(),
-            )
+            google_fallback.as_ref()
         } else {
-            (
-                primary_backend.provider_label.clone(),
-                primary_backend.model.clone(),
-            )
+            primary_backend.as_ref()
         }
+    };
+
+    let finalize_output = |working: &[SubtitleCue],
+                           winning_backend: &ResolvedAiBackend,
+                           fallback_cnt: usize,
+                           total_b: usize|
+     -> Result<AiTranslationProgress, AiSubtitleError> {
+        let tr_vtt = cues_to_vtt(working);
+        let dual_vtt = if generate_dual {
+            Some(cues_to_dual_vtt(working, cues_en))
+        } else {
+            None
+        };
+
+        let winning_hash = make_cache_hash(&winning_backend.cache_tag());
+        let too_many_fallbacks = fallback_cnt * 10 > total_b;
+
+        let (out_tr_path, out_dual_path) = if too_many_fallbacks {
+            // NEVER pollute persistent final cache when >10% of batches fell back to raw English!
+            let eph_tr = cache_dir.join(format!("{winning_hash}_uncached_{job_id}_tr.vtt"));
+            write_file_atomic(&eph_tr, &tr_vtt)?;
+            let eph_dual = if let Some(ref dual_content) = dual_vtt {
+                let p = cache_dir.join(format!("{winning_hash}_uncached_{job_id}_dual.vtt"));
+                write_file_atomic(&p, dual_content)?;
+                Some(p)
+            } else {
+                None
+            };
+            (eph_tr, eph_dual)
+        } else {
+            let final_tr = cache_dir.join(format!("{winning_hash}_tr.vtt"));
+            write_file_atomic(&final_tr, &tr_vtt)?;
+            let final_dual = if let Some(ref dual_content) = dual_vtt {
+                let p = cache_dir.join(format!("{winning_hash}_dual.vtt"));
+                write_file_atomic(&p, dual_content)?;
+                Some(p)
+            } else {
+                None
+            };
+            let mut keep: Vec<&Path> = vec![final_tr.as_path()];
+            if let Some(ref dp) = final_dual {
+                keep.push(dp.as_path());
+            }
+            enforce_ai_cache_limits(cache_dir, AI_CACHE_MAX_FILES, AI_CACHE_MAX_BYTES, &keep);
+            (final_tr, final_dual)
+        };
+
+        Ok(AiTranslationProgress {
+            job_id,
+            translated_cues: total_cues,
+            total_cues,
+            percent: 100,
+            provider_label: winning_backend.provider_label.clone(),
+            model: winning_backend.model.clone(),
+            vtt_path: out_tr_path,
+            dual_vtt_path: out_dual_path,
+            is_partial: false,
+            from_cache: false,
+        })
     };
 
     // 3. Phase 1: Fast-Start Batch 0 (current playback cursor -> first subtitles in ~0.8-1.2s!)
@@ -2919,7 +3455,7 @@ where
     let Some(batch0) = batch_iter.next() else {
         return Err(AiSubtitleError::EmptySubtitles);
     };
-    let prev_en_0 = preceding_en_context(cues_en, &batch0, 2);
+    let prev_en_0 = preceding_en_context(&prepared_cues, &batch0, 2);
     let translated_map_0 = run_single_batch_with_failover(
         http,
         &primary_backend,
@@ -2928,6 +3464,7 @@ where
         &google_failover_active,
         &batch0,
         media_ctx,
+        &glossary,
         &prev_en_0,
         &[],
         cfg.tone,
@@ -2941,72 +3478,38 @@ where
         return Err(AiSubtitleError::Cancelled);
     }
 
-    // Seed rolling context for JSON-mode local runtimes (Ollama / BuiltinLocal) without serializing Phase 2
-    let mut phase1_rolling_ctx: Vec<(String, String)> = Vec::new();
-    if ctx_window > 0 && !uses_compact_line_protocol(primary_backend.provider) {
-        for cue in batch0.iter().rev().take(ctx_window).rev() {
-            let tr = translated_map_0
-                .get(&cue.id)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| cue.text.clone());
-            phase1_rolling_ctx.push((cue.text.clone(), tr));
-        }
-    }
-
-    apply_and_fanout(
+    if apply_and_fanout(
         &mut working_cues,
         &mut translated_so_far,
+        &mut completed_ctx,
         &batch0,
         &translated_map_0,
-    );
+    ) {
+        fallback_batches += 1;
+    }
     let mut completed_batches = 1usize;
 
     {
         let is_last = completed_batches == total_batches;
-        let percent = if is_last {
-            100
-        } else {
-            ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8
-        };
-        let (provider_label, model) = current_backend_labels();
+        if is_last {
+            let final_progress = finalize_output(
+                &working_cues,
+                current_backend(),
+                fallback_batches,
+                total_batches,
+            )?;
+            on_progress(final_progress.clone());
+            return Ok(final_progress);
+        }
+
+        let percent = ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8;
+        let active_b = current_backend();
         let tr_vtt = cues_to_vtt(&working_cues);
         let dual_vtt = if generate_dual {
             Some(cues_to_dual_vtt(&working_cues, cues_en))
         } else {
             None
         };
-
-        if is_last {
-            write_file_atomic(&final_tr_path, &tr_vtt)?;
-            if partial_tr_path.is_file() {
-                let _ = write_file_atomic(&partial_tr_path, &tr_vtt);
-            }
-            let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
-                write_file_atomic(&final_dual_path, dual_content)?;
-                if partial_dual_path.is_file() {
-                    let _ = write_file_atomic(&partial_dual_path, dual_content);
-                }
-                Some(final_dual_path)
-            } else {
-                None
-            };
-            let final_progress = AiTranslationProgress {
-                job_id,
-                translated_cues: total_cues,
-                total_cues,
-                percent: 100,
-                provider_label,
-                model,
-                vtt_path: final_tr_path,
-                dual_vtt_path: dual_path_opt,
-                is_partial: false,
-                from_cache: false,
-            };
-            on_progress(final_progress.clone());
-            return Ok(final_progress);
-        }
 
         write_file_atomic(&partial_tr_path, &tr_vtt)?;
         let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
@@ -3020,8 +3523,8 @@ where
             translated_cues: translated_so_far,
             total_cues,
             percent,
-            provider_label,
-            model,
+            provider_label: active_b.provider_label.clone(),
+            model: active_b.model.clone(),
             vtt_path: partial_tr_path.clone(),
             dual_vtt_path: dual_path_opt,
             is_partial: true,
@@ -3047,13 +3550,19 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(AiSubtitleError::Cancelled);
             }
-            let prev_en = preceding_en_context(cues_en, &batch, 2);
+            let prev_en = preceding_en_context(&prepared_cues, &batch, 2);
+            let rolling_c = if ctx_window > 0 && !uses_compact_line_protocol(primary_backend.provider)
+            {
+                live_rolling_context_for_batch(&completed_ctx, &batch, ctx_window)
+            } else {
+                Vec::new()
+            };
             let http_c = http.clone();
             let primary_c = Arc::clone(&primary_backend);
             let fallback_c = Arc::clone(&google_fallback);
             let failover_c = Arc::clone(&google_failover_active);
             let media_c = media_ctx.clone();
-            let rolling_c = phase1_rolling_ctx.clone();
+            let glossary_c = Arc::clone(&glossary);
             let cancel_c = Arc::clone(&cancel);
             let limit_c = Arc::clone(&active_limit);
             let hits_c = Arc::clone(&rate_limit_hits);
@@ -3068,6 +3577,7 @@ where
                     &failover_c,
                     &batch,
                     &media_c,
+                    &glossary_c,
                     &prev_en,
                     &rolling_c,
                     tone,
@@ -3103,30 +3613,27 @@ where
             }
         }
 
-        apply_and_fanout(
+        if apply_and_fanout(
             &mut working_cues,
             &mut translated_so_far,
+            &mut completed_ctx,
             &batch,
             &translated_map,
-        );
+        ) {
+            fallback_batches += 1;
+        }
         completed_batches += 1;
 
         let is_last = completed_batches == total_batches;
-        let percent = if is_last {
-            100
-        } else {
-            ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8
-        };
-        let (provider_label, model) = current_backend_labels();
-
-        let tr_vtt = cues_to_vtt(&working_cues);
-        let dual_vtt = if generate_dual {
-            Some(cues_to_dual_vtt(&working_cues, cues_en))
-        } else {
-            None
-        };
-
         if !is_last {
+            let percent = ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8;
+            let active_b = current_backend();
+            let tr_vtt = cues_to_vtt(&working_cues);
+            let dual_vtt = if generate_dual {
+                Some(cues_to_dual_vtt(&working_cues, cues_en))
+            } else {
+                None
+            };
             write_file_atomic(&partial_tr_path, &tr_vtt)?;
             let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
                 write_file_atomic(&partial_dual_path, dual_content)?;
@@ -3139,47 +3646,62 @@ where
                 translated_cues: translated_so_far,
                 total_cues,
                 percent,
-                provider_label,
-                model,
+                provider_label: active_b.provider_label.clone(),
+                model: active_b.model.clone(),
                 vtt_path: partial_tr_path.clone(),
                 dual_vtt_path: dual_path_opt,
                 is_partial: true,
                 from_cache: false,
             });
         } else {
-            write_file_atomic(&final_tr_path, &tr_vtt)?;
-            // Keep partial file synchronized too in case MPV is reloading it in-place.
-            if partial_tr_path.is_file() {
-                let _ = write_file_atomic(&partial_tr_path, &tr_vtt);
-            }
-            let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
-                write_file_atomic(&final_dual_path, dual_content)?;
-                if partial_dual_path.is_file() {
-                    let _ = write_file_atomic(&partial_dual_path, dual_content);
-                }
-                Some(final_dual_path.clone())
-            } else {
-                None
-            };
-
-            let final_progress = AiTranslationProgress {
-                job_id,
-                translated_cues: total_cues,
-                total_cues,
-                percent: 100,
-                provider_label,
-                model,
-                vtt_path: final_tr_path,
-                dual_vtt_path: dual_path_opt,
-                is_partial: false,
-                from_cache: false,
-            };
+            let final_progress = finalize_output(
+                &working_cues,
+                current_backend(),
+                fallback_batches,
+                total_batches,
+            )?;
             on_progress(final_progress.clone());
             return Ok(final_progress);
         }
     }
 
     Err(AiSubtitleError::EmptySubtitles)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn translate_cues_with_resolved_backend_in_dir<F>(
+    http: &reqwest::Client,
+    backend: ResolvedAiBackend,
+    cfg: &AiSubtitleConfig,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    source_key: &str,
+    generate_dual: bool,
+    priority_time_sec: Option<f64>,
+    cancel: Arc<AtomicBool>,
+    cache_dir: &Path,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    translate_cues_with_resolved_backend_in_dir_with_hints(
+        http,
+        backend,
+        cfg,
+        job_id,
+        cues_en,
+        media_ctx,
+        &AiTranslateHints::default(),
+        source_key,
+        generate_dual,
+        priority_time_sec,
+        cancel,
+        cache_dir,
+        on_progress,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3220,6 +3742,89 @@ where
         priority_time_sec,
         cancel,
         cache_dir,
+        on_progress,
+    )
+    .await
+}
+
+/// Progressively translates English cues using a PRE-RESOLVED `ResolvedAiBackend` (zero double
+/// localhost probing) + `AiTranslateHints` (proper-noun glossary lock & smart SDH cleanup).
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_cues_with_resolved_backend<F>(
+    http: &reqwest::Client,
+    backend: ResolvedAiBackend,
+    cfg: &AiSubtitleConfig,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    hints: &AiTranslateHints,
+    source_key: &str,
+    generate_dual: bool,
+    priority_time_sec: Option<f64>,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    let cache_dir = ai_subtitle_cache_dir();
+    translate_cues_with_resolved_backend_in_dir_with_hints(
+        http,
+        backend,
+        cfg,
+        job_id,
+        cues_en,
+        media_ctx,
+        hints,
+        source_key,
+        generate_dual,
+        priority_time_sec,
+        cancel,
+        &cache_dir,
+        on_progress,
+    )
+    .await
+}
+
+/// Progressively translates English cues with explicit `AiTranslateHints`, resolving the active
+/// backend automatically if the caller has not already resolved it.
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_cues_with_ai_progressive_with_hints<F>(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    hints: &AiTranslateHints,
+    source_key: &str,
+    generate_dual: bool,
+    priority_time_sec: Option<f64>,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    if cues_en.is_empty() {
+        return Err(AiSubtitleError::EmptySubtitles);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiSubtitleError::Cancelled);
+    }
+    let backend = resolve_active_backend_with_preset(cfg, preferred_local_preset, http).await?;
+    translate_cues_with_resolved_backend(
+        http,
+        backend,
+        cfg,
+        job_id,
+        cues_en,
+        media_ctx,
+        hints,
+        source_key,
+        generate_dual,
+        priority_time_sec,
+        cancel,
         on_progress,
     )
     .await
@@ -3331,18 +3936,48 @@ where
 }
 
 // ============================================================================
-// ONLINE SUBTITLE DOWNLOADER (HTTP GZIP + RAW .GZ + .ZIP + UTF-8/16/CP1254/1252)
+// ONLINE SUBTITLE DOWNLOADER (DELEGATES TO `crate::core::subtitles`)
 // ============================================================================
 
-/// Downloads an online subtitle URL, transparently decompressing HTTP gzip, raw `.gz`, or `.zip`
-/// archives, decoding UTF-8/UTF-16/Windows-1254/1252, and parsing SRT/VTT/ASS cues.
+/// Downloads and strictly validates an online subtitle URL via `crate::core::subtitles::download_and_validate_subtitle_to_vtt`,
+/// returning its parsed cues.
+pub async fn download_and_validate_subtitle_cues(
+    http: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+    let validated = download_and_validate_subtitle_to_vtt(http, url, referer, false)
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+    let vtt_raw = fs::read_to_string(&validated.vtt_path)
+        .map_err(|e| AiSubtitleError::Network(format!("Önbellekteki altyazı okunamadı: {e}")))?;
+    let cues = parse_subtitle_cues(&vtt_raw);
+    if cues.is_empty() {
+        return Err(AiSubtitleError::EmptySubtitles);
+    }
+    Ok(cues)
+}
+
+/// Downloads an online subtitle URL, inferring required `Referer` headers (e.g. YIFY ZIPs),
+/// unpacking `.gz`/`.zip` via `crate::core::subtitles::unpack_subtitle_archive_bytes`, rejecting
+/// HTML error pages via `looks_like_html_or_error_page`, decoding UTF-8/UTF-16/CP1254 + mojibake
+/// repair, and parsing SRT/VTT/ASS/SSA/MicroDVD/SubViewer cues.
 pub async fn download_and_parse_subtitle_cues(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
-    let resp = http
-        .get(url)
-        .timeout(Duration::from_secs(15))
+    let trimmed = url.trim();
+    if is_fake_error_subtitle_url(trimmed) {
+        return Err(AiSubtitleError::Parse(
+            "Geçersiz veya hatalı eklenti altyazı bağlantısı.".into(),
+        ));
+    }
+
+    let mut req = http.get(trimmed).timeout(Duration::from_secs(15));
+    if let Some(referer) = infer_subtitle_referer(trimmed) {
+        req = req.header(reqwest::header::REFERER, referer);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| AiSubtitleError::Network(format!("Altyazı indirilemedi: {e}")))?;
@@ -3354,446 +3989,32 @@ pub async fn download_and_parse_subtitle_cues(
             message: format!("Altyazı sunucusu HTTP {} döndürdü.", status.as_u16()),
         });
     }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_SUBTITLE_RAW_BYTES as u64 {
+            return Err(AiSubtitleError::Parse(
+                "Altyazı yanıtı 16 MiB sınırını aşıyor.".into(),
+            ));
+        }
+    }
 
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| AiSubtitleError::Network(format!("Altyazı gövdesi okunamadı: {e}")))?;
 
-    let raw = unpack_subtitle_archive_bytes(&bytes)?;
+    let raw = unpack_subtitle_archive_bytes(&bytes)
+        .map_err(|e| AiSubtitleError::Parse(e.to_string()))?;
     let decoded = decode_subtitle_bytes(&raw);
+    if looks_like_html_or_error_page(&decoded) {
+        return Err(AiSubtitleError::Parse(
+            "Altyazı yerine HTML hata sayfası döndürüldü.".into(),
+        ));
+    }
     let cues = parse_subtitle_cues(&decoded);
     if cues.is_empty() {
         return Err(AiSubtitleError::EmptySubtitles);
     }
     Ok(cues)
-}
-
-fn unpack_subtitle_archive_bytes(bytes: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
-    // Raw GZIP stream (`1F 8B 08 ...`)
-    if bytes.len() >= 10 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
-        return gunzip_bytes(bytes);
-    }
-    // ZIP archive (`PK\x03\x04`)
-    if bytes.len() >= 30 && &bytes[0..4] == b"PK\x03\x04" {
-        return extract_subtitle_from_zip(bytes);
-    }
-    Ok(bytes.to_vec())
-}
-
-fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
-    if data.len() < 10 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 {
-        return Err(AiSubtitleError::Parse("Geçersiz gzip altyazı başlığı.".into()));
-    }
-    let flg = data[3];
-    let mut pos = 10usize;
-    // FEXTRA
-    if (flg & 0x04) != 0 {
-        if pos + 2 > data.len() {
-            return Err(AiSubtitleError::Parse("Bozuk gzip FEXTRA alanı.".into()));
-        }
-        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += 2 + xlen;
-    }
-    // FNAME
-    if (flg & 0x08) != 0 {
-        while pos < data.len() && data[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    // FCOMMENT
-    if (flg & 0x10) != 0 {
-        while pos < data.len() && data[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    // FHCRC
-    if (flg & 0x02) != 0 {
-        pos += 2;
-    }
-    if pos >= data.len() {
-        return Err(AiSubtitleError::Parse("Eksik gzip veri akışı.".into()));
-    }
-    inflate_rfc1951(&data[pos..])
-}
-
-fn extract_subtitle_from_zip(data: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
-    struct ZipEntry<'a> {
-        name: String,
-        method: u16,
-        payload: &'a [u8],
-    }
-
-    let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
-        buf.get(off..off + 2)
-            .map(|s| u16::from_le_bytes([s[0], s[1]]))
-    };
-    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
-        buf.get(off..off + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    };
-
-    let mut entries: Vec<ZipEntry<'_>> = Vec::new();
-
-    // Prefer Central Directory via EOCD (`PK\x05\x06`) so streaming ZIPs with data descriptors work!
-    let search_start = data.len().saturating_sub(65_557);
-    if let Some(eocd_rel) = data[search_start..]
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
-    {
-        let eocd = search_start + eocd_rel;
-        if let (Some(cd_size), Some(cd_off)) = (read_u32(data, eocd + 12), read_u32(data, eocd + 16))
-        {
-            let mut pos = cd_off as usize;
-            let cd_end = pos.saturating_add(cd_size as usize).min(data.len());
-            while pos + 46 <= cd_end && &data[pos..pos + 4] == b"PK\x01\x02" {
-                let method = read_u16(data, pos + 10).unwrap_or(0);
-                let comp_size = read_u32(data, pos + 20).unwrap_or(0) as usize;
-                let name_len = read_u16(data, pos + 28).unwrap_or(0) as usize;
-                let extra_len = read_u16(data, pos + 30).unwrap_or(0) as usize;
-                let comment_len = read_u16(data, pos + 32).unwrap_or(0) as usize;
-                let local_off = read_u32(data, pos + 42).unwrap_or(0) as usize;
-                let name = data
-                    .get(pos + 46..pos + 46 + name_len)
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default();
-
-                if local_off + 30 <= data.len() && &data[local_off..local_off + 4] == b"PK\x03\x04" {
-                    let l_name_len = read_u16(data, local_off + 26).unwrap_or(0) as usize;
-                    let l_extra_len = read_u16(data, local_off + 28).unwrap_or(0) as usize;
-                    let data_start = local_off + 30 + l_name_len + l_extra_len;
-                    let data_end = data_start.saturating_add(comp_size);
-                    if !name.ends_with('/') && data_end <= data.len() {
-                        entries.push(ZipEntry {
-                            name,
-                            method,
-                            payload: &data[data_start..data_end],
-                        });
-                    }
-                }
-                pos = pos
-                    .saturating_add(46)
-                    .saturating_add(name_len)
-                    .saturating_add(extra_len)
-                    .saturating_add(comment_len);
-            }
-        }
-    }
-
-    // Fallback: sequential local file header scan
-    if entries.is_empty() {
-        let mut pos = 0usize;
-        while pos + 30 <= data.len() && &data[pos..pos + 4] == b"PK\x03\x04" {
-            let method = read_u16(data, pos + 8).unwrap_or(0);
-            let comp_size = read_u32(data, pos + 18).unwrap_or(0) as usize;
-            let name_len = read_u16(data, pos + 26).unwrap_or(0) as usize;
-            let extra_len = read_u16(data, pos + 28).unwrap_or(0) as usize;
-            let name = data
-                .get(pos + 30..pos + 30 + name_len)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            let data_start = pos + 30 + name_len + extra_len;
-            let data_end = data_start.saturating_add(comp_size);
-            if data_end > data.len() {
-                break;
-            }
-            if !name.ends_with('/') && comp_size > 0 {
-                entries.push(ZipEntry {
-                    name,
-                    method,
-                    payload: &data[data_start..data_end],
-                });
-            }
-            pos = data_end;
-        }
-    }
-
-    let is_sub_ext = |name: &str| {
-        let l = name.to_ascii_lowercase();
-        l.ends_with(".srt")
-            || l.ends_with(".vtt")
-            || l.ends_with(".ass")
-            || l.ends_with(".ssa")
-            || l.ends_with(".sub")
-            || l.ends_with(".txt")
-    };
-
-    let chosen = entries
-        .iter()
-        .find(|e| is_sub_ext(&e.name))
-        .or_else(|| entries.first())
-        .ok_or_else(|| AiSubtitleError::Parse("ZIP arşivinde altyazı dosyası bulunamadı.".into()))?;
-
-    match chosen.method {
-        0 => Ok(chosen.payload.to_vec()),
-        8 => inflate_rfc1951(chosen.payload),
-        other => Err(AiSubtitleError::Parse(format!(
-            "Desteklenmeyen ZIP sıkıştırma yöntemi ({other})."
-        ))),
-    }
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    byte_pos: usize,
-    bit_buf: u32,
-    bit_cnt: u8,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_pos: 0,
-            bit_buf: 0,
-            bit_cnt: 0,
-        }
-    }
-
-    fn read_bits(&mut self, n: u8) -> Result<u32, AiSubtitleError> {
-        while self.bit_cnt < n {
-            if self.byte_pos >= self.data.len() {
-                return Err(AiSubtitleError::Parse("Sıkıştırılmış akış beklenmeden bitti.".into()));
-            }
-            self.bit_buf |= u32::from(self.data[self.byte_pos]) << self.bit_cnt;
-            self.byte_pos += 1;
-            self.bit_cnt += 8;
-        }
-        let mask = (1u32 << n) - 1;
-        let val = self.bit_buf & mask;
-        self.bit_buf >>= n;
-        self.bit_cnt -= n;
-        Ok(val)
-    }
-
-    fn align_to_byte(&mut self) {
-        let rem = self.bit_cnt % 8;
-        if rem > 0 {
-            self.bit_buf >>= rem;
-            self.bit_cnt -= rem;
-        }
-        // Return any whole buffered bytes back to byte_pos
-        while self.bit_cnt >= 8 {
-            self.byte_pos -= 1;
-            self.bit_cnt -= 8;
-        }
-        self.bit_buf = 0;
-        self.bit_cnt = 0;
-    }
-
-    fn read_u16_le(&mut self) -> Result<u16, AiSubtitleError> {
-        if self.byte_pos + 2 > self.data.len() {
-            return Err(AiSubtitleError::Parse("Sıkıştırılmış blok uzunluğu eksik.".into()));
-        }
-        let val = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
-        self.byte_pos += 2;
-        Ok(val)
-    }
-}
-
-struct CanonicalHuffman {
-    counts: [u16; 16],
-    first_code: [u32; 16],
-    offsets: [usize; 16],
-    symbols: Vec<u16>,
-}
-
-impl CanonicalHuffman {
-    fn from_lengths(lengths: &[u8]) -> Result<Self, AiSubtitleError> {
-        let mut counts = [0u16; 16];
-        for &len in lengths {
-            if len as usize >= counts.len() {
-                return Err(AiSubtitleError::Parse("Geçersiz Huffman kod uzunluğu.".into()));
-            }
-            if len > 0 {
-                counts[len as usize] += 1;
-            }
-        }
-        let mut first_code = [0u32; 16];
-        let mut offsets = [0usize; 16];
-        let mut code = 0u32;
-        let mut total = 0usize;
-        for bits in 1..=15 {
-            code = (code + u32::from(counts[bits - 1])) << 1;
-            first_code[bits] = code;
-            offsets[bits] = total;
-            total += counts[bits] as usize;
-        }
-        let mut symbols = vec![0u16; total];
-        let mut next_slot = offsets;
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                let idx = next_slot[len as usize];
-                symbols[idx] = sym as u16;
-                next_slot[len as usize] += 1;
-            }
-        }
-        Ok(Self {
-            counts,
-            first_code,
-            offsets,
-            symbols,
-        })
-    }
-
-    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, AiSubtitleError> {
-        let mut code = 0u32;
-        for bits in 1..=15 {
-            code = (code << 1) | reader.read_bits(1)?;
-            let cnt = u32::from(self.counts[bits]);
-            if cnt > 0 && code >= self.first_code[bits] && code < self.first_code[bits] + cnt {
-                let idx = self.offsets[bits] + (code - self.first_code[bits]) as usize;
-                return Ok(self.symbols[idx]);
-            }
-        }
-        Err(AiSubtitleError::Parse("Geçersiz Huffman sembolü.".into()))
-    }
-}
-
-fn inflate_rfc1951(input: &[u8]) -> Result<Vec<u8>, AiSubtitleError> {
-    const LEN_BASE: [usize; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u8; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [usize; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u8; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-    const CL_ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-
-    let mut reader = BitReader::new(input);
-    let mut out = Vec::new();
-
-    loop {
-        let bfinal = reader.read_bits(1)?;
-        let btype = reader.read_bits(2)?;
-
-        match btype {
-            0 => {
-                reader.align_to_byte();
-                let len = reader.read_u16_le()? as usize;
-                let nlen = reader.read_u16_le()?;
-                if (len as u16) != !nlen {
-                    return Err(AiSubtitleError::Parse("Bozuk deflate stored blok.".into()));
-                }
-                if reader.byte_pos + len > reader.data.len() {
-                    return Err(AiSubtitleError::Parse("Eksik deflate stored blok.".into()));
-                }
-                if out.len() + len > MAX_SUBTITLE_DECOMPRESSED_BYTES {
-                    return Err(AiSubtitleError::Parse("Altyazı boyutu sınırı aştı.".into()));
-                }
-                out.extend_from_slice(&reader.data[reader.byte_pos..reader.byte_pos + len]);
-                reader.byte_pos += len;
-            }
-            1 | 2 => {
-                let (litlen_tree, dist_tree) = if btype == 1 {
-                    let mut ll = [0u8; 288];
-                    ll[..144].fill(8);
-                    ll[144..256].fill(9);
-                    ll[256..280].fill(7);
-                    ll[280..288].fill(8);
-                    let dl = [5u8; 32];
-                    (
-                        CanonicalHuffman::from_lengths(&ll)?,
-                        CanonicalHuffman::from_lengths(&dl)?,
-                    )
-                } else {
-                    let hlit = reader.read_bits(5)? as usize + 257;
-                    let hdist = reader.read_bits(5)? as usize + 1;
-                    let hclen = reader.read_bits(4)? as usize + 4;
-                    let mut cl_lengths = [0u8; 19];
-                    for i in 0..hclen {
-                        cl_lengths[CL_ORDER[i]] = reader.read_bits(3)? as u8;
-                    }
-                    let cl_tree = CanonicalHuffman::from_lengths(&cl_lengths)?;
-                    let total_codes = hlit + hdist;
-                    let mut lengths = Vec::with_capacity(total_codes);
-                    while lengths.len() < total_codes {
-                        let sym = cl_tree.decode(&mut reader)?;
-                        match sym {
-                            0..=15 => lengths.push(sym as u8),
-                            16 => {
-                                let prev = *lengths.last().ok_or_else(|| {
-                                    AiSubtitleError::Parse("Geçersiz Huffman RLE(16).".into())
-                                })?;
-                                let repeat = reader.read_bits(2)? as usize + 3;
-                                lengths.resize((lengths.len() + repeat).min(total_codes), prev);
-                            }
-                            17 => {
-                                let repeat = reader.read_bits(3)? as usize + 3;
-                                lengths.resize((lengths.len() + repeat).min(total_codes), 0);
-                            }
-                            18 => {
-                                let repeat = reader.read_bits(7)? as usize + 11;
-                                lengths.resize((lengths.len() + repeat).min(total_codes), 0);
-                            }
-                            _ => {
-                                return Err(AiSubtitleError::Parse(
-                                    "Geçersiz Huffman kod uzunluğu sembolü.".into(),
-                                ))
-                            }
-                        }
-                    }
-                    (
-                        CanonicalHuffman::from_lengths(&lengths[..hlit])?,
-                        CanonicalHuffman::from_lengths(&lengths[hlit..hlit + hdist])?,
-                    )
-                };
-
-                loop {
-                    let sym = litlen_tree.decode(&mut reader)?;
-                    if sym < 256 {
-                        if out.len() >= MAX_SUBTITLE_DECOMPRESSED_BYTES {
-                            return Err(AiSubtitleError::Parse("Altyazı boyutu sınırı aştı.".into()));
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else {
-                        let len_idx = (sym as usize).saturating_sub(257);
-                        if len_idx >= LEN_BASE.len() {
-                            return Err(AiSubtitleError::Parse("Geçersiz deflate uzunluk kodu.".into()));
-                        }
-                        let length = LEN_BASE[len_idx] + reader.read_bits(LEN_EXTRA[len_idx])? as usize;
-                        let dist_sym = dist_tree.decode(&mut reader)? as usize;
-                        if dist_sym >= DIST_BASE.len() {
-                            return Err(AiSubtitleError::Parse("Geçersiz deflate mesafe kodu.".into()));
-                        }
-                        let dist =
-                            DIST_BASE[dist_sym] + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
-                        if dist == 0 || dist > out.len() {
-                            return Err(AiSubtitleError::Parse("Geçersiz deflate geri referansı.".into()));
-                        }
-                        if out.len() + length > MAX_SUBTITLE_DECOMPRESSED_BYTES {
-                            return Err(AiSubtitleError::Parse("Altyazı boyutu sınırı aştı.".into()));
-                        }
-                        for _ in 0..length {
-                            let b = out[out.len() - dist];
-                            out.push(b);
-                        }
-                    }
-                }
-            }
-            _ => return Err(AiSubtitleError::Parse("Geçersiz deflate blok tipi.".into())),
-        }
-
-        if bfinal == 1 {
-            break;
-        }
-    }
-
-    Ok(out)
 }
 
 // ============================================================================
@@ -4021,6 +4242,256 @@ pub async fn extract_embedded_subtitle_cues(
     .map_err(|e| AiSubtitleError::FfmpegUnavailable(format!("FFmpeg görevi başarısız: {e}")))?
 }
 
+async fn extract_single_ffmpeg_window(
+    ffmpeg_path: PathBuf,
+    url: String,
+    subtitle_stream_index: usize,
+    start_sec: f64,
+    window_dur_sec: f64,
+) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+    let map_spec = format!("0:s:{subtitle_stream_index}");
+    let start_arg = format!("{:.3}", start_sec.max(0.0));
+    let dur_arg = format!("{:.3}", window_dur_sec.max(1.0));
+
+    tokio::task::spawn_blocking(move || -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &start_arg,
+            "-t",
+            &dur_arg,
+            "-i",
+            &url,
+            "-vn",
+            "-an",
+            "-map",
+            &map_spec,
+            "-f",
+            "webvtt",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            AiSubtitleError::FfmpegUnavailable(format!("FFmpeg başlatılamadı: {e}"))
+        })?;
+
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(FFMPEG_WINDOW_TIMEOUT_SECS);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(AiSubtitleError::FfmpegUnavailable(
+                            "FFmpeg pencere çıkarma zaman aşımına uğradı.".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(AiSubtitleError::FfmpegUnavailable(format!(
+                        "FFmpeg işlem hatası: {e}"
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let err_txt = String::from_utf8_lossy(&stderr_bytes);
+            return Err(AiSubtitleError::FfmpegUnavailable(format!(
+                "FFmpeg çıkış kodu {:?}: {}",
+                status.code(),
+                truncate_err(&err_txt, 160)
+            )));
+        }
+
+        let decoded = decode_subtitle_bytes(&stdout_bytes);
+        let raw_cues = parse_subtitle_cues(&decoded);
+        if raw_cues.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Input seeking (`-ss` before `-i`) emits timestamps relative to `start_sec`;
+        // restore absolute media timestamps cleanly.
+        if start_sec > 0.0 {
+            let shifted = raw_cues
+                .into_iter()
+                .map(|c| SubtitleCue {
+                    start_sec: ((c.start_sec + start_sec) * 1000.0).round() / 1000.0,
+                    end_sec: ((c.end_sec + start_sec) * 1000.0).round() / 1000.0,
+                    text: c.text,
+                })
+                .collect();
+            Ok(shifted)
+        } else {
+            Ok(shift_cues(&raw_cues, 0.0))
+        }
+    })
+    .await
+    .map_err(|e| AiSubtitleError::FfmpegUnavailable(format!("FFmpeg görevi başarısız: {e}")))?
+}
+
+/// Fast dual-window embedded subtitle extractor using an explicit `ffmpeg` binary path.
+/// Runs 2 parallel fast input-seek calls (`-ss 120 -t 180` and `-ss (dur*0.72) -t 180` BEFORE `-i`,
+/// `-vn -an`, `CREATE_NO_WINDOW`) returning timestamp-adjusted anchor cues in ~1–2.5s!
+pub async fn extract_embedded_subtitle_windows_with_ffmpeg(
+    ffmpeg_path: &Path,
+    url: &str,
+    subtitle_stream_index: usize,
+    video_duration_sec: f64,
+) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+    if !ffmpeg_path.is_file() {
+        return Err(AiSubtitleError::FfmpegUnavailable(format!(
+            "FFmpeg bulunamadı: {}",
+            ffmpeg_path.display()
+        )));
+    }
+    let clean_url = url.trim().to_string();
+    if clean_url.is_empty() {
+        return Err(AiSubtitleError::FfmpegUnavailable(
+            "Medya adresi boş.".to_string(),
+        ));
+    }
+
+    let windows: Vec<(f64, f64)> = if video_duration_sec.is_finite() && video_duration_sec > 420.0 {
+        let w1_start = 120.0f64;
+        let w2_start = (video_duration_sec * 0.72)
+            .max(w1_start + 180.0)
+            .min((video_duration_sec - 60.0).max(w1_start + 180.0));
+        vec![(w1_start, 180.0), (w2_start, 180.0)]
+    } else if video_duration_sec.is_finite() && video_duration_sec > 120.0 {
+        let w1_start = 10.0f64;
+        let w2_start = (video_duration_sec * 0.65).max(w1_start + 50.0);
+        vec![(w1_start, 50.0), (w2_start, 50.0)]
+    } else {
+        let dur = if video_duration_sec.is_finite() && video_duration_sec > 1.0 {
+            video_duration_sec.min(180.0)
+        } else {
+            180.0
+        };
+        vec![(0.0, dur)]
+    };
+
+    let mut merged: Vec<SubtitleCue> = Vec::new();
+    let mut last_err: Option<AiSubtitleError> = None;
+
+    if windows.len() == 2 {
+        let (r1, r2) = tokio::join!(
+            extract_single_ffmpeg_window(
+                ffmpeg_path.to_path_buf(),
+                clean_url.clone(),
+                subtitle_stream_index,
+                windows[0].0,
+                windows[0].1,
+            ),
+            extract_single_ffmpeg_window(
+                ffmpeg_path.to_path_buf(),
+                clean_url,
+                subtitle_stream_index,
+                windows[1].0,
+                windows[1].1,
+            )
+        );
+        match r1 {
+            Ok(c) => merged.extend(c),
+            Err(e) => last_err = Some(e),
+        }
+        match r2 {
+            Ok(c) => merged.extend(c),
+            Err(e) => last_err = Some(e),
+        }
+    } else {
+        match extract_single_ffmpeg_window(
+            ffmpeg_path.to_path_buf(),
+            clean_url,
+            subtitle_stream_index,
+            windows[0].0,
+            windows[0].1,
+        )
+        .await
+        {
+            Ok(c) => merged.extend(c),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if merged.is_empty() {
+        return Err(last_err.unwrap_or(AiSubtitleError::EmptySubtitles));
+    }
+
+    merged.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    // Deduplicate identical (start_ms, text) cues across overlapping windows.
+    let mut deduped: Vec<SubtitleCue> = Vec::with_capacity(merged.len());
+    let mut seen: HashSet<(u64, String)> = HashSet::with_capacity(merged.len());
+    for cue in merged {
+        let key = ((cue.start_sec * 1000.0).round() as u64, cue.text.clone());
+        if seen.insert(key) {
+            deduped.push(cue);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Fast dual-window embedded subtitle extractor discovering `ffmpeg` automatically.
+/// Extracts 2 parallel 3-minute anchor windows (`-ss 120 -t 180` and `-ss (dur*0.72) -t 180`)
+/// via fast input seeking (`-vn -an`, `CREATE_NO_WINDOW`) for `< 2.5s` anchor auto-sync.
+pub async fn extract_embedded_subtitle_windows(
+    url: &str,
+    subtitle_stream_index: usize,
+    video_duration_sec: f64,
+) -> Result<Vec<SubtitleCue>, AiSubtitleError> {
+    let ffmpeg = discover_ffmpeg_path().ok_or_else(|| {
+        AiSubtitleError::FfmpegUnavailable(
+            "FFmpeg bulunamadı; gömülü altyazı pencereleri çıkarılamıyor.".to_string(),
+        )
+    })?;
+    extract_embedded_subtitle_windows_with_ffmpeg(
+        &ffmpeg,
+        url,
+        subtitle_stream_index,
+        video_duration_sec,
+    )
+    .await
+}
+
 // ============================================================================
 // HEALTH CHECK
 // ============================================================================
@@ -4058,6 +4529,7 @@ async fn test_resolved_ai_backend(
         &backend,
         &sample_batch,
         &media_ctx,
+        &[],
         &[],
         &[],
         tone,
@@ -4506,7 +4978,7 @@ mod tests {
                 model: "gpt-4o-mini".into(),
                 batch_size: 20,
                 context_window: 3,
-                tone: AiSubtitleTone::NaturalCinema,
+                ..Default::default()
             };
             let media_ctx = MediaSubtitleContext {
                 title: "Breaking Bad".into(),
@@ -4523,6 +4995,7 @@ mod tests {
             let http = reqwest::Client::new();
             let cancel = Arc::new(AtomicBool::new(false));
             let mut events = Vec::new();
+            let mut partial_existed_during_callback = false;
 
             let final_res = translate_cues_with_ai_progressive_in_dir(
                 &http,
@@ -4536,7 +5009,12 @@ mod tests {
                 None,
                 Arc::clone(&cancel),
                 &cache_dir,
-                |p| events.push(p),
+                |p| {
+                    if p.is_partial && p.vtt_path.is_file() {
+                        partial_existed_during_callback = true;
+                    }
+                    events.push(p);
+                },
             )
             .await
             .expect("progressive translation succeeds");
@@ -4546,7 +5024,14 @@ mod tests {
             assert!(events[0].is_partial);
             assert_eq!(events[0].translated_cues, 12);
             assert_eq!(events[0].total_cues, 32);
-            assert!(events[0].vtt_path.is_file());
+            assert!(
+                partial_existed_during_callback,
+                "partial VTT must exist on disk when partial progress callback fires"
+            );
+            assert!(
+                !events[0].vtt_path.exists(),
+                "partial VTT must be cleaned up automatically after final completion"
+            );
 
             assert!(!final_res.is_partial);
             assert!(!final_res.from_cache);
@@ -6240,5 +6725,522 @@ mod tests {
             srv.abort();
             let _ = fs::remove_dir_all(&cache_dir);
         });
+    }
+
+    #[test]
+    fn glossary_extraction_sdh_cleanup_and_content_hash() {
+        // 1. Smart SDH pre-cleanup
+        assert_eq!(clean_sdh_text("[music playing]"), "");
+        assert_eq!(clean_sdh_text("\u{266A} Dancing in the dark \u{266A}"), "");
+        assert_eq!(clean_sdh_text("(sighs) We have to move."), "We have to move.");
+        assert_eq!(
+            clean_sdh_text("MAN: Look out!\n- OLD WOMAN: Behind you!"),
+            "Look out!\n- Behind you!"
+        );
+        assert_eq!(
+            clean_sdh_text("<i>[whispering]</i> DR. HOUSE: It's never lupus."),
+            "It's never lupus."
+        );
+        assert_eq!(
+            clean_sdh_text("<i>DR. HOUSE: It's never lupus.</i>"),
+            "<i>It's never lupus.</i>"
+        );
+        // Must NOT strip mixed-case dialogue colons or timestamps!
+        assert_eq!(
+            clean_sdh_text("Wait: meet me at 10:30 sharp."),
+            "Wait: meet me at 10:30 sharp."
+        );
+        assert_eq!(clean_sdh_text("- [groans]\n- I'm fine."), "- I'm fine.");
+
+        // 2. Zero-latency proper-noun glossary pre-pass
+        let cues = vec![
+            SubtitleCue { start_sec: 1.0, end_sec: 3.0, text: "Tell Heisenberg we need more product in Albuquerque.".into() },
+            SubtitleCue { start_sec: 4.0, end_sec: 6.0, text: "I saw Skyler and Heisenberg leave Albuquerque yesterday.".into() },
+            SubtitleCue { start_sec: 7.0, end_sec: 9.0, text: "Nobody crosses Heisenberg in Albuquerque, understand?".into() },
+            SubtitleCue { start_sec: 10.0, end_sec: 12.0, text: "Maybe we call Skyler before dark.".into() },
+            SubtitleCue { start_sec: 13.0, end_sec: 15.0, text: "Tell Skyler it's over. WAIT!".into() },
+        ];
+        let cast = vec!["Bryan Cranston".to_string(), "Anna Gunn".to_string()];
+        let started = Instant::now();
+        let glossary = extract_proper_noun_glossary(&cues, Some("Breaking Bad"), &cast);
+        assert!(started.elapsed() < Duration::from_millis(20));
+        assert!(glossary.contains(&"Breaking Bad".to_string()));
+        assert!(glossary.contains(&"Heisenberg".to_string()));
+        assert!(glossary.contains(&"Albuquerque".to_string()));
+        assert!(glossary.contains(&"Skyler".to_string()));
+        assert!(glossary.contains(&"Bryan Cranston".to_string()));
+        assert!(!glossary.iter().any(|g| g.eq_ignore_ascii_case("Tell") || g.eq_ignore_ascii_case("Maybe") || g.eq_ignore_ascii_case("WAIT")));
+        assert!(glossary.len() <= 18);
+
+        // Prompt injection includes compact glossary line
+        let batch = vec![IndexedCue {
+            id: 1,
+            start_sec: 1.0,
+            end_sec: 3.0,
+            text: "Call Heisenberg.".into(),
+        }];
+        let compact_p = build_compact_user_prompt_with_glossary(
+            &batch,
+            &MediaSubtitleContext::default(),
+            &[],
+            &glossary,
+        );
+        assert!(compact_p.contains("Korunacak özel isimler: "));
+        assert!(compact_p.contains("Heisenberg"));
+        let json_p = build_user_prompt_with_glossary(
+            &batch,
+            &MediaSubtitleContext::default(),
+            &[],
+            &glossary,
+        );
+        assert!(json_p.contains("Korunacak özel isimler: "));
+        assert!(json_p.contains("Albuquerque"));
+
+        // 3. Content hash is deterministic and sensitive to content/timing changes
+        let h1 = hash_cues_content(&cues);
+        let h2 = hash_cues_content(&cues);
+        assert_eq!(h1, h2);
+        let mut modified = cues.clone();
+        modified[0].text.push('!');
+        assert_ne!(h1, hash_cues_content(&modified));
+    }
+
+    #[test]
+    fn dedup_playback_cursor_priority_translates_repeated_cues_in_batch0() {
+        // "Yes." appears at 10s (id=1), 1502s (id=26), and 2400s (id=40).
+        // When resuming at 1500s, rep MUST be id=26 so "Yes." translates in Batch 0!
+        let mut cues: Vec<SubtitleCue> = Vec::new();
+        for i in 1..=40usize {
+            let t = if i <= 25 {
+                i as f64 * 10.0
+            } else {
+                1500.0 + (i - 25) as f64 * 2.0
+            };
+            let text = match i {
+                1 | 26 | 40 => "Yes.".to_string(),
+                2 | 27 => "Wait.".to_string(),
+                _ => format!("Unique line #{i}"),
+            };
+            cues.push(SubtitleCue {
+                start_sec: t,
+                end_sec: t + 1.5,
+                text,
+            });
+        }
+
+        let (unique, fanout) = deduplicate_cues_for_translation_with_priority(&cues, Some(1500.0));
+        let yes_cue = unique.iter().find(|c| c.text == "Yes.").unwrap();
+        assert_eq!(
+            yes_cue.id, 26,
+            "representative for 'Yes.' must be occurrence #26 (>= 1500s), got #{}",
+            yes_cue.id
+        );
+        assert_eq!(fanout.get(&26), Some(&vec![1, 26, 40]));
+
+        let wait_cue = unique.iter().find(|c| c.text == "Wait.").unwrap();
+        assert_eq!(wait_cue.id, 27);
+        assert_eq!(fanout.get(&27), Some(&vec![2, 27]));
+
+        let batches = build_priority_batches(&unique, Some(1500.0), 6, 15);
+        let batch0_ids: Vec<usize> = batches[0].iter().map(|c| c.id).collect();
+        assert!(
+            batch0_ids.contains(&26) && batch0_ids.contains(&27),
+            "Batch 0 at cursor 1500s must immediately include repeated 'Yes.' (#26) and 'Wait.' (#27): {:?}",
+            batch0_ids
+        );
+    }
+
+    #[test]
+    fn live_btreemap_rolling_context_updates_across_phase2_waves() {
+        crate::tokio_runtime().block_on(async {
+            let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let prompts_srv = Arc::clone(&seen_prompts);
+
+            let (base_url, srv) = spawn_mock_http_server(move |_path, _hdrs, body| {
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let user_msg = req["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                prompts_srv.lock().unwrap().push(user_msg.clone());
+                let items = extract_ids_and_en_from_prompt(&user_msg);
+                let out_items: Vec<Value> = items
+                    .into_iter()
+                    .map(|(id, _)| json!({ "id": id, "tr": format!("CanliBaglamTR-{id}") }))
+                    .collect();
+                let content = serde_json::to_string(&json!({ "items": out_items })).unwrap();
+                (
+                    200,
+                    serde_json::to_string(&json!({
+                        "choices": [{ "message": { "content": content } }]
+                    }))
+                    .unwrap(),
+                )
+            })
+            .await;
+
+            // BuiltinLocal (JSON mode, first=8, steady=14, concurrency=2): 50 cues -> 4 batches:
+            // Batch 0: 1..=8, Batch 1: 9..=22, Batch 2: 23..=36, Batch 3: 37..=50.
+            // Because concurrency=2, Batch 3 spawns AFTER Batch 1 or 2 finishes, so Batch 3 MUST see
+            // freshly translated Phase 2 rolling context (id > 8), NOT frozen Batch 0 context!
+            let cues_en: Vec<SubtitleCue> = (1..=50)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64 * 2.0,
+                    end_sec: i as f64 * 2.0 + 1.5,
+                    text: format!("Dialogue cue number {i}."),
+                })
+                .collect();
+
+            let backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::BuiltinLocal,
+                base_url: format!("{base_url}/v1"),
+                api_key: None,
+                model: "gemma-3-4b".into(),
+                provider_label: "Ücretsiz Yerel AI".into(),
+            };
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::BuiltinLocal,
+                context_window: 3,
+                ..Default::default()
+            };
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-live-ctx-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let http = reqwest::Client::new();
+            let _ = translate_cues_with_resolved_backend_in_dir_with_hints(
+                &http,
+                backend,
+                &cfg,
+                801,
+                &cues_en,
+                &MediaSubtitleContext::default(),
+                &AiTranslateHints::default(),
+                "mock://live-ctx",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("live rolling context translation succeeds");
+
+            let prompts = seen_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 4);
+            let last_prompt = prompts.last().unwrap();
+            assert!(
+                last_prompt.contains("CanliBaglamTR-22")
+                    || last_prompt.contains("CanliBaglamTR-36"),
+                "later Phase 2 batch must receive live updated rolling context (not frozen Batch 0!): {last_prompt}"
+            );
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    #[test]
+    fn content_hashed_cache_fallback_guard_lru_eviction_and_sdh_pipeline() {
+        crate::tokio_runtime().block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_srv = Arc::clone(&calls);
+            let fail_parse = Arc::new(AtomicBool::new(false));
+            let fail_srv = Arc::clone(&fail_parse);
+
+            let (base_url, srv) = spawn_mock_http_server(move |_path, _hdrs, body| {
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                if fail_srv.load(Ordering::SeqCst) {
+                    // Return unparseable garbage so batch falls back to raw English!
+                    return (
+                        200,
+                        json!({ "choices": [{ "message": { "content": "totally unparseable gibberish" } }] })
+                            .to_string(),
+                    );
+                }
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let user_msg = req["messages"][1]["content"].as_str().unwrap_or("");
+                let items = extract_ids_and_en_from_prompt(user_msg);
+                let lines: Vec<String> = items
+                    .into_iter()
+                    .map(|(id, en)| format!("{id}|TR({en})"))
+                    .collect();
+                (
+                    200,
+                    json!({ "choices": [{ "message": { "content": lines.join("\n") } }] })
+                        .to_string(),
+                )
+            })
+            .await;
+
+            let cues = vec![
+                SubtitleCue { start_sec: 1.0, end_sec: 2.0, text: "[music playing]".into() },
+                SubtitleCue { start_sec: 3.0, end_sec: 4.5, text: "MAN: Hello Heisenberg.".into() },
+                SubtitleCue { start_sec: 5.0, end_sec: 6.5, text: "(sighs) Let's go.".into() },
+            ];
+            let backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::OpenAiCompatible,
+                base_url: format!("{base_url}/v1"),
+                api_key: Some("sk-test".into()),
+                model: "gpt-4o-mini".into(),
+                provider_label: "OpenAI Uyumlu".into(),
+            };
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::OpenAiCompatible,
+                api_key: "sk-test".into(),
+                ..Default::default()
+            };
+            let hints = AiTranslateHints {
+                title: Some("Breaking Bad".into()),
+                cast_names: vec!["Bryan Cranston".into()],
+                strip_sdh: true,
+            };
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-cache-guard-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let http = reqwest::Client::new();
+
+            // 1. >10% fallback batch MUST NOT pollute persistent final_tr_path!
+            fail_parse.store(true, Ordering::SeqCst);
+            let bad_res = translate_cues_with_resolved_backend_in_dir_with_hints(
+                &http,
+                backend.clone(),
+                &cfg,
+                901,
+                &cues,
+                &MediaSubtitleContext::default(),
+                &hints,
+                "https://debrid-1.example/token-aaa/movie.mkv|embedded:0",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("fallback run still returns ephemeral output");
+            assert!(bad_res.vtt_path.to_string_lossy().contains("_uncached_"));
+            assert!(!bad_res.from_cache);
+
+            // 2. Subsequent healthy run does NOT hit poisoned cache and translates cleanly (skipping [music playing]!)
+            fail_parse.store(false, Ordering::SeqCst);
+            let calls_before = calls.load(Ordering::SeqCst);
+            let good_res = translate_cues_with_resolved_backend_in_dir_with_hints(
+                &http,
+                backend.clone(),
+                &cfg,
+                902,
+                &cues,
+                &MediaSubtitleContext::default(),
+                &hints,
+                "https://debrid-1.example/token-aaa/movie.mkv|embedded:0",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("healthy translation succeeds");
+            assert!(!good_res.from_cache);
+            assert!(calls.load(Ordering::SeqCst) > calls_before);
+            let good_vtt = fs::read_to_string(&good_res.vtt_path).unwrap();
+            assert!(!good_vtt.contains("[music playing]"), "pure SDH cue must be stripped");
+            assert!(good_vtt.contains("TR(Hello Heisenberg.)"));
+            assert!(good_vtt.contains("TR(Let's go.)"));
+
+            // 3. Re-watching via a COMPLETELY DIFFERENT volatile Debrid URL hits 0ms content-hashed cache!
+            let calls_after_good = calls.load(Ordering::SeqCst);
+            let rewatched = translate_cues_with_resolved_backend_in_dir_with_hints(
+                &http,
+                backend.clone(),
+                &cfg,
+                903,
+                &cues,
+                &MediaSubtitleContext::default(),
+                &hints,
+                "https://debrid-99.example/brand-new-volatile-token/movie.mkv|embedded:0",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("volatile Debrid URL re-watch must hit content-hashed cache");
+            assert!(rewatched.from_cache);
+            assert_eq!(calls.load(Ordering::SeqCst), calls_after_good);
+
+            // 4. All-SDH edge case falls back safely to original cues instead of empty output
+            let all_sdh = vec![
+                SubtitleCue { start_sec: 1.0, end_sec: 2.0, text: "(applause)".into() },
+                SubtitleCue { start_sec: 3.0, end_sec: 4.0, text: "[cheering]".into() },
+            ];
+            let sdh_fallback = translate_cues_with_resolved_backend_in_dir_with_hints(
+                &http,
+                backend,
+                &cfg,
+                904,
+                &all_sdh,
+                &MediaSubtitleContext::default(),
+                &hints,
+                "mock://all-sdh",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("all-SDH fallback must not fail or produce empty VTT");
+            let sdh_vtt = fs::read_to_string(&sdh_fallback.vtt_path).unwrap();
+            assert!(sdh_vtt.contains("TR((applause))"));
+
+            // 5. LRU eviction enforces max_files & max_bytes while keeping protected files
+            let lru_dir = std::env::temp_dir().join(format!(
+                "aether-lru-cache-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&lru_dir).unwrap();
+            let mut paths = Vec::new();
+            for i in 0..8usize {
+                let p = lru_dir.join(format!("entry_{i:02}_tr.vtt"));
+                write_file_atomic(&p, &"A".repeat(1024)).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                paths.push(p);
+            }
+            // Also test repeated atomic overwrite of an existing file via MoveFileExW
+            for round in 0..5 {
+                write_file_atomic(&paths[7], &format!("WEBVTT\n\nround-{round}\n")).unwrap();
+            }
+            assert!(fs::read_to_string(&paths[7]).unwrap().contains("round-4"));
+
+            enforce_ai_cache_limits(&lru_dir, 4, 1024 * 1024, &[paths[0].as_path()]);
+            let remaining: Vec<PathBuf> = fs::read_dir(&lru_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(remaining.len(), 4);
+            assert!(paths[0].is_file(), "protected keep_path must never be evicted");
+            assert!(paths[7].is_file(), "newest entry must remain");
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+            let _ = fs::remove_dir_all(&lru_dir);
+        });
+    }
+
+    #[test]
+    fn downloader_reuses_subtitles_rs_rejecting_html_and_filtering_zip_junk() {
+        crate::tokio_runtime().block_on(async {
+            let (base_url, srv) = spawn_mock_http_server(|path, _hdrs, _| {
+                if path == "/error.html" {
+                    return (
+                        200,
+                        "<!DOCTYPE html><html><head><title>403 Forbidden</title></head><body>Cloudflare</body></html>".into(),
+                    );
+                }
+                (404, "not found".into())
+            })
+            .await;
+
+            let http = ai_subtitle_pooled_client();
+            let html_err = download_and_parse_subtitle_cues(http, &format!("{base_url}/error.html"))
+                .await
+                .unwrap_err();
+            assert!(matches!(html_err, AiSubtitleError::Parse(_)));
+
+            let fake_err = download_and_parse_subtitle_cues(
+                http,
+                "https://subsource.strem.top/error-subtitle/error_api_key_missing.srt",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(fake_err, AiSubtitleError::Parse(_)));
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn live_ffmpeg_dual_window_extraction_and_anchor_sync() {
+        let Some(ffmpeg) = discover_ffmpeg_path() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-ffmpeg-win-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let srt_path = dir.join("en.srt");
+        let mkv_path = dir.join("windowed.mkv");
+
+        // Build a 16-second clip with 12 cues and verify dual/single window extraction restores timestamps cleanly.
+        let mut srt = String::new();
+        for i in 0..12 {
+            let s = i as f64 * 1.2 + 0.5;
+            let e = s + 0.9;
+            srt.push_str(&format!(
+                "{}\n00:00:{:02},{:03} --> 00:00:{:02},{:03}\nEmbedded anchor line #{i}.\n\n",
+                i + 1,
+                s as u32,
+                ((s.fract()) * 1000.0).round() as u32,
+                e as u32,
+                ((e.fract()) * 1000.0).round() as u32,
+            ));
+        }
+        fs::write(&srt_path, &srt).unwrap();
+
+        let mut mux = Command::new(&ffmpeg);
+        mux.args([
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x90:d=16:r=5",
+            "-i",
+        ])
+        .arg(&srt_path)
+        .args(["-c:v", "mpeg4", "-c:s", "srt"])
+        .arg(&mkv_path);
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            mux.creation_flags(0x0800_0000);
+        }
+
+        let status = mux.status().expect("spawn ffmpeg mux");
+        assert!(status.success(), "ffmpeg mux windowed.mkv failed");
+
+        crate::tokio_runtime().block_on(async {
+            let mkv_str = mkv_path.to_string_lossy().to_string();
+            let extracted = extract_embedded_subtitle_windows_with_ffmpeg(&ffmpeg, &mkv_str, 0, 16.0)
+                .await
+                .expect("window extraction succeeds");
+            assert_eq!(extracted.len(), 12);
+            assert!((extracted[0].start_sec - 0.5).abs() < 0.15);
+            assert!((extracted[11].start_sec - 13.7).abs() < 0.15);
+
+            // Feed extracted embedded cues into pure-Rust anchor sync against +3.4s shifted online cues!
+            let shifted_online: Vec<SubtitleCue> = extracted
+                .iter()
+                .map(|c| SubtitleCue {
+                    start_sec: c.start_sec + 3.4,
+                    end_sec: c.end_sec + 3.4,
+                    text: format!("TR: {}", c.text),
+                })
+                .collect();
+            let sync = crate::core::subtitles::compute_anchor_alignment(&extracted, &shifted_online)
+                .expect("anchor alignment must lock onto shifted online subtitle");
+            assert!((sync.affine_a - 1.0).abs() < 0.005);
+            assert!((sync.offset_b - (-3.4)).abs() < 0.25);
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

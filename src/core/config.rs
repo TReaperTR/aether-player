@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -563,6 +564,8 @@ pub struct AiSubtitleConfig {
     #[serde(default = "default_ai_sub_context_window")]
     pub context_window: usize,
     pub tone: AiSubtitleTone,
+    #[serde(default = "default_true")]
+    pub strip_sdh: bool,
 }
 
 impl Default for AiSubtitleConfig {
@@ -575,6 +578,7 @@ impl Default for AiSubtitleConfig {
             batch_size: default_ai_sub_batch_size(),
             context_window: default_ai_sub_context_window(),
             tone: AiSubtitleTone::NaturalCinema,
+            strip_sdh: true,
         }
     }
 }
@@ -756,6 +760,16 @@ pub struct AppConfig {
     pub ai_sub: AiSubtitleConfig,
     #[serde(default)]
     pub ai_sub_local_preset: LocalAiModelPreset,
+    #[serde(default = "default_true")]
+    pub auto_play_next_episode: bool,
+    #[serde(default)]
+    pub auto_skip_recap: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub dismissed_update_version: Option<String>,
+    #[serde(default)]
+    pub dismissed_ids: HashSet<String>,
 }
 
 impl Default for AppConfig {
@@ -790,6 +804,11 @@ impl Default for AppConfig {
             night_mode_audio: false,
             ai_sub: AiSubtitleConfig::default(),
             ai_sub_local_preset: LocalAiModelPreset::default(),
+            auto_play_next_episode: true,
+            auto_skip_recap: false,
+            auto_check_updates: true,
+            dismissed_update_version: None,
+            dismissed_ids: HashSet::new(),
         }
     }
 }
@@ -824,6 +843,42 @@ impl AppConfig {
             }
         }
         self.recent_searches = deduped;
+
+        if let Some(ref ver) = self.dismissed_update_version {
+            let clean = ver.trim();
+            if clean.is_empty() {
+                self.dismissed_update_version = None;
+            } else if clean.len() != ver.len() {
+                self.dismissed_update_version = Some(clean.to_string());
+            }
+        }
+        self.dismissed_ids = self
+            .dismissed_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+    }
+
+    pub fn dismiss_title(&mut self, id: &str) -> bool {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.dismissed_ids.insert(clean.to_string())
+    }
+
+    pub fn undismiss_title(&mut self, id: &str) -> bool {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.dismissed_ids.remove(clean)
+    }
+
+    pub fn is_title_dismissed(&self, id: &str) -> bool {
+        let clean = id.trim();
+        !clean.is_empty() && self.dismissed_ids.contains(clean)
     }
 
     /// Prepends a query to `recent_searches` (deduplicated case-insensitively, capped at 10).
@@ -1170,6 +1225,7 @@ mod tests {
             batch_size: 999,
             context_window: 99,
             tone: AiSubtitleTone::Casual,
+            strip_sdh: true,
         };
         cfg.sanitize();
         assert_eq!(cfg.api_key, "AIzaTestKey123");
@@ -1286,5 +1342,72 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize AppConfig");
         assert_eq!(parsed.ai_sub.provider, AiSubtitleProvider::BuiltinLocal);
         assert_eq!(parsed.ai_sub_local_preset, LocalAiModelPreset::Qwen25_7B);
+    }
+
+    #[test]
+    fn v050_preferences_legacy_deserialization_and_sanitization() {
+        // Legacy config.json from v0.4.0 omitting all v0.5.0 fields & ai_sub.strip_sdh
+        let legacy_json = r#"{
+            "theme": "netflix",
+            "ai_sub": {
+                "provider": "gemini",
+                "api_key": "",
+                "base_url": "",
+                "model": "gemini-2.5-flash",
+                "batch_size": 35,
+                "context_window": 3,
+                "tone": "natural_cinema"
+            }
+        }"#;
+        let legacy: AppConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy v0.4.0 config.json");
+        assert_eq!(legacy.theme, ThemeId::Netflix);
+        assert!(legacy.auto_play_next_episode);
+        assert!(!legacy.auto_skip_recap);
+        assert!(legacy.auto_check_updates);
+        assert!(legacy.dismissed_update_version.is_none());
+        assert!(legacy.dismissed_ids.is_empty());
+        assert!(legacy.ai_sub.strip_sdh);
+
+        // AppConfig::default() matches exact v0.5.0 defaults
+        let defaults = AppConfig::default();
+        assert!(defaults.auto_play_next_episode);
+        assert!(!defaults.auto_skip_recap);
+        assert!(defaults.auto_check_updates);
+        assert!(defaults.dismissed_update_version.is_none());
+        assert!(defaults.dismissed_ids.is_empty());
+        assert!(defaults.ai_sub.strip_sdh);
+
+        // Roundtrip + sanitize + dismiss helpers
+        let mut cfg = AppConfig::default();
+        cfg.auto_play_next_episode = false;
+        cfg.auto_skip_recap = true;
+        cfg.auto_check_updates = false;
+        cfg.ai_sub.strip_sdh = false;
+        cfg.dismissed_update_version = Some("  v0.5.1  ".to_string());
+        cfg.dismissed_ids.insert("  ".to_string());
+        cfg.dismissed_ids.insert("  tt1234567  ".to_string());
+        assert!(cfg.dismiss_title("tt7654321"));
+        assert!(!cfg.dismiss_title("tt7654321"));
+        assert!(cfg.is_title_dismissed("tt7654321"));
+        cfg.sanitize();
+        assert_eq!(cfg.dismissed_update_version.as_deref(), Some("v0.5.1"));
+        assert_eq!(cfg.dismissed_ids.len(), 2);
+        assert!(cfg.is_title_dismissed("tt1234567"));
+
+        let json = serde_json::to_string(&cfg).expect("serialize v0.5.0 config");
+        let mut roundtrip: AppConfig =
+            serde_json::from_str(&json).expect("deserialize v0.5.0 config");
+        assert!(!roundtrip.auto_play_next_episode);
+        assert!(roundtrip.auto_skip_recap);
+        assert!(!roundtrip.auto_check_updates);
+        assert!(!roundtrip.ai_sub.strip_sdh);
+        assert_eq!(roundtrip.dismissed_update_version.as_deref(), Some("v0.5.1"));
+        assert!(roundtrip.undismiss_title("tt1234567"));
+        assert!(!roundtrip.is_title_dismissed("tt1234567"));
+
+        roundtrip.dismissed_update_version = Some("   ".to_string());
+        roundtrip.sanitize();
+        assert!(roundtrip.dismissed_update_version.is_none());
     }
 }

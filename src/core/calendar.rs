@@ -361,8 +361,10 @@ pub fn format_countdown_tr(air_date: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-/// Determines whether a calendar episode has already been watched by inspecting `LibraryEntry`'s
-/// `(last_season, last_episode_num)`, resume progress, and `WatchStatus::Completed` state.
+/// Determines whether a calendar episode has already been watched by consulting
+/// `LibraryEntry::is_episode_watched(season, episode)` (per-episode `watched_episodes` set,
+/// or legacy `(last_season, last_episode_num)` watermark with `>= 90%` / `flagged_watched` /
+/// `Completed` guard — never marking a <=5s accidental open as watched).
 pub fn is_calendar_episode_watched(
     entry: &LibraryEntry,
     season: u32,
@@ -374,16 +376,15 @@ pub fn is_calendar_episode_watched(
         return false;
     }
 
-    if let (Some(ls), Some(le)) = (entry.last_season, entry.last_episode_num) {
-        if (season, episode) < (ls, le) {
-            return true;
-        }
-        if (season, episode) == (ls, le) {
-            let mid_episode = entry.resume_position_sec > 5.0
-                && entry.duration_sec > 1.0
-                && entry.progress_ratio() < 0.90;
-            return !mid_episode;
-        }
+    if entry.is_episode_watched(season, episode) {
+        return true;
+    }
+
+    if !entry.watched_episodes.is_empty() {
+        return false;
+    }
+
+    if entry.last_season.is_some() && entry.last_episode_num.is_some() {
         if (entry.status == Some(WatchStatus::Completed) || entry.flagged_watched)
             && entry.effective_last_watched().date_naive() >= air_date
         {
@@ -727,6 +728,7 @@ mod tests {
             stremio_poster_shape: None,
             stremio_no_notif: false,
             synced_from_stremio: false,
+            watched_episodes: HashSet::new(),
         }
     }
 
@@ -1107,5 +1109,45 @@ mod tests {
         assert!(sched.is_fresh_at(Utc::now()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calendar_three_second_accidental_play_is_not_marked_watched() {
+        use crate::core::library::episode_key;
+
+        let today = NaiveDate::from_ymd_opt(2026, 2, 11).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 2, 12).unwrap();
+
+        // 1. 3-second accidental open on current episode -> MUST NOT be watched!
+        let mut accidental =
+            sample_series_entry("tt12637874", "Fallout", WatchStatus::Watching);
+        accidental.last_season = Some(2);
+        accidental.last_episode_num = Some(4);
+        accidental.resume_position_sec = 3.0;
+        accidental.duration_sec = 3000.0;
+        assert!(
+            !is_calendar_episode_watched(&accidental, 2, 4, today, today),
+            "3-second accidental open must NOT be marked watched"
+        );
+        // Strictly earlier episode still treated as watched via legacy fallback
+        assert!(is_calendar_episode_watched(&accidental, 2, 3, yesterday, today));
+
+        // 2. Zero-second Stremio cloud timeOffset == 0 -> MUST NOT be watched!
+        let mut zero_offset =
+            sample_series_entry("tt12637874", "Fallout", WatchStatus::Watching);
+        zero_offset.last_season = Some(2);
+        zero_offset.last_episode_num = Some(4);
+        zero_offset.resume_position_sec = 0.0;
+        zero_offset.duration_sec = 0.0;
+        assert!(!is_calendar_episode_watched(&zero_offset, 2, 4, today, today));
+
+        // 3. Explicit watched_episodes hit IS marked watched (except future air dates!)
+        let mut explicit =
+            sample_series_entry("tt11280740", "Severance", WatchStatus::Watching);
+        explicit.watched_episodes.insert(episode_key(2, 4));
+        assert!(is_calendar_episode_watched(&explicit, 2, 4, today, today));
+        assert!(!is_calendar_episode_watched(&explicit, 2, 3, yesterday, today));
+        assert!(!is_calendar_episode_watched(&explicit, 2, 4, tomorrow, today));
     }
 }

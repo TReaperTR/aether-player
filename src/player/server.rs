@@ -1057,8 +1057,11 @@ impl Default for StreamingBridge {
 
 fn normalize_tracker_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let stripped = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("tracker:") {
-        trimmed[8..].trim()
+    let stripped = if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tracker:"))
+    {
+        trimmed.get(8..).map(str::trim).unwrap_or("")
     } else {
         trimmed
     };
@@ -1783,5 +1786,21 @@ mod tests {
             shutdown_managed_streaming_server();
             assert!(managed_streaming_server_pid().is_none());
         }
+    }
+
+    #[test]
+    fn normalize_tracker_url_handles_non_ascii_utf8_without_panicking() {
+        // Multi-byte UTF-8 where byte index 8 splits a 2-byte Turkish char ('ş' at bytes 7..9)
+        assert_eq!(normalize_tracker_url("ağaçları://example.com"), None);
+        assert_eq!(normalize_tracker_url("🎬🔥📺tracker:udp://t.example:80"), None);
+        assert_eq!(normalize_tracker_url("şğü"), None);
+        assert_eq!(
+            normalize_tracker_url("  TRACKER:udp://tracker.opentrackr.org:1337/announce  "),
+            Some("udp://tracker.opentrackr.org:1337/announce".to_string())
+        );
+        assert_eq!(
+            normalize_tracker_url("https://tracker.example/announce"),
+            Some("https://tracker.example/announce".to_string())
+        );
     }
 }

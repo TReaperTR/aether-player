@@ -12,9 +12,7 @@ pub mod ui;
 #[cfg(has_app)]
 pub mod app;
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -238,10 +236,18 @@ pub fn clear_disk_image_cache() -> Result<(usize, u64), String> {
     clear_disk_image_cache_in_dir(disk_cache_dir())
 }
 
+/// Deterministic 64-bit FNV-1a hash (stable across Rust compiler/toolchain upgrades).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn image_cache_path(uri: &str) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    uri.hash(&mut hasher);
-    image_cache_dir().join(format!("{:016x}.img", hasher.finish()))
+    image_cache_dir().join(format!("{:016x}.img", fnv1a_64(uri.as_bytes())))
 }
 
 fn detect_image_content_type(bytes: &[u8]) -> &'static str {
@@ -550,8 +556,41 @@ fn run_bootstrap_window() {
     });
 }
 
+/// Parses `--updated-from=<ver>` (or `--updated-from <ver>`) from an argument iterator.
+pub fn parse_updated_from_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref().trim();
+        if let Some(val) = s.strip_prefix("--updated-from=") {
+            let clean = val.trim();
+            if !clean.is_empty() && clean.len() <= 64 {
+                return Some(clean.to_string());
+            }
+        } else if s == "--updated-from" {
+            if let Some(next) = iter.next() {
+                let clean = next.as_ref().trim();
+                if !clean.is_empty() && clean.len() <= 64 {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns the previous version passed via `--updated-from=<ver>` after a 1-click self-update.
+pub fn cli_updated_from_version() -> Option<String> {
+    parse_updated_from_arg(std::env::args().skip(1))
+}
+
 fn main() {
     prune_disk_image_cache_if_needed(DISK_IMAGE_CACHE_MAX_FILES, DISK_IMAGE_CACHE_MAX_BYTES);
+    #[cfg(has_core)]
+    crate::core::updater::cleanup_old_update_artifacts_async();
 
     #[cfg(has_app)]
     {
@@ -596,7 +635,39 @@ mod bootstrap_tests {
         let ua = gpui::http_client::HttpClient::user_agent(&client)
             .and_then(|v| v.to_str().ok());
         assert_eq!(ua, Some(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))));
-        assert_eq!(ua, Some("AetherPlayer/0.4.0"));
+        assert_eq!(ua, Some("AetherPlayer/0.5.0"));
+    }
+
+    #[test]
+    fn fnv1a_image_cache_path_is_deterministic_across_runs() {
+        // Known FNV-1a 64-bit vectors
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+
+        let url = "https://images.metahub.space/poster/medium/tt15239678/img";
+        let p1 = image_cache_path(url);
+        let p2 = image_cache_path(url);
+        assert_eq!(p1, p2);
+        let fname = p1.file_name().unwrap().to_str().unwrap();
+        assert_eq!(fname, format!("{:016x}.img", fnv1a_64(url.as_bytes())));
+    }
+
+    #[test]
+    fn parse_updated_from_cli_flag_handles_equals_space_and_absent_forms() {
+        assert_eq!(
+            parse_updated_from_arg(["--updated-from=0.4.0"]),
+            Some("0.4.0".to_string())
+        );
+        assert_eq!(
+            parse_updated_from_arg(["--smoke-test", "--updated-from", "0.4.0"]),
+            Some("0.4.0".to_string())
+        );
+        assert_eq!(parse_updated_from_arg(["--updated-from="]), None);
+        assert_eq!(parse_updated_from_arg(["--updated-from"]), None);
+        assert_eq!(parse_updated_from_arg(["--smoke-test"]), None);
+        let empty: [&str; 0] = [];
+        assert_eq!(parse_updated_from_arg(empty), None);
     }
 
     #[test]

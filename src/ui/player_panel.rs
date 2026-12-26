@@ -5,7 +5,9 @@ use crate::core::subtitles::active_skip_segment;
 use crate::core::translate::decode_html_entities;
 use crate::player::{format_playback_time, SubStylePreset};
 use crate::ui::cinema_player::{
-    active_subtitle_badge_label, format_sub_delay_inline_label, select_visible_subtitle_candidates,
+    active_subtitle_badge_label, can_export_active_subtitle, format_cinema_timestamp,
+    format_sub_delay_inline_label, is_active_subtitle_manual_local, sanitize_cue_preview_line,
+    select_visible_subtitle_candidates, SUB_FPS_PRESETS,
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{format_runtime_tr, icon_check, truncate_words};
@@ -541,7 +543,6 @@ fn render_subtitle_studio(
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
-    let mpv = &app.mpv_state;
     let active_badge = active_subtitle_badge_label(app);
     let tabs = [
         (SubStudioTab::Subtitles, "Altyazılar"),
@@ -676,7 +677,7 @@ fn render_subtitle_studio(
         // Tab Content
         .child(match app.sub_studio_tab {
             SubStudioTab::Subtitles => render_sub_tab_subtitles(app, t, cx),
-            SubStudioTab::Sync => render_sub_tab_sync(mpv.sub_delay, t, cx),
+            SubStudioTab::Sync => render_sub_tab_sync(app, t, cx),
             SubStudioTab::Appearance => render_sub_tab_appearance(app, t, cx),
         })
         .into_any_element()
@@ -701,6 +702,9 @@ fn render_sub_tab_subtitles(
     let sub_delay = app.mpv_state.sub_delay;
     let delay_nonzero = sub_delay.is_finite() && sub_delay.abs() >= 0.005;
     let delay_reset_label = format_sub_delay_inline_label(sub_delay);
+    let can_export = can_export_active_subtitle(app);
+    let is_manual_local = is_active_subtitle_manual_local(app);
+    let manual_is_en = is_manual_local && app.active_sub_lang.as_deref() == Some("en");
 
     div()
         .flex()
@@ -863,7 +867,87 @@ fn render_sub_tab_subtitles(
                                         } else {
                                             "Çift Dil"
                                         }),
-                                ),
+                                )
+                                .child(
+                                    div()
+                                        .id("panel-sub-import-local")
+                                        .px(t.s(11.0))
+                                        .py(t.s(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_manual_subtitle_picker(cx);
+                                        }))
+                                        .child("Dosyadan Yükle (.srt/.ass)"),
+                                )
+                                .when(can_export, |row| {
+                                    row.child(
+                                        div()
+                                            .id("panel-sub-export-srt")
+                                            .px(t.s(10.5))
+                                            .py(t.s(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.bg_elevated)
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(hover_bg).text_color(t.text_primary)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.export_active_subtitle_as_srt(cx);
+                                            }))
+                                            .child("Dışa Aktar (.srt)"),
+                                    )
+                                })
+                                .when(manual_is_en, |row| {
+                                    row.child(
+                                        div()
+                                            .id("panel-sub-translate-manual-en")
+                                            .px(t.s(11.5))
+                                            .py(t.s(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.cta_bg)
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.cta_text)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(cta_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.translate_active_manual_subtitle_with_ai(cx);
+                                            }))
+                                            .child(if app.sub_translating {
+                                                "AI Çevriliyor..."
+                                            } else {
+                                                "Bu Dosyayı AI ile Çevir"
+                                            }),
+                                    )
+                                })
+                                .when(is_manual_local, |row| {
+                                    row.child(
+                                        div()
+                                            .id("panel-sub-clear-manual")
+                                            .px(t.s(10.5))
+                                            .py(t.s(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.status_err_bg)
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.status_err)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_manual_subtitle_pref(cx);
+                                            }))
+                                            .child("Yerel Altyazıyı Kaldır"),
+                                    )
+                                }),
                         )
                         // Right: Inline Instant Sync Bar (-0.5s | -0.1s | Sıfırla (0.0s) | +0.1s | +0.5s)
                         .child(
@@ -1636,10 +1720,11 @@ fn render_sub_tab_subtitles(
 }
 
 fn render_sub_tab_sync(
-    sub_delay: f64,
+    app: &AetherApp,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
+    let sub_delay = app.mpv_state.sub_delay;
     let steps: [(&str, f64); 6] = [
         ("-2.0s", -2.0),
         ("-0.5s", -0.5),
@@ -1649,75 +1734,503 @@ fn render_sub_tab_sync(
         ("+2.0s", 2.0),
     ];
     let hover_bg = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
+    let nearby_cues = app.nearby_active_sub_cues();
+    let point_a = app.sub_sync_point_a;
+    let fps_hint = app.sub_fps_mismatch_hint;
+    let duration_warn = app.sub_duration_warning.clone();
+    let anchor_busy = app.sub_anchor_sync_busy;
+    let anchor_result = app.sub_anchor_sync_result.clone();
 
     div()
+        .id("panel-sub-sync-scroll")
+        .max_h(t.s(300.0))
+        .overflow_y_scroll()
         .px(t.s(22.0))
         .py(t.s(14.0))
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(t.s(14.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(t.s(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(format!("Zamanlama Gecikmesi: {:+.1} sn", sub_delay)),
-                )
-                .child(
-                    div()
-                        .text_size(t.s(11.0))
-                        .text_color(t.text_muted)
-                        .child(
-                            "Altyazı geç geliyorsa eksi (-), erken geliyorsa artı (+) uygulayın.",
-                        ),
-                ),
-        )
+        .flex_col()
+        .gap(t.s(12.0))
+        // 1. Auto-Alert Banners (FPS mismatch + duration warning)
+        .when_some(fps_hint, |col, (from_fps, to_fps)| {
+            col.child(
+                div()
+                    .id("panel-sub-fps-alert-banner")
+                    .px(t.s(12.0))
+                    .py(t.s(8.5))
+                    .rounded(px(9.0))
+                    .bg(t.status_warn_bg)
+                    .border_1()
+                    .border_color(t.status_warn)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.s(7.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(t.status_warn),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.s(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .child("FPS hız farkı tespit edildi"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("panel-sub-fps-hint-apply")
+                            .flex_shrink_0()
+                            .px(t.s(11.0))
+                            .py(px(4.5))
+                            .rounded(px(7.0))
+                            .bg(t.status_warn)
+                            .text_size(t.s(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.cta_text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_sub_fps_convert(from_fps, to_fps, cx);
+                            }))
+                            .child(format!("{from_fps:.3} -> {to_fps:.3} Düzelt")),
+                    ),
+            )
+        })
+        .when_some(duration_warn, |col, warn| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(6.5))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(t.status_warn),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(t.s(11.0))
+                            .text_color(t.text_muted)
+                            .child(warn),
+                    ),
+            )
+        })
+        // 2. Delay Offset Row
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap(t.s(6.0))
-                .children(steps.into_iter().map(|(lbl, delta)| {
+                .justify_between()
+                .gap(t.s(12.0))
+                .child(
                     div()
-                        .id(SharedString::from(format!("sub-sync-{lbl}")))
-                        .px(t.s(10.5))
-                        .py(t.s(6.5))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(t.s(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child(format!("Zamanlama Gecikmesi: {:+.2} sn", sub_delay)),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .text_color(t.text_muted)
+                                .child(
+                                    "Altyazı geç geliyorsa eksi (-), erken geliyorsa artı (+) uygulayın.",
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(6.0))
+                        .children(steps.into_iter().map(|(lbl, delta)| {
+                            div()
+                                .id(SharedString::from(format!("sub-sync-{lbl}")))
+                                .px(t.s(10.5))
+                                .py(t.s(6.0))
+                                .rounded(px(8.0))
+                                .bg(t.bg_surface)
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mpv_adjust_sub_delay(delta, cx);
+                                }))
+                                .child(lbl)
+                        }))
+                        .child(
+                            div()
+                                .id("sub-sync-reset")
+                                .px(t.s(12.0))
+                                .py(t.s(6.0))
+                                .rounded_full()
+                                .bg(t.cta_bg)
+                                .text_color(t.cta_text)
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(cta_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mpv_reset_sub_delay(cx);
+                                }))
+                                .child("0.0s Sıfırla"),
+                        ),
+                ),
+        )
+        // 3. FPS Drift Converter + Embedded Anchor Auto-Sync Row
+        .child(
+            div()
+                .pt(t.s(10.0))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(6.0))
+                        .child(
+                            div()
+                                .mr(t.s(4.0))
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child("FPS"),
+                        )
+                        .children(SUB_FPS_PRESETS.iter().enumerate().map(
+                            |(idx, &(label, from_fps, to_fps))| {
+                                div()
+                                    .id(SharedString::from(format!("panel-fps-preset-{idx}")))
+                                    .px(t.s(9.5))
+                                    .py(t.s(5.5))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_surface)
+                                    .text_size(t.s(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_sub_fps_convert(from_fps, to_fps, cx);
+                                    }))
+                                    .child(label)
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("panel-sub-sync-reset-all")
+                                .px(t.s(10.5))
+                                .py(t.s(5.5))
+                                .rounded(px(8.0))
+                                .bg(t.bg_surface_hover)
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_sub_sync_all(cx);
+                                }))
+                                .child("Sıfırla"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(8.0))
+                        .child(
+                            div()
+                                .id("panel-sub-anchor-auto-sync")
+                                .px(t.s(11.5))
+                                .py(t.s(6.0))
+                                .rounded(px(8.0))
+                                .bg(t.bg_surface)
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if anchor_busy {
+                                    t.text_muted
+                                } else {
+                                    t.text_primary
+                                })
+                                .when(!anchor_busy, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_embedded_anchor_auto_sync(cx);
+                                        }))
+                                })
+                                .child(if anchor_busy {
+                                    "Gömülü parça analiz ediliyor..."
+                                } else {
+                                    "Gömülü EN ile Otomatik Senkronla"
+                                }),
+                        )
+                        .when_some(anchor_result, |row, res| {
+                            let mut summary = format!(
+                                "Güven %{} · {:+.2}s",
+                                res.confidence_pct, res.offset_b
+                            );
+                            if let Some(ref note) = res.suggested_fps_note {
+                                let trimmed = note.trim();
+                                if !trimmed.is_empty() {
+                                    summary.push_str(&format!(" · {trimmed}"));
+                                }
+                            }
+                            row.child(
+                                div()
+                                    .px(t.s(10.0))
+                                    .py(t.s(4.5))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_surface)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .text_color(t.text_primary)
+                                            .child(summary),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("panel-sub-anchor-apply")
+                                            .px(t.s(10.0))
+                                            .py(px(3.5))
+                                            .rounded_full()
+                                            .bg(t.cta_bg)
+                                            .text_size(t.s(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.cta_text)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(cta_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_anchor_sync_result(cx);
+                                            }))
+                                            .child("Uygula"),
+                                    ),
+                            )
+                        }),
+                ),
+        )
+        // 4. Interactive "Bu Replik Şimdi Söylendi" Cue Scrubber + 2-Point Affine Calibrator
+        .child(
+            div()
+                .pt(t.s(10.0))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(t.s(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(8.0))
+                        .child(
+                            div()
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child("BU REPLİK ŞİMDİ SÖYLENDİ"),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(10.5))
+                                .text_color(t.text_muted)
+                                .child("Satıra tıkla = anında hizala"),
+                        ),
+                )
+                .when_some(point_a, |col, (t_sub1, _t_vid1)| {
+                    let ts_a = format_cinema_timestamp(t_sub1, t_sub1 >= 3600.0);
+                    col.child(
+                        div()
+                            .id("panel-sub-point-a-banner")
+                            .px(t.s(10.5))
+                            .py(t.s(6.5))
+                            .rounded(px(8.0))
+                            .bg(t.bg_surface)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(t.s(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.s(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .child(format!(
+                                        "Nokta A kilitli — 60 sn+ ileriden Nokta B seç ([{ts_a}])"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("panel-sub-point-cancel")
+                                    .flex_shrink_0()
+                                    .px(t.s(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_elevated)
+                                    .text_size(t.s(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_sub_sync_points(cx);
+                                    }))
+                                    .child("İptal"),
+                            ),
+                    )
+                })
+                .when(nearby_cues.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(t.s(11.0))
+                            .text_color(t.text_muted)
+                            .child(
+                                "Yakın replik bulunamadı — önce çevrimiçi, AI veya yerel bir altyazı yükleyin.",
+                            ),
+                    )
+                })
+                .children(nearby_cues.into_iter().take(5).map(|(cue_idx, cue)| {
+                    let cue_start = cue.start_sec;
+                    let ts = format_cinema_timestamp(cue_start, cue_start >= 3600.0);
+                    let preview = sanitize_cue_preview_line(&cue.text);
+                    let has_a = point_a.is_some();
+
+                    div()
+                        .id(SharedString::from(format!("panel-sync-cue-{cue_idx}")))
+                        .px(t.s(10.0))
+                        .py(t.s(6.0))
                         .rounded(px(8.0))
                         .bg(t.bg_surface)
-                        .text_size(t.s(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(8.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mpv_adjust_sub_delay(delta, cx);
+                            this.snap_sub_to_cue_now(cue_start, cx);
                         }))
-                        .child(lbl)
-                }))
-                .child(
-                    div()
-                        .id("sub-sync-reset")
-                        .px(t.s(12.0))
-                        .py(t.s(6.5))
-                        .rounded_full()
-                        .bg(t.cta_bg)
-                        .text_color(t.cta_text)
-                        .text_size(t.s(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mpv_reset_sub_delay(cx);
-                        }))
-                        .child("0.0s Sıfırla"),
-                ),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(7.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(t.s(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child(format!("[{ts}]")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_primary)
+                                        .child(preview),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("panel-sync-cue-pt-{cue_idx}")))
+                                .flex_shrink_0()
+                                .px(t.s(8.5))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(if has_a { t.cta_bg } else { t.bg_elevated })
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if has_a { t.cta_text } else { t.text_primary })
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    if has_a {
+                                        s.bg(cta_hover)
+                                    } else {
+                                        s.bg(hover_bg)
+                                    }
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if has_a {
+                                        this.apply_sub_sync_point_b(cue_start, cx);
+                                    } else {
+                                        this.mark_sub_sync_point_a(cue_start, cx);
+                                    }
+                                }))
+                                .child(if has_a {
+                                    "Nokta B Uygula"
+                                } else {
+                                    "Nokta A"
+                                }),
+                        )
+                })),
         )
         .into_any_element()
 }

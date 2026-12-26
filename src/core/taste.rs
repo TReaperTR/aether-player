@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 
-use crate::api::stremio::{parse_meta_year, DiscoverYearRange};
-use crate::core::library::{LibraryEntry, LibraryStore, WatchStatus};
+use crate::api::stremio::{parse_meta_year, DiscoverYearRange, MetaSummary};
+use crate::core::library::{normalize_media_id, LibraryEntry, LibraryStore, WatchStatus};
 
 const MIN_MEANINGFUL_TASTE_ENTRIES: usize = 3;
 const RECENCY_BOOST_DAYS: i64 = 90;
@@ -238,10 +238,57 @@ fn compute_profile_signature(
 // 100% LOCAL TASTE PROFILER (O(N), ZERO TRACKING)
 // ============================================================================
 
+/// Filters out titles the user explicitly marked `"İlgilenmiyorum / Önerme"`.
+pub fn filter_out_dismissed(
+    items: Vec<MetaSummary>,
+    dismissed_ids: &HashSet<String>,
+) -> Vec<MetaSummary> {
+    if dismissed_ids.is_empty() {
+        return items;
+    }
+    let normalized_dismissed: HashSet<String> = dismissed_ids
+        .iter()
+        .flat_map(|raw| {
+            let trimmed = raw.trim();
+            let norm = normalize_media_id(trimmed);
+            let mut keys = Vec::with_capacity(2);
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_string());
+            }
+            if !norm.is_empty() && norm != trimmed {
+                keys.push(norm);
+            }
+            keys
+        })
+        .collect();
+    if normalized_dismissed.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|item| {
+            let trimmed = item.id.trim();
+            let norm = normalize_media_id(trimmed);
+            !normalized_dismissed.contains(trimmed) && !normalized_dismissed.contains(&norm)
+        })
+        .collect()
+}
+
 /// Computes a deterministic local `TasteProfile` from the user's `LibraryStore`.
 /// Returns `None` for guests or sparse libraries with fewer than 3 meaningful genre-tagged entries.
 pub fn compute_taste_profile(library: &LibraryStore) -> Option<TasteProfile> {
-    compute_taste_profile_at(library, Utc::now())
+    let empty = HashSet::new();
+    compute_taste_profile_at_with_dismissed(library, &empty, Utc::now())
+}
+
+/// Computes a deterministic local `TasteProfile` while also excluding explicitly dismissed titles
+/// (`"İlgilenmiyorum / Önerme"`) from both recommendation candidates (`watched_ids`) and positive
+/// taste signal weighting.
+pub fn compute_taste_profile_with_dismissed(
+    store: &LibraryStore,
+    dismissed_ids: &HashSet<String>,
+) -> Option<TasteProfile> {
+    compute_taste_profile_at_with_dismissed(store, dismissed_ids, Utc::now())
 }
 
 /// Time-parameterized version of `compute_taste_profile` for 100% deterministic offline tests.
@@ -249,12 +296,32 @@ pub fn compute_taste_profile_at(
     library: &LibraryStore,
     now: DateTime<Utc>,
 ) -> Option<TasteProfile> {
+    let empty = HashSet::new();
+    compute_taste_profile_at_with_dismissed(library, &empty, now)
+}
+
+/// Time-parameterized version of `compute_taste_profile_with_dismissed` for deterministic tests.
+pub fn compute_taste_profile_at_with_dismissed(
+    library: &LibraryStore,
+    dismissed_ids: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Option<TasteProfile> {
     if library.entries.is_empty() {
         return None;
     }
 
+    let normalized_dismissed: HashSet<String> = dismissed_ids
+        .iter()
+        .map(|raw| normalize_media_id(raw))
+        .filter(|id| !id.is_empty())
+        .collect();
+
     let mut meaningful_count = 0usize;
-    let mut watched_ids = HashSet::with_capacity(library.entries.len());
+    let mut watched_ids =
+        HashSet::with_capacity(library.entries.len() + normalized_dismissed.len());
+    for id in &normalized_dismissed {
+        watched_ids.insert(id.clone());
+    }
     let mut genre_scores: HashMap<String, f32> = HashMap::new();
     let mut movie_weight = 0.0f32;
     let mut series_weight = 0.0f32;
@@ -262,7 +329,14 @@ pub fn compute_taste_profile_at(
     let mut total_era_weight = 0.0f32;
 
     for entry in library.entries.values() {
+        let norm_id = normalize_media_id(&entry.id);
         watched_ids.insert(entry.id.clone());
+        if !norm_id.is_empty() && norm_id != entry.id {
+            watched_ids.insert(norm_id.clone());
+        }
+        if normalized_dismissed.contains(&norm_id) || dismissed_ids.contains(&entry.id) {
+            continue;
+        }
 
         let clean_genres = canonical_dedup_genres(&entry.genres);
         if is_meaningful_taste_entry(entry, &clean_genres) {
@@ -623,6 +697,7 @@ mod tests {
             stremio_poster_shape: None,
             stremio_no_notif: false,
             synced_from_stremio: false,
+            watched_episodes: HashSet::new(),
         }
     }
 
@@ -918,5 +993,92 @@ mod tests {
         assert_eq!(stats.top_genres[0].count, 3);
         assert!((stats.top_genres[0].ratio - 0.6).abs() < 0.001);
         assert!(stats.top_genres.len() <= 6);
+    }
+
+    #[test]
+    fn dismissed_ids_filtered_from_candidates_and_taste_profile() {
+        let now = Utc::now();
+        let mut store = LibraryStore::default();
+        store.entries.insert(
+            "tt0001001".into(),
+            make_entry(
+                "tt0001001",
+                "movie",
+                Some(WatchStatus::Completed),
+                &["Sci-Fi", "Thriller"],
+                Some("2024"),
+            ),
+        );
+        store.entries.insert(
+            "tt0001002".into(),
+            make_entry(
+                "tt0001002",
+                "movie",
+                Some(WatchStatus::Completed),
+                &["Sci-Fi"],
+                Some("2023"),
+            ),
+        );
+        store.entries.insert(
+            "tt0001003".into(),
+            make_entry(
+                "tt0001003",
+                "movie",
+                Some(WatchStatus::Completed),
+                &["Thriller"],
+                Some("2022"),
+            ),
+        );
+        let mut dismissed_in_lib = make_entry(
+            "tt0001004",
+            "movie",
+            Some(WatchStatus::Completed),
+            &["Horror"],
+            Some("2024"),
+        );
+        dismissed_in_lib.favorite = true;
+        dismissed_in_lib.rating = Some(10);
+        store
+            .entries
+            .insert(dismissed_in_lib.id.clone(), dismissed_in_lib);
+
+        let base_profile = compute_taste_profile_at(&store, now).expect("base profile");
+        let mut dismissed = HashSet::new();
+        dismissed.insert("movie:tt0001004".to_string());
+        dismissed.insert("tt9990001".to_string());
+
+        let filtered_profile = compute_taste_profile_at_with_dismissed(&store, &dismissed, now)
+            .expect("profile with dismissed");
+        // Dismissed IDs are added into watched_ids exclusion set & invalidate signature_hash
+        assert!(filtered_profile.watched_ids.contains("tt9990001"));
+        assert!(filtered_profile.watched_ids.contains("tt0001004"));
+        assert_ne!(base_profile.signature_hash, filtered_profile.signature_hash);
+        // Dismissed library entry's Horror genre no longer skews top_genres
+        assert!(!filtered_profile.top_genres.contains(&"Horror".to_string()));
+        assert_eq!(filtered_profile.top_genres[0], "Sci-Fi");
+
+        // filter_out_dismissed removes both exact and prefixed IDs while preserving order
+        let mk_meta = |id: &str, name: &str| MetaSummary {
+            id: id.to_string(),
+            media_type: "movie".to_string(),
+            name: name.to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2024".to_string()),
+            imdb_rating: Some("8.0".to_string()),
+            genres: vec!["Sci-Fi".to_string()],
+            runtime: None,
+        };
+        let candidates = vec![
+            mk_meta("tt5550001", "Keep First"),
+            mk_meta("tt9990001", "Dismissed Exact"),
+            mk_meta("movie:tt0001004", "Dismissed Prefixed"),
+            mk_meta("tt5550002", "Keep Second"),
+        ];
+        let kept = filter_out_dismissed(candidates, &dismissed);
+        let kept_ids: Vec<&str> = kept.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["tt5550001", "tt5550002"]);
     }
 }

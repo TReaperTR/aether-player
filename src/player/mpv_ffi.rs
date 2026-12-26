@@ -121,6 +121,11 @@ pub struct MpvEventProperty {
 }
 
 #[repr(C)]
+pub struct MpvEventStartFile {
+    pub playlist_entry_id: i64,
+}
+
+#[repr(C)]
 pub struct MpvEventEndFile {
     pub reason: c_int,
     pub error: c_int,
@@ -179,6 +184,39 @@ const OBS_CHAPTER: u64 = 36;
 pub const NIGHT_MODE_AF_LABEL: &str = "@nightmode";
 /// MPV `af add` filter spec preserving native sample rate and coupled multi-channel gain.
 pub const NIGHT_MODE_AF_SPEC: &str = "@nightmode:lavfi=[dynaudnorm=f=150:g=15:p=0.9:m=10:c=1]";
+/// Maximum absolute subtitle timing delay (`±600.0s`, unified with `subtitles.rs`).
+pub const SUB_DELAY_MAX_SECS: f64 = 600.0;
+
+fn default_video_aspect_override() -> String {
+    "-1".to_string()
+}
+
+fn normalize_video_aspect_override(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("original")
+        || trimmed == "-1"
+    {
+        "-1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns `%APPDATA%\aether-gpui\icc-cache` beside `shader-cache` for `libmpv` ICC profile caching.
+pub fn gpu_icc_cache_dir() -> PathBuf {
+    if let Some(parent) = gpu_shader_cache_dir().parent() {
+        return parent.join("icc-cache");
+    }
+    if let Some(roaming) =
+        dirs::config_dir().or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+    {
+        return roaming.join("aether-gpui").join("icc-cache");
+    }
+    std::env::temp_dir().join("aether-gpui").join("icc-cache")
+}
 
 // ============================================================================
 // Public Domain Types (UI / QA Friendly)
@@ -590,6 +628,8 @@ pub struct MpvState {
     pub audio_delay: f64,
     pub speed: f64,
     pub panscan: f64,
+    #[serde(default = "default_video_aspect_override")]
+    pub video_aspect_override: String,
     pub sub_delay: f64,
     pub sub_scale: f64,
     pub sub_pos: i64,
@@ -649,6 +689,7 @@ impl Default for MpvState {
             audio_delay: 0.0,
             speed: 1.0,
             panscan: 0.0,
+            video_aspect_override: default_video_aspect_override(),
             sub_delay: 0.0,
             sub_scale: 1.0,
             sub_pos: 95,
@@ -1571,6 +1612,118 @@ pub fn adaptive_candidate_timeout(url: &str, requested_timeout_secs: u64) -> Dur
     Duration::from_secs(effective)
 }
 
+#[derive(Debug, Default)]
+struct PlaylistEntryTracker {
+    /// Active `playlist_entry_id` from the latest matching `MPV_EVENT_START_FILE`
+    /// (`0` while awaiting `START_FILE` after a new `loadfile` or `stop`).
+    active_entry_id: i64,
+    /// Highest `playlist_entry_id` observed in the current mpv session.
+    last_seen_entry_id: i64,
+    /// URL associated with `active_entry_id` so errors always report the failing entry's URL.
+    active_entry_url: Option<String>,
+    /// URL requested by the most recent `play_url_internal` call.
+    expected_url: Option<String>,
+}
+
+impl PlaylistEntryTracker {
+    fn on_load_requested(&mut self, url: &str) {
+        self.active_entry_id = 0;
+        self.active_entry_url = None;
+        self.expected_url = Some(url.to_string());
+    }
+
+    fn on_stop_requested(&mut self) {
+        self.active_entry_id = 0;
+        self.active_entry_url = None;
+        self.expected_url = None;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Arms `active_entry_id` on `MPV_EVENT_START_FILE`.
+    /// Returns `false` if this `START_FILE` clearly belongs to a superseded earlier load
+    /// (either mpv's live playlist already advanced past `playlist_entry_id` or `path`
+    /// contradicts `expected_url`).
+    fn on_start_file(
+        &mut self,
+        playlist_entry_id: i64,
+        mpv_path: Option<String>,
+        current_playlist_id: Option<i64>,
+    ) -> bool {
+        if playlist_entry_id > self.last_seen_entry_id {
+            self.last_seen_entry_id = playlist_entry_id;
+        }
+        if let Some(cur_id) = current_playlist_id {
+            if playlist_entry_id > 0 && cur_id > playlist_entry_id {
+                return false;
+            }
+        }
+        if let (Some(expected), Some(actual)) =
+            (self.expected_url.as_deref(), mpv_path.as_deref())
+        {
+            if !urls_roughly_match(Some(actual), expected) {
+                return false;
+            }
+        }
+        self.active_entry_id = playlist_entry_id;
+        self.active_entry_url = mpv_path.or_else(|| self.expected_url.clone());
+        true
+    }
+
+    /// Validates an `MPV_EVENT_END_FILE` against the active `playlist_entry_id`.
+    /// Returns `None` for stale events from dying earlier candidates, preventing
+    /// cross-candidate failover misattribution.
+    fn accept_end_file(&mut self, playlist_entry_id: i64, reason: c_int) -> Option<Option<String>> {
+        if self.active_entry_id <= 0 {
+            return None;
+        }
+        if playlist_entry_id > 0 && playlist_entry_id != self.active_entry_id {
+            return None;
+        }
+        let url = self.active_entry_url.clone();
+        self.active_entry_id = 0;
+        if reason == MPV_END_FILE_REASON_REDIRECT {
+            self.expected_url = None;
+        }
+        Some(url)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingSubtitleAction {
+    ReloadInPlace(i64),
+    RemoveThenAdd(i64),
+    AddNew,
+}
+
+fn classify_existing_subtitle_action(
+    tracks: &[MpvTrack],
+    existing_sid: Option<i64>,
+    target_path: &str,
+) -> ExistingSubtitleAction {
+    let Some(sid) = existing_sid else {
+        return ExistingSubtitleAction::AddNew;
+    };
+    let Some(existing) = tracks
+        .iter()
+        .find(|t| t.track_type == "sub" && t.id == sid && t.external)
+    else {
+        return ExistingSubtitleAction::AddNew;
+    };
+    let same_path = existing
+        .external_filename
+        .as_deref()
+        .map(|f| subtitle_paths_match(f, target_path))
+        .unwrap_or(false);
+    if same_path {
+        ExistingSubtitleAction::ReloadInPlace(sid)
+    } else {
+        ExistingSubtitleAction::RemoveThenAdd(sid)
+    }
+}
+
 struct MpvControllerInner {
     init_config: MpvInitConfig,
     lib_override: Option<Arc<MpvLib>>,
@@ -1579,6 +1732,7 @@ struct MpvControllerInner {
     gpu_direct_active: AtomicBool,
     shader_errors: Mutex<Vec<String>>,
     telemetry_throttle: Mutex<TelemetryThrottle>,
+    playlist_tracker: Mutex<PlaylistEntryTracker>,
     frame_sink: Arc<FrameSink>,
     next_session_id: AtomicU64,
     failover_gen: AtomicU64,
@@ -1630,6 +1784,7 @@ impl MpvController {
                 gpu_direct_active: AtomicBool::new(false),
                 shader_errors: Mutex::new(Vec::new()),
                 telemetry_throttle: Mutex::new(TelemetryThrottle::default()),
+                playlist_tracker: Mutex::new(PlaylistEntryTracker::default()),
                 frame_sink: Arc::new(FrameSink::new()),
                 next_session_id: AtomicU64::new(1),
                 failover_gen: AtomicU64::new(0),
@@ -1659,6 +1814,7 @@ impl MpvController {
                 gpu_direct_active: AtomicBool::new(false),
                 shader_errors: Mutex::new(Vec::new()),
                 telemetry_throttle: Mutex::new(TelemetryThrottle::default()),
+                playlist_tracker: Mutex::new(PlaylistEntryTracker::default()),
                 frame_sink: Arc::new(FrameSink::new()),
                 next_session_id: AtomicU64::new(1),
                 failover_gen: AtomicU64::new(0),
@@ -2100,14 +2256,20 @@ impl MpvController {
         self.inner.gpu_direct_active.store(gpu_direct, Ordering::Release);
         self.inner.shader_errors.lock().clear();
         self.inner.telemetry_throttle.lock().reset_all();
+        self.inner.playlist_tracker.lock().reset();
 
         // Restore persisted user preferences BEFORE registering property observers so
-        // libmpv never queues stale default values (e.g. volume=100, speed=1.0) over them.
+        // libmpv never queues stale default values (e.g. volume=100, mute=no, speed=1.0) over them.
         let snapshot = self.inner.state.read().clone();
         let _ = raw.set_property_f64("volume", snapshot.volume.clamp(0.0, 200.0));
+        let _ = raw.set_property_flag("mute", snapshot.muted);
         let _ = raw.set_property_f64("audio-delay", snapshot.audio_delay.clamp(-5.0, 5.0));
         let _ = raw.set_property_f64("speed", snapshot.speed.clamp(0.5, 2.5));
         let _ = raw.set_property_f64("panscan", snapshot.panscan.clamp(0.0, 1.0));
+        let _ = raw.set_property_string(
+            "video-aspect-override",
+            &normalize_video_aspect_override(&snapshot.video_aspect_override),
+        );
         let _ = raw.set_property_f64("sub-scale", snapshot.sub_scale.clamp(0.2, 4.0));
         let _ = raw.set_property_i64("sub-pos", snapshot.sub_pos.clamp(0, 150));
         if snapshot.night_mode_audio {
@@ -2262,6 +2424,7 @@ impl MpvController {
         }
         let _ = raw.set_property_string("referrer", custom_referrer.unwrap_or(""));
         let _ = raw.set_property_string("http-header-fields", &field_pairs.join(","));
+        let _ = raw.set_property_string("stream-lavf-o", stream_lavf_o_for_url(trimmed));
 
         let display_title = title
             .map(str::trim)
@@ -2278,6 +2441,7 @@ impl MpvController {
 
         *self.inner.last_load_started.lock() = Some(Instant::now());
         self.inner.telemetry_throttle.lock().reset_readiness();
+        self.inner.playlist_tracker.lock().on_load_requested(trimmed);
 
         let url_owned = trimmed.to_string();
         let title_owned = display_title.to_string();
@@ -2317,6 +2481,7 @@ impl MpvController {
         self.cancel_failover();
         self.clear_frame();
         self.inner.telemetry_throttle.lock().reset_readiness();
+        self.inner.playlist_tracker.lock().on_stop_requested();
         if let Some(raw) = self.current_raw() {
             let _ = raw.set_property_f64("audio-delay", 0.0);
             let _ = raw.set_property_f64("sub-delay", 0.0);
@@ -2391,12 +2556,24 @@ impl MpvController {
         raw.command_async(0, &["seek", &delta, "relative"])
     }
 
-    /// Seeks to an absolute playback timestamp in seconds (`>= 0.0`).
+    /// Seeks to an absolute playback timestamp in seconds (`>= 0.0`) with exact frame accuracy
+    /// (for drag release, resume, and chapter jumps).
     pub fn seek_absolute(&self, secs: f64) -> Result<()> {
         let raw = self.require_session()?;
         self.inner.telemetry_throttle.lock().reset_time_pos();
-        let target = format!("{:.3}", secs.max(0.0));
+        let clamped = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+        let target = format!("{clamped:.3}");
         raw.command_async(0, &["seek", &target, "absolute"])
+    }
+
+    /// Seeks rapidly to the nearest keyframe at `pos` seconds (`>= 0.0`) using
+    /// `absolute+keyframes` for instant zero-stall 4K HEVC / P2P drag-scrubbing.
+    pub fn seek_absolute_keyframes(&self, pos: f64) -> Result<()> {
+        let raw = self.require_session()?;
+        self.inner.telemetry_throttle.lock().reset_time_pos();
+        let clamped = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+        let target = format!("{clamped:.3}");
+        raw.command_async(0, &["seek", &target, "absolute+keyframes"])
     }
 
     /// Sets playback volume clamped to `0.0..=200.0` (supports up to 200% audio boost).
@@ -2411,14 +2588,21 @@ impl MpvController {
         Ok(())
     }
 
-    pub fn toggle_mute(&self) -> Result<bool> {
-        let next = !self.inner.state.read().muted;
+    /// Idempotently sets mute state (`true` = muted, `false` = unmuted) and persists it
+    /// across session respawns.
+    pub fn set_muted(&self, muted: bool) -> Result<()> {
         if let Some(raw) = self.current_raw() {
-            raw.set_property_flag("mute", next)?;
+            raw.set_property_flag("mute", muted)?;
         }
         self.mutate_state(|s| {
-            s.muted = next;
+            s.muted = muted;
         });
+        Ok(())
+    }
+
+    pub fn toggle_mute(&self) -> Result<bool> {
+        let next = !self.inner.state.read().muted;
+        self.set_muted(next)?;
         Ok(next)
     }
 
@@ -2493,6 +2677,19 @@ impl MpvController {
         }
         self.mutate_state(|s| {
             s.panscan = clamped;
+        });
+        Ok(())
+    }
+
+    /// Overrides the video display aspect ratio via `video-aspect-override`
+    /// (`"-1"` for original/auto, `"16:9"`, `"4:3"`, etc.) and persists across respawns.
+    pub fn set_video_aspect_override(&self, value: &str) -> Result<()> {
+        let normalized = normalize_video_aspect_override(value);
+        if let Some(raw) = self.current_raw() {
+            raw.set_property_string("video-aspect-override", &normalized)?;
+        }
+        self.mutate_state(|s| {
+            s.video_aspect_override = normalized;
         });
         Ok(())
     }
@@ -2681,12 +2878,44 @@ impl MpvController {
         Ok(())
     }
 
+    /// Removes an external subtitle track by `sid` via MPV `sub-remove <sid>` and refreshes
+    /// `MpvState::tracks` so cancelled/replaced external tracks never leak in MPV.
+    /// Returns `Ok(())` idempotently if `sid` is already absent; refuses to remove embedded tracks.
+    pub fn remove_subtitle_track(&self, sid: i64) -> Result<()> {
+        let raw = self.require_session()?;
+        let current_tracks = raw.read_tracks();
+        let Some(existing) = current_tracks
+            .iter()
+            .find(|t| t.track_type == "sub" && t.id == sid)
+        else {
+            return Ok(());
+        };
+        if !existing.external {
+            bail!("cannot remove non-external embedded subtitle track sid={sid}");
+        }
+        let id_str = sid.to_string();
+        raw.command(&["sub-remove", &id_str])?;
+        let tracks = raw.read_tracks();
+        let active_sid = raw.get_property_i64("sid").ok();
+        let secondary_sid = raw.get_property_i64("secondary-sid").ok();
+        self.mutate_state(|s| {
+            s.tracks = tracks.clone();
+            s.active_sid = active_sid;
+            s.secondary_sid = secondary_sid;
+        });
+        let _ = self
+            .inner
+            .event_tx
+            .send(MpvPlaybackEvent::TracksUpdated(tracks));
+        Ok(())
+    }
+
     /// Progressive in-place subtitle loader/reloader for live AI translation chunks:
-    /// - If `existing_sid` exists in current subtitle tracks and matches `path`, calls
-    ///   `reload_subtitle(Some(sid))` + selects it (ZERO duplicate subtitle tracks!).
-    /// - If `existing_sid` exists but points to a different file (e.g., partial -> final VTT),
-    ///   removes the old track cleanly (`sub-remove`) and adds `path` so there are still 0 duplicates.
-    /// - Otherwise calls `add_subtitle_titled` and returns the newly added `sid`.
+    /// - If `existing_sid` refers to an **external** subtitle track whose `external_filename`
+    ///   matches `path`, reloads it in-place (`sub-reload`) + selects it (ZERO duplicates!).
+    /// - If `existing_sid` refers to an external subtitle track pointing to a different file,
+    ///   removes the old external track cleanly (`sub-remove`) and adds `path`.
+    /// - Never reloads or removes embedded (non-external) subtitle tracks.
     pub fn add_or_reload_subtitle(
         &self,
         path: &str,
@@ -2700,27 +2929,20 @@ impl MpvController {
             bail!("subtitle path cannot be empty");
         }
         let raw = self.require_session()?;
-        if let Some(sid) = existing_sid {
-            let current_tracks = raw.read_tracks();
-            if let Some(existing) = current_tracks
-                .iter()
-                .find(|t| t.track_type == "sub" && t.id == sid)
-            {
-                let same_path = existing
-                    .external_filename
-                    .as_deref()
-                    .map(|f| subtitle_paths_match(f, trimmed))
-                    .unwrap_or(true);
-                if same_path {
-                    self.reload_subtitle(Some(sid))?;
-                    if select {
-                        self.select_subtitle(Some(sid))?;
-                    }
-                    return Ok(Some(sid));
+        let current_tracks = raw.read_tracks();
+        match classify_existing_subtitle_action(&current_tracks, existing_sid, trimmed) {
+            ExistingSubtitleAction::ReloadInPlace(sid) => {
+                self.reload_subtitle(Some(sid))?;
+                if select {
+                    self.select_subtitle(Some(sid))?;
                 }
+                return Ok(Some(sid));
+            }
+            ExistingSubtitleAction::RemoveThenAdd(sid) => {
                 let id_str = sid.to_string();
                 let _ = raw.command(&["sub-remove", &id_str]);
             }
+            ExistingSubtitleAction::AddNew => {}
         }
         self.add_subtitle_titled(trimmed, select, title, lang)
     }
@@ -2795,9 +3017,14 @@ impl MpvController {
         Ok(new_sid)
     }
 
-    /// Sets subtitle timing delay in seconds (negative = earlier, positive = later).
+    /// Sets subtitle timing delay in seconds (negative = earlier, positive = later),
+    /// clamped to `±600.0s` (unified with `subtitles.rs`).
     pub fn set_sub_delay(&self, sec: f64) -> Result<()> {
-        let clamped = sec.clamp(-60.0, 60.0);
+        let clamped = if sec.is_finite() {
+            sec.clamp(-SUB_DELAY_MAX_SECS, SUB_DELAY_MAX_SECS)
+        } else {
+            0.0
+        };
         if let Some(raw) = self.current_raw() {
             raw.set_property_f64("sub-delay", clamped)?;
         }
@@ -2807,9 +3034,12 @@ impl MpvController {
         Ok(())
     }
 
-    /// Adjusts subtitle delay relatively (e.g. `-0.25` / `+0.25`) and returns the new delay.
+    /// Adjusts subtitle delay relatively (e.g. `-0.25` / `+0.25`) clamped to `±600.0s`
+    /// and returns the new delay.
     pub fn adjust_sub_delay(&self, delta_sec: f64) -> Result<f64> {
-        let next = (self.inner.state.read().sub_delay + delta_sec).clamp(-60.0, 60.0);
+        let delta = if delta_sec.is_finite() { delta_sec } else { 0.0 };
+        let next =
+            (self.inner.state.read().sub_delay + delta).clamp(-SUB_DELAY_MAX_SECS, SUB_DELAY_MAX_SECS);
         self.set_sub_delay(next)?;
         Ok(next)
     }
@@ -3200,6 +3430,7 @@ impl MpvController {
         }
         self.inner.frame_sink.clear();
         self.inner.telemetry_throttle.lock().reset_all();
+        self.inner.playlist_tracker.lock().reset();
         self.mutate_state(|s| {
             s.initialized = false;
             s.window_open = false;
@@ -3339,6 +3570,49 @@ fn wait_for_candidate_outcome(
 // libmpv Option Configuration, Presets & Event Thread
 // ============================================================================
 
+/// Base `stream-lavf-o` resilience flags (safe for both localhost P2P and remote streams).
+pub const MPV_STREAM_LAVF_O_BASE: &str = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3,rw_timeout=10000000";
+
+/// Remote HTTP/HTTPS `stream-lavf-o` resilience flags adding HTTP keep-alive connection reuse
+/// (`multiple_requests=1`) for fast Debrid/CDN range seeking without affecting `127.0.0.1:11470`.
+pub const MPV_STREAM_LAVF_O_REMOTE_HTTP: &str = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=3,rw_timeout=10000000,multiple_requests=1";
+
+/// Returns `true` for remote non-localhost HTTP/HTTPS stream URLs where `multiple_requests=1`
+/// keep-alive reuse accelerates range seeks safely without interfering with local P2P (`127.0.0.1:11470`).
+pub fn is_remote_http_stream_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if super::server::is_localhost_url(trimmed) || is_local_p2p_stream_url(trimmed) {
+        return false;
+    }
+    match parsed.host_str() {
+        Some(host) => {
+            let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+            !(h.is_empty()
+                || h == "localhost"
+                || h.ends_with(".localhost")
+                || h == "::1"
+                || h == "0.0.0.0"
+                || h.starts_with("127."))
+        }
+        None => false,
+    }
+}
+
+/// Returns the optimal `stream-lavf-o` option string for `url`.
+pub fn stream_lavf_o_for_url(url: &str) -> &'static str {
+    if is_remote_http_stream_url(url) {
+        MPV_STREAM_LAVF_O_REMOTE_HTTP
+    } else {
+        MPV_STREAM_LAVF_O_BASE
+    }
+}
+
 /// Empirically verified `libmpv` API-2.7 (`rc=0`) fast-open, low-latency seeking &
 /// stream resilience options applied on startup.
 ///
@@ -3347,17 +3621,15 @@ fn wait_for_candidate_outcome(
 pub const MPV_STREAM_TUNING_OPTIONS: &[(&str, &str)] = &[
     ("demuxer-thread", "yes"),
     ("demuxer-readahead-secs", "30"),
-    ("demuxer-lavf-probesize", "5000000"),
-    ("demuxer-lavf-analyzeduration", "2"),
+    ("demuxer-lavf-probesize", "2000000"),
+    ("demuxer-lavf-analyzeduration", "1.5"),
+    ("hwdec-codecs", "all"),
     ("hr-seek", "yes"),
     ("hr-seek-framedrop", "yes"),
     ("cache-pause-initial", "yes"),
     ("cache-pause-wait", "0.5"),
     ("initial-audio-sync", "yes"),
-    (
-        "stream-lavf-o",
-        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3,rw_timeout=10000000",
-    ),
+    ("stream-lavf-o", MPV_STREAM_LAVF_O_BASE),
 ];
 
 fn set_best_effort_option(raw: &RawMpv, name: &str, value: &str) {
@@ -3417,6 +3689,7 @@ fn try_init_gpu_mpv(
         cfg.hwdec.as_str()
     };
     let _ = raw.set_option_string("hwdec", hwdec);
+    set_best_effort_option(&raw, "hwdec-codecs", "all");
     raw.set_option_string("wid", &wid.to_string())?;
     let _ = raw.set_option_string("d3d11-flip", "yes");
     let _ = raw.set_option_string("swapchain-depth", "3");
@@ -3436,6 +3709,10 @@ fn try_init_gpu_mpv(
         .to_string_lossy()
         .replace('\\', "/");
     let _ = raw.set_option_string("gpu-shader-cache-dir", &cache_dir);
+    let icc_dir = gpu_icc_cache_dir();
+    let _ = std::fs::create_dir_all(&icc_dir);
+    let icc_dir_str = icc_dir.to_string_lossy().replace('\\', "/");
+    set_best_effort_option(&raw, "icc-cache-dir", &icc_dir_str);
 
     // Lightweight 1-iteration GPU deband (<0.2ms) so deband=yes never drops FPS
     let _ = raw.set_option_string("deband-iterations", "1");
@@ -3681,7 +3958,12 @@ fn mpv_event_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     while !stop_flag.load(Ordering::SeqCst) {
-        let ev_ptr = raw.wait_event_raw(0.25);
+        // True 0Hz idle wait — woken immediately by `mpv_wakeup`, property updates,
+        // command dispatch, or shutdown (`quit` + `mpv_wakeup`).
+        let ev_ptr = raw.wait_event_raw(-1.0);
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
         if ev_ptr.is_null() {
             continue;
         }
@@ -3776,14 +4058,25 @@ fn mpv_event_loop(
             }
 
             MPV_EVENT_START_FILE => {
+                let start_entry_id = if !ev.data.is_null() {
+                    unsafe { (*(ev.data as *const MpvEventStartFile)).playlist_entry_id }
+                } else {
+                    0
+                };
+                let mpv_path = raw.get_property_string("path").ok().flatten();
+                let current_playlist_id = raw.get_property_i64("playlist/0/id").ok();
+                let is_active = inner.playlist_tracker.lock().on_start_file(
+                    start_entry_id,
+                    mpv_path.clone(),
+                    current_playlist_id,
+                );
+                if !is_active {
+                    continue;
+                }
                 inner.telemetry_throttle.lock().reset_all();
                 let _ = raw.set_property_f64("sub-delay", 0.0);
                 let _ = raw.set_property_string("secondary-sid", "no");
-                let url = raw
-                    .get_property_string("path")
-                    .ok()
-                    .flatten()
-                    .or_else(|| inner.state.read().active_url.clone());
+                let url = mpv_path.or_else(|| inner.state.read().active_url.clone());
                 mutate_state_inner(&inner, |s| {
                     s.buffering = true;
                     s.first_frame_ready = false;
@@ -3970,14 +4263,24 @@ fn mpv_event_loop(
             }
 
             MPV_EVENT_END_FILE => {
-                let (reason, err_code) = if !ev.data.is_null() {
+                let (reason, err_code, end_entry_id) = if !ev.data.is_null() {
                     let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
-                    (end.reason, end.error)
+                    (end.reason, end.error, end.playlist_entry_id)
                 } else {
-                    (MPV_END_FILE_REASON_STOP, MPV_ERROR_SUCCESS)
+                    (MPV_END_FILE_REASON_STOP, MPV_ERROR_SUCCESS, 0)
                 };
 
-                let url = inner.state.read().active_url.clone();
+                // Ignore stale `END_FILE` events from a superseded/dying earlier candidate
+                // so failover never aborts and blacklists a healthy backup stream.
+                let Some(entry_url) = inner
+                    .playlist_tracker
+                    .lock()
+                    .accept_end_file(end_entry_id, reason)
+                else {
+                    continue;
+                };
+
+                let url = entry_url.or_else(|| inner.state.read().active_url.clone());
                 match reason {
                     MPV_END_FILE_REASON_ERROR => {
                         inner.telemetry_throttle.lock().reset_readiness();
@@ -4948,13 +5251,35 @@ mod tests {
         if should_skip_libmpv_in_ci() {
             return;
         }
-        assert_eq!(MPV_STREAM_TUNING_OPTIONS.len(), 10);
+        assert_eq!(MPV_STREAM_TUNING_OPTIONS.len(), 11);
         // Guard against forbidden options that fail or corrupt playback on API 2.7
         for &(name, val) in MPV_STREAM_TUNING_OPTIONS {
             assert_ne!(name, "demuxer-lavf-o-add");
             assert_ne!(name, "vd-lavc-fast");
             assert!(!val.contains("nobuffer"));
         }
+
+        // Verify remote HTTP vs localhost P2P `stream-lavf-o` selection
+        assert!(is_remote_http_stream_url("https://cdn.debrid.example/movie.mkv"));
+        assert!(is_remote_http_stream_url("http://stream.example.com:8080/video.mp4"));
+        assert!(!is_remote_http_stream_url("http://127.0.0.1:11470/abcdef/0"));
+        assert!(!is_remote_http_stream_url("http://localhost:11470/abcdef/0"));
+        assert!(!is_remote_http_stream_url("http://[::1]:11470/abcdef/0"));
+        assert!(!is_remote_http_stream_url(r"C:\Movies\local.mkv"));
+        assert!(!is_remote_http_stream_url("av://lavfi:testsrc2=duration=5"));
+        assert!(stream_lavf_o_for_url("https://cdn.debrid.example/movie.mkv")
+            .contains("multiple_requests=1"));
+        assert!(!stream_lavf_o_for_url("http://127.0.0.1:11470/abcdef/0")
+            .contains("multiple_requests=1"));
+        assert!(MPV_STREAM_LAVF_O_BASE.contains("reconnect_on_network_error=1"));
+        assert!(MPV_STREAM_LAVF_O_BASE.contains("reconnect_on_http_error=5xx"));
+
+        // Verify `gpu_icc_cache_dir` sits beside `shader-cache` in the same parent dir
+        assert_eq!(gpu_icc_cache_dir().parent(), gpu_shader_cache_dir().parent());
+        assert_eq!(
+            gpu_icc_cache_dir().file_name().and_then(|n| n.to_str()),
+            Some("icc-cache")
+        );
 
         let ctrl = MpvController::with_config(MpvInitConfig::headless());
         assert!(!ctrl.is_initialized());
@@ -5007,6 +5332,13 @@ mod tests {
             Some("yes")
         );
         assert_eq!(
+            raw.get_property_string("hwdec-codecs")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(
             raw.get_property_string("load-scripts")
                 .ok()
                 .flatten()
@@ -5043,15 +5375,18 @@ mod tests {
         }
         if let Ok(Some(probesize)) = raw.get_property_string("demuxer-lavf-probesize") {
             let bytes: i64 = probesize.parse().unwrap_or(0);
-            assert_eq!(bytes, 5_000_000, "expected 5000000 probesize, got {probesize}");
+            assert_eq!(bytes, 2_000_000, "expected 2000000 probesize, got {probesize}");
         }
         if let Ok(Some(analyzedur)) = raw.get_property_string("demuxer-lavf-analyzeduration") {
             let secs: f64 = analyzedur.parse().unwrap_or(0.0);
             assert!(
-                (secs - 2.0).abs() < 0.01,
-                "expected 2s analyzeduration, got {analyzedur}"
+                (secs - 1.5).abs() < 0.01,
+                "expected 1.5s analyzeduration, got {analyzedur}"
             );
         }
+        // Verify runtime `stream-lavf-o` property update succeeds with `multiple_requests=1`
+        raw.set_property_string("stream-lavf-o", MPV_STREAM_LAVF_O_REMOTE_HTTP)
+            .expect("runtime stream-lavf-o with multiple_requests=1 must succeed");
 
         ctrl.shutdown();
         assert!(!ctrl.is_initialized());
@@ -5849,6 +6184,218 @@ mod tests {
         }
 
         ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playlist_entry_tracker_filters_stale_end_file_events_across_failover() {
+        let mut tracker = PlaylistEntryTracker::default();
+
+        // 1. Candidate #1 loads and starts as entry 1
+        tracker.on_load_requested("https://dead.example/1.mkv");
+        assert!(tracker.on_start_file(1, Some("https://dead.example/1.mkv".into()), Some(1)));
+
+        // 2. Candidate #1 stalls; failover switches to Candidate #2 BEFORE END_FILE(1) arrives
+        tracker.on_load_requested("https://healthy.example/2.mkv");
+        // Late END_FILE(ERROR) for entry 1 MUST be ignored (never misattributed to #2!)
+        assert_eq!(tracker.accept_end_file(1, MPV_END_FILE_REASON_ERROR), None);
+
+        // 3. Candidate #2 starts as entry 2
+        assert!(tracker.on_start_file(2, Some("https://healthy.example/2.mkv".into()), Some(2)));
+        // Even if a delayed END_FILE(1) arrives AFTER START_FILE(2), id mismatch rejects it!
+        assert_eq!(tracker.accept_end_file(1, MPV_END_FILE_REASON_ERROR), None);
+
+        // 4. Genuine EOF on active entry 2 IS accepted with entry 2's exact URL
+        assert_eq!(
+            tracker.accept_end_file(2, MPV_END_FILE_REASON_EOF),
+            Some(Some("https://healthy.example/2.mkv".to_string()))
+        );
+        // Duplicate END_FILE for entry 2 after acceptance is ignored
+        assert_eq!(tracker.accept_end_file(2, MPV_END_FILE_REASON_EOF), None);
+
+        // 5. Rapid double switch: START_FILE for superseded URL #1 is rejected even if live `path`
+        //    already advanced to URL #2 (detected by `current_playlist_id > playlist_entry_id`!)
+        tracker.on_load_requested("https://slow.example/a.mkv");
+        tracker.on_load_requested("https://fast.example/b.mkv");
+        assert!(!tracker.on_start_file(3, Some("https://fast.example/b.mkv".into()), Some(4)));
+        assert_eq!(tracker.accept_end_file(3, MPV_END_FILE_REASON_ERROR), None);
+        assert!(tracker.on_start_file(4, Some("https://fast.example/b.mkv".into()), Some(4)));
+
+        // 6. Redirect clears expected_url so redirected entry 5 arms cleanly
+        assert_eq!(
+            tracker.accept_end_file(4, MPV_END_FILE_REASON_REDIRECT),
+            Some(Some("https://fast.example/b.mkv".to_string()))
+        );
+        assert!(tracker.on_start_file(5, Some("https://cdn-edge.example/final.m3u8".into()), Some(5)));
+        assert_eq!(
+            tracker.accept_end_file(5, MPV_END_FILE_REASON_EOF),
+            Some(Some("https://cdn-edge.example/final.m3u8".to_string()))
+        );
+    }
+
+    #[test]
+    fn add_or_reload_subtitle_classifier_guards_embedded_and_missing_filename_tracks() {
+        let embedded_track = MpvTrack {
+            id: 1,
+            track_type: "sub".into(),
+            title: Some("Turkish Embedded".into()),
+            lang: Some("tur".into()),
+            codec: Some("subrip".into()),
+            selected: true,
+            external: false,
+            external_filename: None,
+            default_track: true,
+            forced: false,
+            ff_index: Some(2),
+        };
+        let ext_missing_name = MpvTrack {
+            id: 2,
+            track_type: "sub".into(),
+            title: Some("External Unknown".into()),
+            lang: Some("tr".into()),
+            codec: Some("webvtt".into()),
+            selected: false,
+            external: true,
+            external_filename: None,
+            default_track: false,
+            forced: false,
+            ff_index: None,
+        };
+        let ext_matching = MpvTrack {
+            id: 3,
+            track_type: "sub".into(),
+            title: Some("AI Türkçe".into()),
+            lang: Some("tr".into()),
+            codec: Some("webvtt".into()),
+            selected: true,
+            external: true,
+            external_filename: Some(r"C:\Temp\ai_sub.vtt".into()),
+            default_track: false,
+            forced: false,
+            ff_index: None,
+        };
+        let tracks = vec![embedded_track, ext_missing_name, ext_matching];
+
+        // Embedded track (external == false, external_filename == None) MUST NOT reload or remove!
+        assert_eq!(
+            classify_existing_subtitle_action(&tracks, Some(1), r"C:\Temp\new.vtt"),
+            ExistingSubtitleAction::AddNew
+        );
+        // External track with external_filename == None MUST NOT falsely match (unwrap_or(false))!
+        assert_eq!(
+            classify_existing_subtitle_action(&tracks, Some(2), r"C:\Temp\new.vtt"),
+            ExistingSubtitleAction::RemoveThenAdd(2)
+        );
+        // External track with matching path reloads in-place
+        assert_eq!(
+            classify_existing_subtitle_action(&tracks, Some(3), "c:/temp/ai_sub.vtt"),
+            ExistingSubtitleAction::ReloadInPlace(3)
+        );
+        // External track with different path removes old external track then adds new
+        assert_eq!(
+            classify_existing_subtitle_action(&tracks, Some(3), r"C:\Temp\final_sub.vtt"),
+            ExistingSubtitleAction::RemoveThenAdd(3)
+        );
+        assert_eq!(
+            classify_existing_subtitle_action(&tracks, None, r"C:\Temp\ai_sub.vtt"),
+            ExistingSubtitleAction::AddNew
+        );
+    }
+
+    #[test]
+    fn set_muted_aspect_override_keyframe_seek_sub_delay_600s_and_remove_sub_work_cleanly() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
+
+        // Pre-session state mutations must persist and restore inside `ensure_session`
+        ctrl.set_muted(true).expect("pre-session set_muted(true)");
+        ctrl.set_muted(true).expect("idempotent set_muted(true)");
+        assert!(ctrl.state().muted);
+
+        ctrl.set_video_aspect_override("16:9")
+            .expect("pre-session set_video_aspect_override");
+        assert_eq!(ctrl.state().video_aspect_override, "16:9");
+
+        // Sub delay clamp unified to ±600.0s
+        ctrl.set_sub_delay(450.0).expect("set_sub_delay +450s");
+        assert!((ctrl.state().sub_delay - 450.0).abs() < 0.001);
+        ctrl.set_sub_delay(999.0).expect("clamp high 600s");
+        assert!((ctrl.state().sub_delay - 600.0).abs() < 0.001);
+        let stepped = ctrl
+            .adjust_sub_delay(-1500.0)
+            .expect("clamp low -600s");
+        assert!((stepped - (-600.0)).abs() < 0.001);
+
+        // Initialize session and verify mute + video-aspect-override restored automatically
+        ctrl.ensure_session().expect("ensure_session restores mute & aspect");
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            assert!(
+                raw.get_property_flag("mute").expect("read mute"),
+                "ensure_session must restore mute=true"
+            );
+        }
+
+        // Idempotent unmute & aspect transitions live
+        ctrl.set_muted(false).expect("set_muted(false) 1");
+        ctrl.set_muted(false).expect("set_muted(false) 2");
+        assert!(!ctrl.state().muted);
+        assert!(!ctrl.current_raw().unwrap().get_property_flag("mute").unwrap());
+
+        ctrl.set_video_aspect_override("4:3").expect("aspect 4:3");
+        assert_eq!(ctrl.state().video_aspect_override, "4:3");
+        ctrl.set_video_aspect_override("-1").expect("aspect original -1");
+        assert_eq!(ctrl.state().video_aspect_override, "-1");
+
+        // Live playback: test `seek_absolute_keyframes` + `remove_subtitle_track`
+        ctrl.play_url(
+            "av://lavfi:testsrc2=size=320x180:rate=15:duration=120",
+            Some("v0.5.0 Controls Test"),
+        )
+        .expect("start lavfi stream");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            let st = ctrl.state();
+            if st.first_frame_ready && st.duration > 10.0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(ctrl.state().first_frame_ready, "lavfi must reach first_frame_ready");
+
+        ctrl.seek_absolute_keyframes(30.0)
+            .expect("seek_absolute_keyframes(30.0)");
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-mpv-remove-sub-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sub_path = dir.join("removable.vtt");
+        std::fs::write(&sub_path, "WEBVTT\n\n00:00:00.100 --> 00:00:05.000\nSilinecek\n\n")
+            .unwrap();
+        let sid = ctrl
+            .add_subtitle_titled(&sub_path.to_string_lossy(), true, Some("Temp"), Some("tr"))
+            .expect("add temp sub")
+            .expect("temp sid");
+        assert_eq!(ctrl.state().subtitle_tracks().len(), 1);
+
+        ctrl.remove_subtitle_track(sid)
+            .expect("remove_subtitle_track must remove external track");
+        assert!(ctrl.state().subtitle_tracks().is_empty());
+        // Removing an already-removed sid is cleanly idempotent
+        ctrl.remove_subtitle_track(sid)
+            .expect("idempotent remove_subtitle_track");
+
+        // Zero-idle `wait_event_raw(-1.0)` shutdown MUST return rapidly without hanging!
+        let shutdown_start = Instant::now();
+        ctrl.shutdown();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(3),
+            "shutdown with wait_event_raw(-1.0) must wake & join cleanly without hanging"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

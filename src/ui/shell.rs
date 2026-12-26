@@ -4,6 +4,9 @@ use gpui::{
 
 use crate::app::{ActiveInput, AetherApp, Route, SettingsTab};
 use crate::core::config::{ThemeId, UiScale};
+use crate::core::updater::{
+    ReleaseInfo, UpdateCheckOutcome, UpdateProgress, APP_VERSION, GITHUB_RELEASES_URL,
+};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     icon_chevron, icon_close, icon_nav_addons, icon_nav_calendar, icon_nav_discover, icon_nav_home,
@@ -731,7 +734,7 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
     let hover_border = t.border_strong;
     let text_primary = t.text_primary;
 
-    div()
+    let topbar_row = div()
         .h(t.s(54.0))
         .w_full()
         .flex_shrink_0()
@@ -1098,8 +1101,598 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                                 .child(scale_label),
                         ),
                 ),
-        )
+        );
+
+    let update_banner = render_update_banner(app, t, cx);
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(topbar_row)
+        .when_some(update_banner, |col, banner| col.child(banner))
         .into_any_element()
+}
+
+fn format_update_mb_stats(progress: Option<&UpdateProgress>) -> (String, f32, String) {
+    let Some(p) = progress else {
+        return (
+            "Güncelleme hazırlanıyor...".to_string(),
+            0.04,
+            "Başlatılıyor...".to_string(),
+        );
+    };
+    let phase = p.phase_text();
+    let dl = p.downloaded();
+    let total = p.total();
+    let fill = if total > 0 {
+        p.fraction().clamp(0.03, 1.0)
+    } else {
+        0.18
+    };
+    let stats = if total > 0 {
+        let pct = p.percent();
+        let dl_mb = dl as f64 / (1024.0 * 1024.0);
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        format!("{pct}% · {dl_mb:.1} / {total_mb:.1} MB")
+    } else if dl > 0 {
+        let dl_mb = dl as f64 / (1024.0 * 1024.0);
+        format!("{dl_mb:.1} MB")
+    } else {
+        "Başlatılıyor...".to_string()
+    };
+    (phase, fill, stats)
+}
+
+fn strip_forbidden_unicode_symbols(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| {
+            let cp = ch as u32;
+            !((0x1F000..=0x1FFFF).contains(&cp)
+                || (0x2600..=0x27BF).contains(&cp)
+                || (0x231A..=0x23FA).contains(&cp)
+                || cp == 0xFE0F)
+        })
+        .collect()
+}
+
+fn format_release_notes_preview(body: Option<&str>, max_lines: usize) -> (Vec<String>, bool) {
+    let Some(raw) = body.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            vec!["Bu sürüm için sürüm notu paylaşılmamış.".to_string()],
+            false,
+        );
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    for raw_line in raw.lines() {
+        let cleaned = strip_forbidden_unicode_symbols(raw_line);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let formatted = if let Some(rest) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            rest.trim().to_string()
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            format!("· {}", rest.trim())
+        } else {
+            trimmed.to_string()
+        };
+        if formatted.is_empty() {
+            continue;
+        }
+        if lines.len() >= max_lines {
+            truncated = true;
+            break;
+        }
+        lines.push(formatted);
+    }
+
+    if lines.is_empty() {
+        lines.push("Bu sürüm için sürüm notu paylaşılmamış.".to_string());
+    }
+    (lines, truncated)
+}
+
+/// Renders the calm 38px frosted GitHub Auto-Updater notification strip directly beneath the
+/// topbar whenever a newer release is available (never rendered during Cinema Player playback).
+fn render_update_banner(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> Option<AnyElement> {
+    if matches!(app.route, Route::Player) {
+        return None;
+    }
+
+    let info: &ReleaseInfo = if app.update_downloading {
+        app.update_available.as_ref().or_else(|| {
+            match app.update_check_outcome.as_ref() {
+                Some(UpdateCheckOutcome::UpdateAvailable(r)) => Some(r),
+                _ => None,
+            }
+        })?
+    } else {
+        let avail = app.update_available.as_ref()?;
+        if app.config.dismissed_update_version.as_deref() == Some(avail.version.as_str()) {
+            return None;
+        }
+        avail
+    };
+
+    let version_str = info.version.clone();
+    let dl_url = if info.html_url.trim().is_empty() {
+        GITHUB_RELEASES_URL.to_string()
+    } else {
+        info.html_url.clone()
+    };
+    let notes_title = info
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(strip_forbidden_unicode_symbols)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Sürüm Notları · v{version_str}"));
+
+    let cta_hover = t.cta_bg_hover;
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+    let text_primary = t.text_primary;
+    let accent = t.accent;
+
+    let strip = if app.update_downloading {
+        let (phase_text, fill_ratio, stats_text) =
+            format_update_mb_stats(app.update_progress.as_deref());
+
+        div()
+            .id("update-banner-strip")
+            .w_full()
+            .min_h(t.s(38.0))
+            .px(t.s(28.0))
+            .py(t.s(6.0))
+            .bg(t.bg_glass)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(t.s(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(t.s(220.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(format!("v{version_str}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(t.s(12.0))
+                            .text_color(t.text_secondary)
+                            .child(phase_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(t.s(10.0))
+                    .child(
+                        div()
+                            .w(t.s(172.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgba(0xffffff18))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fill_ratio))
+                                    .rounded_full()
+                                    .bg(t.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child(stats_text),
+                    )
+                    .child(
+                        div()
+                            .id("update-banner-cancel")
+                            .h(t.s(26.0))
+                            .px(t.s(11.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_in_app_update(cx);
+                            }))
+                            .child("İptal"),
+                    ),
+            )
+            .into_any_element()
+    } else if let Some(err_msg) = app.update_error.as_ref() {
+        let fallback_url = dl_url.clone();
+
+        div()
+            .id("update-banner-strip")
+            .w_full()
+            .min_h(t.s(38.0))
+            .px(t.s(28.0))
+            .py(t.s(6.0))
+            .bg(t.bg_glass)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(t.s(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(t.s(220.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(t.status_err),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.status_err)
+                            .child(err_msg.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .id("update-banner-retry")
+                            .h(t.s(26.0))
+                            .px(t.s(12.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.cta_bg)
+                            .text_color(t.cta_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cta_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_in_app_update(cx);
+                            }))
+                            .child("Tekrar Dene"),
+                    )
+                    .child(
+                        div()
+                            .id("update-banner-github-fallback")
+                            .h(t.s(26.0))
+                            .px(t.s(11.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_release_download_url(fallback_url.clone(), cx);
+                            }))
+                            .child("GitHub'dan İndir"),
+                    )
+                    .child(
+                        div()
+                            .id("update-banner-dismiss-err")
+                            .w(t.s(24.0))
+                            .h(t.s(24.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_control))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_update_banner(cx);
+                            }))
+                            .child(icon_close(t.s(10.0), t.text_muted)),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let notes_expanded = app.update_notes_expanded;
+
+        div()
+            .id("update-banner-strip")
+            .w_full()
+            .min_h(t.s(38.0))
+            .px(t.s(28.0))
+            .py(t.s(6.0))
+            .bg(t.bg_glass)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(t.s(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(t.s(220.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .truncate()
+                            .child(format!("Yeni Sürüm Hazır: v{version_str}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(11.5))
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child(format!("· Mevcut v{APP_VERSION}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .id("update-banner-install")
+                            .h(t.s(26.0))
+                            .px(t.s(13.0))
+                            .rounded(t.pill_radius())
+                            .bg(t.cta_bg)
+                            .text_color(t.cta_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cta_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_in_app_update(cx);
+                            }))
+                            .child("Şimdi Güncelle"),
+                    )
+                    .child(
+                        div()
+                            .id("update-banner-notes")
+                            .h(t.s(26.0))
+                            .px(t.s(11.0))
+                            .rounded(t.pill_radius())
+                            .bg(if notes_expanded {
+                                t.bg_control_hover
+                            } else {
+                                t.bg_control
+                            })
+                            .border_1()
+                            .border_color(if notes_expanded {
+                                t.border_strong
+                            } else {
+                                t.border_hairline
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if notes_expanded {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(hover_control)
+                                    .border_color(hover_border)
+                                    .text_color(text_primary)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_update_notes(cx);
+                            }))
+                            .child(if notes_expanded {
+                                "Notları Gizle"
+                            } else {
+                                "Notlar"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("update-banner-dismiss")
+                            .w(t.s(24.0))
+                            .h(t.s(24.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_control))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_update_banner(cx);
+                            }))
+                            .child(icon_close(t.s(10.0), t.text_muted)),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    let notes_card = if app.update_notes_expanded {
+        let (preview_lines, was_truncated) = format_release_notes_preview(info.body.as_deref(), 12);
+        let full_notes_url = dl_url.clone();
+
+        Some(
+            div()
+                .id("update-banner-notes-card")
+                .w_full()
+                .px(t.s(28.0))
+                .py(t.s(12.0))
+                .bg(t.bg_elevated)
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(10.0))
+                        .child(
+                            div()
+                                .text_size(t.s(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child(notes_title),
+                        )
+                        .child(
+                            div()
+                                .id("update-banner-full-notes")
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(accent).underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_release_download_url(full_notes_url.clone(), cx);
+                                }))
+                                .child("GitHub'da Tüm Notları Gör"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .children(preview_lines.into_iter().map(|line| {
+                            div()
+                                .text_size(t.s(11.5))
+                                .line_height(t.s(16.5))
+                                .text_color(t.text_secondary)
+                                .child(line)
+                        }))
+                        .when(was_truncated, |col| {
+                            col.child(
+                                div()
+                                    .pt(px(2.0))
+                                    .text_size(t.s(11.0))
+                                    .text_color(t.text_muted)
+                                    .child("..."),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    Some(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(strip)
+            .when_some(notes_card, |col, card| col.child(card))
+            .into_any_element(),
+    )
 }
 
 /// Renders the quiet bottom-center Apple OSD toast notification when present.
@@ -1157,4 +1750,38 @@ pub fn next_scale(current: UiScale) -> UiScale {
     let all = UiScale::ALL;
     let idx = all.iter().position(|&x| x == current).unwrap_or(1);
     all[(idx + 1) % all.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_release_notes_preview, format_update_mb_stats};
+    use crate::core::updater::UpdateProgress;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn release_notes_preview_truncates_and_cleans_markdown() {
+        let raw = "### Yenilikler\n- 1-Click Güncelleyici\n- Addons Hub\n\n- Satır 4\n- Satır 5\n";
+        let (lines, truncated) = format_release_notes_preview(Some(raw), 3);
+        assert!(truncated);
+        assert_eq!(
+            lines,
+            vec!["Yenilikler", "· 1-Click Güncelleyici", "· Addons Hub"]
+        );
+
+        let (empty_lines, empty_trunc) = format_release_notes_preview(None, 12);
+        assert!(!empty_trunc);
+        assert_eq!(empty_lines.len(), 1);
+    }
+
+    #[test]
+    fn update_progress_metrics_format_cleanly() {
+        let p = UpdateProgress::new(10 * 1024 * 1024);
+        p.downloaded_bytes
+            .store(5 * 1024 * 1024, Ordering::Relaxed);
+        p.set_phase("Paket indiriliyor...");
+        let (phase, fill, stats) = format_update_mb_stats(Some(&p));
+        assert_eq!(phase, "Paket indiriliyor...");
+        assert!((fill - 0.5).abs() < 0.02);
+        assert_eq!(stats, "50% · 5.0 / 10.0 MB");
+    }
 }

@@ -17,6 +17,10 @@ pub mod search;
 pub mod shell;
 pub mod theme;
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use gpui::{
     canvas, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgba,
@@ -885,6 +889,28 @@ pub fn render_cinema_poster_card(
     )
 }
 
+thread_local! {
+    static POSTER_CARD_IN_LIBRARY_IDS: RefCell<Arc<HashSet<String>>> =
+        RefCell::new(Arc::new(HashSet::new()));
+}
+
+/// Syncs the O(1) `Arc<HashSet<String>>` snapshot of in-library media IDs once per frame
+/// before rendering browse views so every `render_cinema_poster_card*` displays an accurate
+/// hover-only `+` / check `Listem` micro-button with zero signature changes or RefCell conflicts.
+pub(crate) fn sync_poster_card_library_ids(ids: Arc<HashSet<String>>) {
+    POSTER_CARD_IN_LIBRARY_IDS.with(|slot| {
+        *slot.borrow_mut() = ids;
+    });
+}
+
+fn is_poster_card_in_library(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    POSTER_CARD_IN_LIBRARY_IDS.with(|slot| slot.borrow().contains(trimmed))
+}
+
 /// Responsive-size variant of `render_cinema_poster_card` accepting `(card_w, poster_h)` from
 /// `compute_responsive_poster_card_size(app.viewport_width_px, t)` for pixel-flush grids.
 #[allow(clippy::too_many_arguments)]
@@ -898,6 +924,65 @@ pub fn render_cinema_poster_card_sized(
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
+    render_cinema_poster_card_with_actions(
+        element_id,
+        item,
+        progress_ratio,
+        subtitle_override,
+        is_poster_card_in_library(&item.id),
+        false,
+        card_w,
+        poster_h,
+        t,
+        cx,
+    )
+}
+
+/// Recommendation-rail variant of `render_cinema_poster_card_sized` that also shows a
+/// hover-only top-left `icon_eye_off` ("Ilgilenmiyorum / Onerme") dismiss micro-button.
+#[allow(clippy::too_many_arguments)]
+pub fn render_recommendation_poster_card_sized(
+    element_id: &str,
+    item: &MetaSummary,
+    progress_ratio: Option<f32>,
+    subtitle_override: Option<String>,
+    card_w: Pixels,
+    poster_h: Pixels,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    render_cinema_poster_card_with_actions(
+        element_id,
+        item,
+        progress_ratio,
+        subtitle_override,
+        is_poster_card_in_library(&item.id),
+        true,
+        card_w,
+        poster_h,
+        t,
+        cx,
+    )
+}
+
+/// Full-featured 2:3 cinema poster card with zero clutter at rest and hover-only micro-actions
+/// scoped to `.group("poster-card")`:
+/// - Top-right `28x28` circular `Listem` toggle (`+` / check icon)
+/// - Optional top-left `28x28` circular `icon_eye_off` dismiss button (when `show_dismiss`)
+/// - Bottom-right `28x28` frosted `Fragman` micro-icon button
+#[allow(clippy::too_many_arguments)]
+pub fn render_cinema_poster_card_with_actions(
+    element_id: &str,
+    item: &MetaSummary,
+    progress_ratio: Option<f32>,
+    subtitle_override: Option<String>,
+    in_library: bool,
+    show_dismiss: bool,
+    card_w: Pixels,
+    poster_h: Pixels,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
     let poster_url = item
         .poster
         .clone()
@@ -906,6 +991,9 @@ pub fn render_cinema_poster_card_sized(
     let hover_enter_item = item.clone();
     let hover_leave_id = item.id.clone();
     let instant_stage_item = item.clone();
+    let list_toggle_item = item.clone();
+    let dismiss_id = item.id.clone();
+    let dismiss_title = item.name.clone();
     let media_type = item.media_type.clone();
     let fallback_bg = t.bg_elevated;
     let fallback_title = item.name.clone();
@@ -918,6 +1006,8 @@ pub fn render_cinema_poster_card_sized(
         px(8.0)
     };
     let micro_btn_id = SharedString::from(format!("{element_id}-quick-stage"));
+    let list_btn_id = SharedString::from(format!("{element_id}-quick-list"));
+    let dismiss_btn_id = SharedString::from(format!("{element_id}-quick-dismiss"));
 
     let facts_line = subtitle_override.unwrap_or_else(|| {
         let mut parts: Vec<String> = Vec::new();
@@ -950,6 +1040,7 @@ pub fn render_cinema_poster_card_sized(
 
     div()
         .id(SharedString::from(element_id.to_string()))
+        .group("poster-card")
         .flex_shrink_0()
         .w(card_w)
         .flex()
@@ -984,7 +1075,7 @@ pub fn render_cinema_poster_card_sized(
                 .border_color(rgba(0x00000000))
                 .overflow_hidden()
                 .shadow(t.card_shadow())
-                .hover(|s| s.border_color(rgba(0xffffff3d)))
+                .group_hover("poster-card", |s| s.border_color(rgba(0xffffff3d)))
                 .when_some(poster_url, |el, url| {
                     el.child(
                         img(url)
@@ -1008,6 +1099,90 @@ pub fn render_cinema_poster_card_sized(
                             }),
                     )
                 })
+                // Hover-only top-left 28x28 dismiss ("Ilgilenmiyorum") micro-button for recommendation rails
+                .when(show_dismiss, |el| {
+                    el.child(
+                        div()
+                            .id(dismiss_btn_id)
+                            .absolute()
+                            .left(px(8.0))
+                            .top(px(8.0))
+                            .w(t.s(28.0))
+                            .h(t.s(28.0))
+                            .rounded_full()
+                            .bg(rgba(0x09090cd9))
+                            .border_1()
+                            .border_color(rgba(0xffffff28))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .opacity(0.0)
+                            .group_hover("poster-card", |s| s.opacity(1.0))
+                            .hover(|s| s.bg(rgba(0x1b1d26f5)).border_color(rgba(0xffffff66)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.should_suppress_rail_click() {
+                                    return;
+                                }
+                                this.dismiss_recommendation(&dismiss_id, &dismiss_title, cx);
+                            }))
+                            .child(icon_eye_off(t.s(13.0), rgba(0xf5f5f7e0))),
+                    )
+                })
+                // Hover-only top-right 28x28 Listem (+ / check) micro-button (zero clutter at rest!)
+                .child(
+                    div()
+                        .id(list_btn_id)
+                        .absolute()
+                        .right(px(8.0))
+                        .top(px(8.0))
+                        .w(t.s(28.0))
+                        .h(t.s(28.0))
+                        .rounded_full()
+                        .bg(if in_library {
+                            t.cta_bg
+                        } else {
+                            rgba(0x09090cd9)
+                        })
+                        .border_1()
+                        .border_color(if in_library {
+                            rgba(0xffffff66)
+                        } else {
+                            rgba(0xffffff28)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .opacity(0.0)
+                        .group_hover("poster-card", |s| s.opacity(1.0))
+                        .hover(|s| s.border_color(rgba(0xffffff80)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.should_suppress_rail_click() {
+                                return;
+                            }
+                            this.toggle_item_in_library(&list_toggle_item, cx);
+                        }))
+                        .child(if in_library {
+                            icon_check(t.s(12.5), t.cta_text)
+                        } else {
+                            icon_plus(t.s(12.5), rgba(0xf5f5f7f0))
+                        }),
+                )
                 // Quiet subtle bottom-right 28×28 frosted Fragman micro-icon button (instant Hover Stage)
                 .child(
                     div()

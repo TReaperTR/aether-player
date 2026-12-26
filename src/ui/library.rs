@@ -1,15 +1,19 @@
+use chrono::{DateTime, Utc};
 use gpui::{
-    div, prelude::*, px, rgba, AnyElement, Context, FontWeight, MouseButton, ScrollEvent,
-    SharedString,
+    div, img, prelude::*, px, rgba, AnyElement, Context, FontWeight, MouseButton, ObjectFit,
+    ScrollEvent, SharedString,
 };
 
-use crate::api::stremio::parse_meta_imdb;
+use crate::api::stremio::{metahub_poster_url, parse_meta_imdb, MetaSummary};
 use crate::app::{ActiveInput, AetherApp, OpenDropdown, Route};
-use crate::core::library::{LibraryEntry, LibraryFilterTab, LibrarySort, WatchStatus};
+use crate::core::library::{
+    LibraryEntry, LibraryFilterTab, LibrarySort, WatchHistoryEntry, WatchStatus, MAX_WATCH_HISTORY,
+};
+use crate::core::translate::decode_html_entities;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_grid_columns, compute_responsive_poster_card_size, format_relative_time_tr,
-    icon_close, icon_plus, icon_search_glass, render_active_filter_chip,
+    icon_close, icon_play_solid, icon_plus, icon_search_glass, render_active_filter_chip,
     render_cinema_poster_card_sized, render_dropdown_trigger, render_popover_item,
     render_popover_menu, render_pro_text_input, render_text_tab, ProTextInputSpec,
 };
@@ -66,7 +70,7 @@ fn compute_library_virtual_window(
     })
 }
 
-/// Clean 7-tab Library navigation bar (borderless text tabs — ZERO pill soup!).
+/// Clean 8-tab Library navigation bar (borderless text tabs — ZERO pill soup!).
 const LIBRARY_TOOLBAR_TABS: &[(&str, LibraryFilterTab)] = &[
     ("Tümü", LibraryFilterTab::All),
     ("Stremio", LibraryFilterTab::StremioLibrary),
@@ -75,7 +79,114 @@ const LIBRARY_TOOLBAR_TABS: &[(&str, LibraryFilterTab)] = &[
     ("İzledim", LibraryFilterTab::Completed),
     ("İzleyeceğim", LibraryFilterTab::Planned),
     ("Favoriler", LibraryFilterTab::Favorites),
+    ("Geçmiş", LibraryFilterTab::History),
 ];
+
+/// Formats a chronological Watch History timestamp into concise Turkish relative phrasing:
+/// `"Az önce"`, `"15 dk önce"`, `"3 sa önce"`, `"Dün"`, `"4 gün önce"`.
+fn format_history_relative_time_tr(watched_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - watched_at).num_seconds().max(0);
+    if secs < 45 {
+        "Az önce".to_string()
+    } else if secs < 3600 {
+        format!("{} dk önce", (secs / 60).max(1))
+    } else if secs < 86_400 {
+        format!("{} sa önce", secs / 3600)
+    } else {
+        let days = secs / 86_400;
+        if days == 1 {
+            "Dün".to_string()
+        } else {
+            format!("{days} gün önce")
+        }
+    }
+}
+
+/// Formats playback seconds cleanly as `MM:SS` (or `HH:MM:SS` when `>= 1 hour`).
+fn format_history_mmss(secs: f64) -> String {
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.floor() as u64
+    } else {
+        0
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Computes `(progress_ratio, progress_label)` for a Watch History row (`"%42 · 24:10 / 57:30"`).
+fn format_history_progress_tr(position_sec: f64, duration_sec: f64) -> (Option<f32>, String) {
+    if duration_sec.is_finite() && duration_sec > 1.0 && position_sec.is_finite() && position_sec >= 0.0 {
+        let ratio = (position_sec / duration_sec).clamp(0.0, 1.0) as f32;
+        let pct = (ratio * 100.0).round() as u32;
+        let pos_str = format_history_mmss(position_sec);
+        let dur_str = format_history_mmss(duration_sec);
+        if pct >= 99 {
+            (Some(1.0), format!("%100 · {dur_str}"))
+        } else {
+            (Some(ratio), format!("%{pct} · {pos_str} / {dur_str}"))
+        }
+    } else if position_sec.is_finite() && position_sec > 0.0 {
+        (None, format_history_mmss(position_sec))
+    } else {
+        (None, String::new())
+    }
+}
+
+/// Formats the series episode badge (`"S2 E4 · Episode Title"` or `"S2 E4"`), or `None` for movies.
+fn format_history_episode_badge(entry: &WatchHistoryEntry) -> Option<String> {
+    let (Some(s), Some(e)) = (entry.season, entry.episode) else {
+        return None;
+    };
+    if s == 0 || e == 0 {
+        return None;
+    }
+    let ep_title = entry
+        .episode_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(decode_html_entities);
+    match ep_title {
+        Some(title) if !title.trim().is_empty() => Some(format!("S{s} E{e} · {}", title.trim())),
+        _ => Some(format!("S{s} E{e}")),
+    }
+}
+
+fn history_entry_matches_filters(
+    entry: &WatchHistoryEntry,
+    media_type_filter: Option<&str>,
+    query: &str,
+) -> bool {
+    if let Some(mt) = media_type_filter {
+        if !entry.media_type.eq_ignore_ascii_case(mt) {
+            return false;
+        }
+    }
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if entry.title.to_lowercase().contains(&q) {
+        return true;
+    }
+    if let Some(ref ep_title) = entry.episode_title {
+        if ep_title.to_lowercase().contains(&q) {
+            return true;
+        }
+    }
+    if let Some(badge) = format_history_episode_badge(entry) {
+        if badge.to_lowercase().contains(&q) {
+            return true;
+        }
+    }
+    false
+}
 
 fn entry_editorial_subtitle(entry: &LibraryEntry) -> String {
     let progress = entry.progress_ratio();
@@ -129,6 +240,7 @@ fn entry_editorial_subtitle(entry: &LibraryEntry) -> String {
 /// - O(1) memoized counts & cached filtered `MetaSummary` slice + Viewport Row Virtualization for 120fps on 848+ items!
 pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let counts = app.library_counts();
+    let is_history_tab = app.library_filter.tab == LibraryFilterTab::History;
     let summaries = app.filtered_library_summaries();
     let entries = app.filtered_library_entries();
     let total_entries = summaries.len().min(entries.len());
@@ -165,8 +277,9 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
     let sort_label = app.library_filter.sort.label_tr();
     let sort_non_default = app.library_filter.sort != LibrarySort::LastWatchedDesc;
 
-    let has_active_chips =
-        type_non_default || col_non_default || !app.library_filter.query.trim().is_empty();
+    let has_active_chips = type_non_default
+        || (!is_history_tab && col_non_default)
+        || !app.library_filter.query.trim().is_empty();
 
     let hover_control = t.bg_control_hover;
     let hover_surface = t.bg_surface_hover;
@@ -312,271 +425,311 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                     ))
                                 }),
                         )
-                        // Dropdown 2: Koleksiyon (includes `+ Yeni Liste` inside popover!)
-                        .child(
-                            div()
-                                .relative()
-                                .child(render_dropdown_trigger(
-                                    "lib-dd-collection",
-                                    Some("Koleksiyon:"),
-                                    col_label,
-                                    None,
-                                    col_open,
-                                    col_non_default,
-                                    t,
-                                    |this, _, _, cx| {
-                                        this.toggle_dropdown(OpenDropdown::LibraryCollection, cx);
-                                    },
-                                    cx,
-                                ))
-                                .when(col_open, |el| {
-                                    let all_sel = app.library_filter.collection_id.is_none();
-                                    el.child(render_popover_menu(
-                                        "lib-popover-collection",
-                                        t.s(252.0),
-                                        !is_compact_toolbar,
+                        // Dropdown 2: Koleksiyon (hidden in chronological Watch History tab)
+                        .when(!is_history_tab, |row| {
+                            row.child(
+                                div()
+                                    .relative()
+                                    .child(render_dropdown_trigger(
+                                        "lib-dd-collection",
+                                        Some("Koleksiyon:"),
+                                        col_label,
+                                        None,
+                                        col_open,
+                                        col_non_default,
                                         t,
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(render_popover_item(
-                                                "lib-col-opt-all",
-                                                "Tüm Listeler",
-                                                all_sel,
-                                                t,
-                                                |this, _, _, cx| {
-                                                    this.library_filter.collection_id = None;
-                                                    this.close_dropdown(cx);
-                                                    cx.notify();
-                                                },
+                                        |this, _, _, cx| {
+                                            this.toggle_dropdown(
+                                                OpenDropdown::LibraryCollection,
                                                 cx,
-                                            ))
-                                            .children(app.library.collections.iter().map(|col| {
-                                                let selected = app
-                                                    .library_filter
-                                                    .collection_id
-                                                    .as_deref()
-                                                    == Some(col.id.as_str());
-                                                let col_id = col.id.clone();
-                                                let del_id = col.id.clone();
-                                                let col_name = col.name.clone();
-                                                let is_default = col.id == "col-weekend"
-                                                    || col.id == "col-classics";
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div().flex_1().min_w_0().child(
-                                                            render_popover_item(
-                                                                format!("lib-col-opt-{}", col.id),
-                                                                col_name,
-                                                                selected,
-                                                                t,
-                                                                move |this, _, _, cx| {
-                                                                    this.library_filter
-                                                                        .collection_id =
-                                                                        if selected {
-                                                                            None
-                                                                        } else {
-                                                                            Some(col_id.clone())
-                                                                        };
-                                                                    this.close_dropdown(cx);
-                                                                    cx.notify();
-                                                                },
-                                                                cx,
-                                                            ),
-                                                        ),
-                                                    )
-                                                    .when(!is_default, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "lib-col-del-{}",
-                                                                    col.id
-                                                                )))
-                                                                .w(t.s(26.0))
-                                                                .h(t.s(26.0))
-                                                                .rounded(px(6.0))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .cursor_pointer()
-                                                                .hover(move |s| {
-                                                                    s.bg(hover_surface)
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.delete_library_collection(
-                                                                            del_id.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child(icon_close(
-                                                                    t.s(10.0),
-                                                                    t.text_muted,
-                                                                )),
-                                                        )
-                                                    })
-                                            }))
-                                            // Hairline separator + `+ Yeni Liste` inside popover
-                                            .child(
-                                                div()
-                                                    .mt(px(4.0))
-                                                    .pt(px(6.0))
-                                                    .border_t_1()
-                                                    .border_color(t.border_hairline)
-                                                    .child(if app.creating_collection {
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .px(px(4.0))
-                                                            .child(
-                                                                render_pro_text_input(
-                                                                    ProTextInputSpec::new(
-                                                                        "lib-new-col-input",
-                                                                        ActiveInput::NewCollection,
-                                                                        &app.new_collection_input,
-                                                                        "Liste adı...",
-                                                                        app,
-                                                                        t,
-                                                                    )
-                                                                    .height(t.s(30.0))
-                                                                    .radius(px(7.0))
-                                                                    .font_size(t.s(11.5))
-                                                                    .px_pad(t.s(9.0))
-                                                                    .bg(t.bg_base)
-                                                                    .bg_focused(t.bg_base)
-                                                                    .border(t.border_subtle)
-                                                                    .show_clear_button(false)
-                                                                    .close_dropdown_on_focus(false),
-                                                                    t,
-                                                                    cx,
-                                                                )
-                                                                .flex_1()
-                                                                .min_w_0(),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .id("lib-new-col-save")
-                                                                    .h(t.s(30.0))
-                                                                    .px(t.s(10.0))
-                                                                    .rounded(px(7.0))
-                                                                    .bg(t.cta_bg)
-                                                                    .text_color(t.cta_text)
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .text_size(t.s(11.5))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .cursor_pointer()
-                                                                    .hover(move |s| {
-                                                                        s.bg(cta_hover)
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.create_library_collection(
-                                                                                cx,
-                                                                            );
-                                                                            this.close_dropdown(cx);
-                                                                        },
-                                                                    ))
-                                                                    .child("Ekle"),
-                                                            )
-                                                            .into_any_element()
-                                                    } else {
-                                                        div()
-                                                            .id("lib-new-col-trigger")
-                                                            .w_full()
-                                                            .h(t.s(32.0))
-                                                            .px(t.s(10.0))
-                                                            .rounded(px(7.0))
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(7.0))
-                                                            .text_size(t.s(12.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(t.text_primary)
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(hover_surface))
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.creating_collection = true;
-                                                                    this.focus_input(
-                                                                        ActiveInput::NewCollection,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(icon_plus(
-                                                                t.s(12.0),
-                                                                t.text_primary,
-                                                            ))
-                                                            .child("Yeni Liste")
-                                                            .into_any_element()
-                                                    }),
-                                            )
-                                            .into_any_element(),
+                                            );
+                                        },
                                         cx,
                                     ))
-                                }),
-                        )
-                        // Dropdown 3: Sırala
-                        .child(
-                            div()
-                                .relative()
-                                .child(render_dropdown_trigger(
-                                    "lib-dd-sort",
-                                    Some("Sırala:"),
-                                    sort_label,
-                                    None,
-                                    sort_open,
-                                    sort_non_default,
-                                    t,
-                                    |this, _, _, cx| {
-                                        this.toggle_dropdown(OpenDropdown::LibrarySort, cx);
-                                    },
-                                    cx,
-                                ))
-                                .when(sort_open, |el| {
-                                    el.child(render_popover_menu(
-                                        "lib-popover-sort",
-                                        t.s(196.0),
-                                        true,
-                                        t,
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .children(LibrarySort::ALL.iter().map(|&srt| {
-                                                let selected = app.library_filter.sort == srt;
-                                                render_popover_item(
-                                                    format!("lib-sort-opt-{srt:?}"),
-                                                    srt.label_tr(),
-                                                    selected,
+                                    .when(col_open, |el| {
+                                        let all_sel = app.library_filter.collection_id.is_none();
+                                        el.child(render_popover_menu(
+                                            "lib-popover-collection",
+                                            t.s(252.0),
+                                            !is_compact_toolbar,
+                                            t,
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(render_popover_item(
+                                                    "lib-col-opt-all",
+                                                    "Tüm Listeler",
+                                                    all_sel,
                                                     t,
-                                                    move |this, _, _, cx| {
-                                                        this.library_filter.sort = srt;
+                                                    |this, _, _, cx| {
+                                                        this.library_filter.collection_id = None;
                                                         this.close_dropdown(cx);
                                                         cx.notify();
                                                     },
                                                     cx,
+                                                ))
+                                                .children(app.library.collections.iter().map(|col| {
+                                                    let selected = app
+                                                        .library_filter
+                                                        .collection_id
+                                                        .as_deref()
+                                                        == Some(col.id.as_str());
+                                                    let col_id = col.id.clone();
+                                                    let del_id = col.id.clone();
+                                                    let col_name = col.name.clone();
+                                                    let is_default = col.id == "col-weekend"
+                                                        || col.id == "col-classics";
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div().flex_1().min_w_0().child(
+                                                                render_popover_item(
+                                                                    format!(
+                                                                        "lib-col-opt-{}",
+                                                                        col.id
+                                                                    ),
+                                                                    col_name,
+                                                                    selected,
+                                                                    t,
+                                                                    move |this, _, _, cx| {
+                                                                        this.library_filter
+                                                                            .collection_id =
+                                                                            if selected {
+                                                                                None
+                                                                            } else {
+                                                                                Some(col_id.clone())
+                                                                            };
+                                                                        this.close_dropdown(cx);
+                                                                        cx.notify();
+                                                                    },
+                                                                    cx,
+                                                                ),
+                                                            ),
+                                                        )
+                                                        .when(!is_default, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "lib-col-del-{}",
+                                                                        col.id
+                                                                    )))
+                                                                    .w(t.s(26.0))
+                                                                    .h(t.s(26.0))
+                                                                    .rounded(px(6.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.bg(hover_surface)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.delete_library_collection(
+                                                                                del_id.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(icon_close(
+                                                                        t.s(10.0),
+                                                                        t.text_muted,
+                                                                    )),
+                                                            )
+                                                        })
+                                                }))
+                                                // Hairline separator + `+ Yeni Liste` inside popover
+                                                .child(
+                                                    div()
+                                                        .mt(px(4.0))
+                                                        .pt(px(6.0))
+                                                        .border_t_1()
+                                                        .border_color(t.border_hairline)
+                                                        .child(if app.creating_collection {
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .px(px(4.0))
+                                                                .child(
+                                                                    render_pro_text_input(
+                                                                        ProTextInputSpec::new(
+                                                                            "lib-new-col-input",
+                                                                            ActiveInput::NewCollection,
+                                                                            &app.new_collection_input,
+                                                                            "Liste adı...",
+                                                                            app,
+                                                                            t,
+                                                                        )
+                                                                        .height(t.s(30.0))
+                                                                        .radius(px(7.0))
+                                                                        .font_size(t.s(11.5))
+                                                                        .px_pad(t.s(9.0))
+                                                                        .bg(t.bg_base)
+                                                                        .bg_focused(t.bg_base)
+                                                                        .border(t.border_subtle)
+                                                                        .show_clear_button(false)
+                                                                        .close_dropdown_on_focus(false),
+                                                                        t,
+                                                                        cx,
+                                                                    )
+                                                                    .flex_1()
+                                                                    .min_w_0(),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("lib-new-col-save")
+                                                                        .h(t.s(30.0))
+                                                                        .px(t.s(10.0))
+                                                                        .rounded(px(7.0))
+                                                                        .bg(t.cta_bg)
+                                                                        .text_color(t.cta_text)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .text_size(t.s(11.5))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| {
+                                                                            s.bg(cta_hover)
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.create_library_collection(
+                                                                                    cx,
+                                                                                );
+                                                                                this.close_dropdown(
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child("Ekle"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .id("lib-new-col-trigger")
+                                                                .w_full()
+                                                                .h(t.s(32.0))
+                                                                .px(t.s(10.0))
+                                                                .rounded(px(7.0))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(7.0))
+                                                                .text_size(t.s(12.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.text_primary)
+                                                                .cursor_pointer()
+                                                                .hover(move |s| s.bg(hover_surface))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.creating_collection =
+                                                                            true;
+                                                                        this.focus_input(
+                                                                            ActiveInput::NewCollection,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(icon_plus(
+                                                                    t.s(12.0),
+                                                                    t.text_primary,
+                                                                ))
+                                                                .child("Yeni Liste")
+                                                                .into_any_element()
+                                                        }),
                                                 )
-                                            }))
-                                            .into_any_element(),
+                                                .into_any_element(),
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                        })
+                        // Dropdown 3: Sırala (hidden in chronological Watch History tab)
+                        .when(!is_history_tab, |row| {
+                            row.child(
+                                div()
+                                    .relative()
+                                    .child(render_dropdown_trigger(
+                                        "lib-dd-sort",
+                                        Some("Sırala:"),
+                                        sort_label,
+                                        None,
+                                        sort_open,
+                                        sort_non_default,
+                                        t,
+                                        |this, _, _, cx| {
+                                            this.toggle_dropdown(OpenDropdown::LibrarySort, cx);
+                                        },
                                         cx,
                                     ))
-                                }),
-                        ),
+                                    .when(sort_open, |el| {
+                                        el.child(render_popover_menu(
+                                            "lib-popover-sort",
+                                            t.s(196.0),
+                                            true,
+                                            t,
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .children(LibrarySort::ALL.iter().map(|&srt| {
+                                                    let selected = app.library_filter.sort == srt;
+                                                    render_popover_item(
+                                                        format!("lib-sort-opt-{srt:?}"),
+                                                        srt.label_tr(),
+                                                        selected,
+                                                        t,
+                                                        move |this, _, _, cx| {
+                                                            this.library_filter.sort = srt;
+                                                            this.close_dropdown(cx);
+                                                            cx.notify();
+                                                        },
+                                                        cx,
+                                                    )
+                                                }))
+                                                .into_any_element(),
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                        })
+                        // Quiet Header Action: `Geçmişi Temizle` (visible in History tab when non-empty)
+                        .when(is_history_tab && !app.library.watch_history.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .id("lib-history-clear-all-btn")
+                                    .h(t.s(34.0))
+                                    .px(t.s(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba(0x00000000))
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(t.s(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(hover_control).text_color(text_primary)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_watch_history(cx);
+                                    }))
+                                    .child("Geçmişi Temizle"),
+                            )
+                        }),
                 ),
         )
         // 3. Conditional Active Filter Chips Strip (0px at default rest!)
@@ -606,7 +759,13 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                             cx,
                         ))
                     })
-                    .when_some(active_col_name, |row, cname| {
+                    .when_some(
+                        if is_history_tab {
+                            None
+                        } else {
+                            active_col_name
+                        },
+                        |row, cname| {
                         row.child(render_active_filter_chip(
                             "lib-chip-col",
                             format!("Koleksiyon: {cname}"),
@@ -675,7 +834,9 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                         .px(t.s(28.0))
                         .pt(t.s(22.0))
                         .pb(t.s(64.0))
-                        .child(if total_entries == 0 {
+                        .child(if is_history_tab {
+                            render_watch_history_view(app, t, cx)
+                        } else if total_entries == 0 {
                             div()
                                 .w_full()
                                 .py(t.s(84.0))
@@ -823,6 +984,429 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
         .when(stats_modal_open, |el| {
             el.child(render_library_stats_modal(app, t, cx))
         })
+        .into_any_element()
+}
+
+/// Chronological Watch History list (`LibraryFilterTab::History`) with compact `42×62` posters,
+/// series episode badge (`S2 E4 · Episode Title`), Turkish relative timestamps, slim progress bar
+/// + `%` / `MM:SS` indicator, 1-click resume badge, and hover `×` remove action.
+fn render_watch_history_view(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_control = t.bg_control_hover;
+    let hover_surface = t.bg_surface_hover;
+    let text_primary = t.text_primary;
+    let fallback_bg = t.bg_elevated;
+
+    if app.library.watch_history.is_empty() {
+        return div()
+            .w_full()
+            .py(t.s(84.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(t.s(10.0))
+            .child(
+                div()
+                    .text_size(t.s(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child("İzleme Geçmişi"),
+            )
+            .child(
+                div()
+                    .max_w(t.s(500.0))
+                    .text_center()
+                    .text_size(t.s(13.0))
+                    .line_height(t.s(19.5))
+                    .text_color(t.text_muted)
+                    .child("İzleme geçmişi henüz boş — bir film veya dizi başlattığınızda burada listelenir"),
+            )
+            .child(
+                div()
+                    .id("lib-history-empty-discover-btn")
+                    .mt(t.s(6.0))
+                    .h(t.s(36.0))
+                    .px(t.s(16.0))
+                    .rounded(px(8.0))
+                    .bg(t.bg_control)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(t.s(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_control))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Route::Discover, cx);
+                    }))
+                    .child("Keşfet'e Göz At"),
+            )
+            .into_any_element();
+    }
+
+    let media_type_filter = app.library_filter.media_type.as_deref();
+    let query = app.library_filter.query.as_str();
+    let visible_entries: Vec<&WatchHistoryEntry> = app
+        .library
+        .watch_history
+        .iter()
+        .take(MAX_WATCH_HISTORY)
+        .filter(|entry| history_entry_matches_filters(entry, media_type_filter, query))
+        .collect();
+
+    if visible_entries.is_empty() {
+        return div()
+            .w_full()
+            .py(t.s(72.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(t.s(10.0))
+            .child(
+                div()
+                    .text_size(t.s(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child("Filtreyle eşleşen geçmiş kaydı bulunamadı"),
+            )
+            .child(
+                div()
+                    .id("lib-history-reset-filter-btn")
+                    .h(t.s(34.0))
+                    .px(t.s(14.0))
+                    .rounded(px(8.0))
+                    .bg(t.bg_control)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(t.s(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_control))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.library_filter.media_type = None;
+                        this.library_filter.query.clear();
+                        cx.notify();
+                    }))
+                    .child("Filtreleri Temizle"),
+            )
+            .into_any_element();
+    }
+
+    let now = Utc::now();
+    let total_visible = visible_entries.len();
+
+    div()
+        .id("lib-history-list")
+        .w_full()
+        .max_w(t.s(1120.0))
+        .flex()
+        .flex_col()
+        // Quiet editorial summary bar
+        .child(
+            div()
+                .w_full()
+                .pb(t.s(10.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_muted)
+                        .child(format!("Son izlenen {total_visible} kayıt")),
+                )
+                .child(
+                    div()
+                        .text_size(t.s(11.5))
+                        .text_color(t.text_muted)
+                        .child("Detay için satıra, devam etmek için oynat simgesine tıklayın"),
+                ),
+        )
+        // Chronological hairline-divided rows (strictly <= 200 items)
+        .children(visible_entries.into_iter().enumerate().map(|(idx, entry)| {
+            let detail_id = entry.id.clone();
+            let detail_mt = entry.media_type.clone();
+            let remove_id = entry.id.clone();
+            let remove_season = entry.season;
+            let remove_episode = entry.episode;
+
+            let title = decode_html_entities(entry.title.trim());
+            let ep_badge = format_history_episode_badge(entry);
+            let media_kind = if entry.media_type.eq_ignore_ascii_case("series") {
+                "Dizi"
+            } else {
+                "Film"
+            };
+            let rel_time = format_history_relative_time_tr(entry.watched_at, now);
+            let (progress_ratio, progress_text) =
+                format_history_progress_tr(entry.position_sec, entry.duration_sec);
+            let is_completed = progress_ratio.map(|r| r >= 0.90).unwrap_or(false);
+
+            let lib_meta = app.library.get(&entry.id);
+            let poster_url = entry
+                .poster
+                .clone()
+                .or_else(|| lib_meta.and_then(|e| e.poster.clone()))
+                .or_else(|| metahub_poster_url(&entry.id));
+
+            let resume_summary = MetaSummary {
+                id: entry.id.clone(),
+                media_type: entry.media_type.clone(),
+                name: title.clone(),
+                poster: poster_url.clone(),
+                background: lib_meta.and_then(|e| e.background.clone()),
+                logo: None,
+                description: None,
+                release_info: lib_meta.and_then(|e| e.year.clone()),
+                imdb_rating: lib_meta.and_then(|e| e.imdb_rating.clone()),
+                genres: lib_meta.map(|e| e.genres.clone()).unwrap_or_default(),
+                runtime: lib_meta
+                    .and_then(|e| e.runtime_min)
+                    .map(|m| format!("{m} min")),
+            };
+
+            let row_key = format!(
+                "lib-hist-row-{idx}-{}-{}-{}",
+                entry.id,
+                entry.season.unwrap_or(0),
+                entry.episode.unwrap_or(0)
+            );
+            let play_btn_id = SharedString::from(format!("{row_key}-play"));
+            let remove_btn_id = SharedString::from(format!("{row_key}-remove"));
+            let bar_fill_color = if is_completed { t.status_ok } else { t.accent };
+
+            div()
+                .id(SharedString::from(row_key))
+                .group("history-row")
+                .w_full()
+                .px(t.s(12.0))
+                .py(t.s(10.0))
+                .rounded(px(10.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(14.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff08)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_hover_stage(cx);
+                    this.open_detail(detail_mt.clone(), detail_id.clone(), cx);
+                }))
+                // Left: Compact 42×62 Poster Thumb + Metadata & Slim Progress Bar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(14.0))
+                        // Compact 42×62 poster thumbnail
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(t.s(42.0))
+                                .h(t.s(62.0))
+                                .rounded(px(6.0))
+                                .bg(fallback_bg)
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .overflow_hidden()
+                                .when_some(poster_url, |el, url| {
+                                    el.child(
+                                        img(url)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover)
+                                            .with_loading(move || {
+                                                div()
+                                                    .size_full()
+                                                    .bg(fallback_bg)
+                                                    .into_any_element()
+                                            })
+                                            .with_fallback(move || {
+                                                div()
+                                                    .size_full()
+                                                    .bg(fallback_bg)
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                }),
+                        )
+                        // Title + Episode Badge + Slim Progress Bar & % / MM:SS
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(t.s(8.0))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(t.s(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(t.s(11.0))
+                                                .text_color(t.text_muted)
+                                                .child(media_kind),
+                                        ),
+                                )
+                                .when_some(ep_badge, |col, badge| {
+                                    col.child(
+                                        div()
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .truncate()
+                                            .child(badge),
+                                    )
+                                })
+                                .when(progress_ratio.is_some() || !progress_text.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .pt(px(2.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(t.s(10.0))
+                                            .when_some(progress_ratio, |row, ratio| {
+                                                row.child(
+                                                    div()
+                                                        .w(t.s(148.0))
+                                                        .h(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0xffffff18))
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(ratio.max(0.02)))
+                                                                .rounded_full()
+                                                                .bg(bar_fill_color),
+                                                        ),
+                                                )
+                                            })
+                                            .when(!progress_text.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(t.s(11.0))
+                                                        .text_color(t.text_muted)
+                                                        .child(progress_text),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        ),
+                )
+                // Right: Relative Time + 1-Click Resume Play Badge + Hover Remove (`×`)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(10.0))
+                        .child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .text_color(t.text_muted)
+                                .child(rel_time),
+                        )
+                        // Resume Play badge
+                        .child(
+                            div()
+                                .id(play_btn_id)
+                                .w(t.s(32.0))
+                                .h(t.s(32.0))
+                                .rounded_full()
+                                .bg(t.bg_control)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .pl(px(1.5))
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(hover_control).border_color(rgba(0xffffff4d))
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_hover_stage(cx);
+                                    this.resume_continue_watching_item(&resume_summary, cx);
+                                }))
+                                .child(icon_play_solid(t.s(11.0), text_primary)),
+                        )
+                        // Hover-only remove (`×`) button
+                        .child(
+                            div()
+                                .id(remove_btn_id)
+                                .w(t.s(28.0))
+                                .h(t.s(28.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .opacity(0.0)
+                                .group_hover("history-row", |s| s.opacity(1.0))
+                                .hover(move |s| s.bg(hover_surface))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_watch_history_item(
+                                        &remove_id,
+                                        remove_season,
+                                        remove_episode,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon_close(t.s(10.5), t.text_muted)),
+                        ),
+                )
+        }))
         .into_any_element()
 }
 
@@ -2013,7 +2597,13 @@ fn render_library_stats_modal(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_library_virtual_window, format_avg_rating_tr};
+    use super::{
+        compute_library_virtual_window, format_avg_rating_tr, format_history_episode_badge,
+        format_history_progress_tr, format_history_relative_time_tr, history_entry_matches_filters,
+        LIBRARY_TOOLBAR_TABS,
+    };
+    use crate::core::library::{LibraryFilterTab, WatchHistoryEntry};
+    use chrono::{Duration, Utc};
 
     #[test]
     fn average_rating_formats_turkish_decimal_and_dash_fallback() {
@@ -2021,6 +2611,79 @@ mod tests {
         assert_eq!(format_avg_rating_tr(Some(10.0)), "10,0 / 10");
         assert_eq!(format_avg_rating_tr(None), "\u{2014}");
         assert_eq!(format_avg_rating_tr(Some(f32::NAN)), "\u{2014}");
+    }
+
+    #[test]
+    fn watch_history_tab_and_turkish_formatters_work_cleanly() {
+        assert!(LIBRARY_TOOLBAR_TABS
+            .iter()
+            .any(|&(lbl, tab)| lbl == "Geçmiş" && tab == LibraryFilterTab::History));
+
+        let now = Utc::now();
+        assert_eq!(
+            format_history_relative_time_tr(now - Duration::seconds(20), now),
+            "Az önce"
+        );
+        assert_eq!(
+            format_history_relative_time_tr(now - Duration::minutes(15), now),
+            "15 dk önce"
+        );
+        assert_eq!(
+            format_history_relative_time_tr(now - Duration::hours(3), now),
+            "3 sa önce"
+        );
+        assert_eq!(
+            format_history_relative_time_tr(now - Duration::hours(26), now),
+            "Dün"
+        );
+        assert_eq!(
+            format_history_relative_time_tr(now - Duration::days(4), now),
+            "4 gün önce"
+        );
+
+        let (ratio, label) = format_history_progress_tr(1450.0, 3450.0);
+        assert!((ratio.unwrap_or(0.0) - (1450.0 / 3450.0)).abs() < 0.001);
+        assert_eq!(label, "%42 · 24:10 / 57:30");
+
+        let (done_ratio, done_label) = format_history_progress_tr(5400.0, 5400.0);
+        assert_eq!(done_ratio, Some(1.0));
+        assert_eq!(done_label, "%100 · 01:30:00");
+
+        let series_item = WatchHistoryEntry {
+            id: "tt0903747".to_string(),
+            media_type: "series".to_string(),
+            title: "Breaking Bad".to_string(),
+            poster: None,
+            season: Some(2),
+            episode: Some(4),
+            episode_title: Some("Down &amp; Out".to_string()),
+            position_sec: 1450.0,
+            duration_sec: 3450.0,
+            watched_at: now,
+        };
+        assert_eq!(
+            format_history_episode_badge(&series_item).as_deref(),
+            Some("S2 E4 · Down & Out")
+        );
+        assert!(history_entry_matches_filters(
+            &series_item,
+            Some("series"),
+            "breaking"
+        ));
+        assert!(!history_entry_matches_filters(
+            &series_item,
+            Some("movie"),
+            ""
+        ));
+
+        let movie_item = WatchHistoryEntry {
+            season: None,
+            episode: None,
+            episode_title: None,
+            media_type: "movie".to_string(),
+            ..series_item
+        };
+        assert_eq!(format_history_episode_badge(&movie_item), None);
     }
 
     #[test]

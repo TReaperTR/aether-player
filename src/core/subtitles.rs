@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::stremio::{fetch_json_single_url_resilient, InstalledAddon};
-use crate::core::config::PreferredLang;
+use crate::core::config::{app_data_dir, PreferredLang};
 
 pub const OPENSUBTITLES_V3_BASE: &str = "https://opensubtitles-v3.strem.io/subtitles";
 pub const SUBTITLEDB_CFG_B64: &str = "eyJsIjpbInRyIiwiZW4iXSwiaCI6ImluY2x1ZGUiLCJuIjo1MH0";
@@ -78,9 +80,21 @@ struct SubRegexes {
     is_sdh: Regex,
     is_forced: Regex,
     is_repack: Regex,
+    ed_directors_cut: Regex,
+    ed_final_cut: Regex,
+    ed_extended: Regex,
+    ed_unrated: Regex,
+    ed_uncut: Regex,
+    ed_theatrical: Regex,
+    ed_imax: Regex,
+    ed_remastered: Regex,
     ts_srt_vtt: Regex,
     ts_ass: Regex,
     ass_tag: Regex,
+    microdvd_line: Regex,
+    microdvd_tag: Regex,
+    subviewer_timing: Regex,
+    subviewer_br: Regex,
     yify_row: Regex,
     yify_lang: Regex,
     yify_link: Regex,
@@ -140,9 +154,27 @@ fn sub_re() -> &'static SubRegexes {
         )
         .unwrap(),
         is_repack: Regex::new(r"(?i)(?:^|[.\s_\-\[\(])(repack|proper)(?:[.\s_\-\]\)]|$)").unwrap(),
+        ed_directors_cut: Regex::new(r"(?i)\bdirector'?s?[\s._-]*cut\b").unwrap(),
+        ed_final_cut: Regex::new(r"(?i)\bfinal[\s._-]*cut\b").unwrap(),
+        ed_extended: Regex::new(
+            r"(?i)\b(?:extended(?:[\s._-]*(?:cut|edition))?|ext[\s._-]*cut)\b",
+        )
+        .unwrap(),
+        ed_unrated: Regex::new(r"(?i)\bunrated\b").unwrap(),
+        ed_uncut: Regex::new(r"(?i)\buncut\b").unwrap(),
+        ed_theatrical: Regex::new(r"(?i)\btheatrical(?:[\s._-]*(?:cut|edition))?\b").unwrap(),
+        ed_imax: Regex::new(r"(?i)\bimax\b").unwrap(),
+        ed_remastered: Regex::new(r"(?i)\bremastered\b").unwrap(),
         ts_srt_vtt: Regex::new(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$").unwrap(),
         ts_ass: Regex::new(r"^(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$").unwrap(),
         ass_tag: Regex::new(r"\{\\[^}]*\}").unwrap(),
+        microdvd_line: Regex::new(r"^\{(\d+)\}\{(\d+)\}(.*)$").unwrap(),
+        microdvd_tag: Regex::new(r"(?i)\{[a-z]:[^}]*\}").unwrap(),
+        subviewer_timing: Regex::new(
+            r"^(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*,\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})$",
+        )
+        .unwrap(),
+        subviewer_br: Regex::new(r"(?i)\[br\]").unwrap(),
         yify_row: Regex::new(r#"(?is)<tr\s+data-id="([^"]+)"[^>]*>(.*?)</tr>"#).unwrap(),
         yify_lang: Regex::new(r#"(?is)<span\s+class="sub-lang">([^<]+)</span>"#).unwrap(),
         yify_link: Regex::new(r#"(?is)<a\s+href="(/subtitles/([^"]+))"[^>]*>(.*?)</a>"#).unwrap(),
@@ -360,6 +392,7 @@ pub struct ValidatedSubtitle {
     pub vtt_path: PathBuf,
     pub cue_count: usize,
     pub span_sec: f64,
+    pub last_cue_end_sec: f64,
     pub looks_forced: bool,
 }
 
@@ -486,7 +519,8 @@ const NON_SUB_GROUP_TOKENS: &[&str] = &[
     "dd5", "dd", "atmos", "aac", "ac3", "eac3", "dts", "dtshd", "truehd", "multi", "dual", "sub",
     "subs", "srt", "vtt", "ass", "mkv", "mp4", "avi", "2160p", "1080p", "720p", "480p", "4k",
     "amzn", "nf", "dsnp", "atvp", "hmax", "pcok", "hulu", "pmtp", "max", "ma", "complete",
-    "extended", "uncut", "unrated", "imax",
+    "extended", "uncut", "unrated", "imax", "theatrical", "remastered", "edition", "directors",
+    "final",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -496,6 +530,7 @@ pub struct ReleaseTokens {
     pub source: Option<String>,
     pub service: Option<String>,
     pub resolution: Option<String>,
+    pub edition: Option<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
     pub is_sdh: bool,
@@ -653,6 +688,25 @@ pub fn tokenize_release(
     let is_sdh = re.is_sdh.is_match(&cleaned);
     let is_forced = re.is_forced.is_match(&cleaned);
     let is_repack = re.is_repack.is_match(&cleaned);
+    let edition = if re.ed_directors_cut.is_match(&cleaned) {
+        Some("directors_cut".to_string())
+    } else if re.ed_final_cut.is_match(&cleaned) {
+        Some("final_cut".to_string())
+    } else if re.ed_extended.is_match(&cleaned) {
+        Some("extended".to_string())
+    } else if re.ed_unrated.is_match(&cleaned) {
+        Some("unrated".to_string())
+    } else if re.ed_uncut.is_match(&cleaned) {
+        Some("uncut".to_string())
+    } else if re.ed_theatrical.is_match(&cleaned) {
+        Some("theatrical".to_string())
+    } else if re.ed_imax.is_match(&cleaned) {
+        Some("imax".to_string())
+    } else if re.ed_remastered.is_match(&cleaned) {
+        Some("remastered".to_string())
+    } else {
+        None
+    };
     let group = sub_extract_group(&cleaned, explicit_group);
 
     let tokens = cleaned
@@ -668,6 +722,7 @@ pub fn tokenize_release(
         source,
         service,
         resolution,
+        edition,
         season,
         episode,
         is_sdh,
@@ -724,11 +779,13 @@ pub fn score_subtitle_candidate_with_fps(
     let has_sub_signals = s_tok.group.is_some()
         || s_tok.source.is_some()
         || s_tok.service.is_some()
-        || s_tok.resolution.is_some();
+        || s_tok.resolution.is_some()
+        || s_tok.edition.is_some();
     let has_video_signals = v_tok.group.is_some()
         || v_tok.source.is_some()
         || v_tok.service.is_some()
-        || v_tok.resolution.is_some();
+        || v_tok.resolution.is_some()
+        || v_tok.edition.is_some();
 
     let mut reasons = Vec::new();
     let mut score: i32;
@@ -923,6 +980,50 @@ pub fn score_subtitle_candidate_with_fps(
         }
     }
 
+    // 7. Release-cut / edition matching (+12 exact match; -30 & cap <= 64 on explicit cut mismatch)
+    let is_alternate_cut = |ed: &str| {
+        matches!(
+            ed,
+            "directors_cut" | "extended" | "unrated" | "uncut" | "final_cut"
+        )
+    };
+    let edition_badge = |ed: &str| -> &'static str {
+        match ed {
+            "directors_cut" => "DIRECTOR'S CUT",
+            "extended" => "EXTENDED",
+            "unrated" => "UNRATED",
+            "uncut" => "UNCUT",
+            "final_cut" => "FINAL CUT",
+            "theatrical" => "THEATRICAL",
+            "imax" => "IMAX",
+            "remastered" => "REMASTERED",
+            _ => "EDITION",
+        }
+    };
+    let mut edition_mismatch = false;
+    match (v_tok.edition.as_deref(), s_tok.edition.as_deref()) {
+        (Some(ve), Some(se)) if ve == se => {
+            score += 12;
+            reasons.push(edition_badge(se).to_string());
+        }
+        (Some(ve), Some(se)) if is_alternate_cut(ve) || is_alternate_cut(se) => {
+            edition_mismatch = true;
+            score -= 30;
+        }
+        (Some(ve), None) if is_alternate_cut(ve) => {
+            edition_mismatch = true;
+            score -= 30;
+        }
+        (None, Some(se)) if is_alternate_cut(se) => {
+            edition_mismatch = true;
+            score -= 30;
+        }
+        _ => {}
+    }
+
+    if edition_mismatch {
+        score = score.min(64);
+    }
     if sub.is_forced {
         score = score.min(42);
     }
@@ -1297,7 +1398,11 @@ pub fn parse_yifysubtitles_html(html: &str, base_host: &str) -> Vec<SubtitleCand
                 let t = l.trim();
                 if t.eq_ignore_ascii_case("subtitle") {
                     String::new()
-                } else if t.len() > 9 && t[..9].eq_ignore_ascii_case("subtitle ") {
+                } else if t
+                    .get(..9)
+                    .map(|p| p.eq_ignore_ascii_case("subtitle "))
+                    .unwrap_or(false)
+                {
                     t[9..].trim().to_string()
                 } else {
                     t.to_string()
@@ -2370,12 +2475,31 @@ fn inflate_rfc1951(input: &[u8]) -> Result<Vec<u8>> {
 }
 
 // ============================================================================
-// UTF-8 + WINDOWS-1254 TURKISH DECODER, MOJIBAKE REPAIR & LINE-SCANNING PARSER
+// UTF-8 + WINDOWS-1254 TURKISH DECODER, MOJIBAKE REPAIR & MULTI-FORMAT PARSER
 // ============================================================================
+
+fn looks_like_icelandic_text(input: &str) -> bool {
+    const ICELANDIC_WORDS: &[&str] = &[
+        "það", "þetta", "þeir", "þær", "þau", "þú", "því", "hvað", "með", "við", "að", "þegar",
+        "þess", "þeirra", "veður", "maður", "góðan", "daginn", "mjög", "ekki",
+    ];
+    for token in input.split(|c: char| !c.is_alphabetic()) {
+        if token.len() < 2 {
+            continue;
+        }
+        let low = token.to_lowercase();
+        if ICELANDIC_WORDS.contains(&low.as_str()) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Repairs double-encoded UTF-8 / CP1254 Turkish mojibake sequences
 /// (`Ä±` -> `ı`, `ÅŸ` -> `ş`, `ÄŸ` -> `ğ`, `Ã§` -> `ç`, `Ã¶` -> `ö`, `Ã¼` -> `ü`,
-/// `Ä°` -> `İ`, `Åž` -> `Ş`, `Äž` -> `Ğ`, `Ã‡` -> `Ç`, `Ã–` -> `Ö`, `Ãœ` -> `Ü`).
+/// `Ä°` -> `İ`, `Åž` -> `Ş`, `Äž` -> `Ğ`, `Ã‡` -> `Ç`, `Ã–` -> `Ö`, `Ãœ` -> `Ü`)
+/// as well as CP1254-decoded-as-CP1252 (`ý/Ý/þ/Þ/ð/Ð` -> `ı/İ/ş/Ş/ğ/Ğ`) with a safe
+/// Turkish heuristic guard that avoids false positives on Icelandic, Czech, or English text.
 pub fn repair_turkish_mojibake(input: &str) -> String {
     const MARKERS: &[&str] = &[
         "Ä±",
@@ -2398,53 +2522,176 @@ pub fn repair_turkish_mojibake(input: &str) -> String {
         "Ã\u{0096}",
         "Ã\u{009c}",
     ];
-    if !MARKERS.iter().any(|m| input.contains(m)) {
-        return input.to_string();
+    let mut out = if MARKERS.iter().any(|m| input.contains(m)) {
+        input
+            .replace("Ä±", "ı")
+            .replace("Ä°", "İ")
+            .replace("ÄŸ", "ğ")
+            .replace("Ä\u{009f}", "ğ")
+            .replace("Äž", "Ğ")
+            .replace("Ä\u{009e}", "Ğ")
+            .replace("ÅŸ", "ş")
+            .replace("Å\u{009f}", "ş")
+            .replace("Åž", "Ş")
+            .replace("Å\u{009e}", "Ş")
+            .replace("Ã§", "ç")
+            .replace("Ã‡", "Ç")
+            .replace("Ã\u{0087}", "Ç")
+            .replace("Ã¶", "ö")
+            .replace("Ã–", "Ö")
+            .replace("Ã\u{0096}", "Ö")
+            .replace("Ã¼", "ü")
+            .replace("Ãœ", "Ü")
+            .replace("Ã\u{009c}", "Ü")
+            .replace("â€™", "'")
+            .replace("â€˜", "'")
+            .replace("â€œ", "\"")
+            .replace("â€\u{009d}", "\"")
+            .replace("â€”", "—")
+            .replace("â€“", "–")
+            .replace("â€¦", "…")
+            .replace("Â ", " ")
+    } else {
+        input.to_string()
+    };
+
+    // Pass 2: CP1254-as-CP1252 mojibake (`ý/Ý/þ/Þ/ð/Ð` -> `ı/İ/ş/Ş/ğ/Ğ`) with safe TR guard.
+    let mut cp1254_hits = 0usize;
+    let mut y_hits = 0usize;
+    let mut tr_exclusive_diacritics = 0usize;
+    let mut non_tr_latin_accents = 0usize;
+
+    for ch in out.chars() {
+        match ch {
+            'ý' | 'Ý' => {
+                cp1254_hits += 1;
+                y_hits += 1;
+            }
+            'þ' | 'Þ' | 'ð' | 'Ð' => {
+                cp1254_hits += 1;
+            }
+            'ç' | 'Ç' | 'ü' | 'Ü' | 'ğ' | 'Ğ' | 'ş' | 'Ş' | 'ı' | 'İ' => {
+                tr_exclusive_diacritics += 1;
+            }
+            'á' | 'Á' | 'é' | 'É' | 'í' | 'Í' | 'ó' | 'Ó' | 'ú' | 'Ú' | 'æ' | 'Æ' | 'ě' | 'č'
+            | 'ř' | 'ž' | 'ů' | 'ň' | 'ť' | 'ď' => {
+                non_tr_latin_accents += 1;
+            }
+            _ => {}
+        }
     }
-    input
-        .replace("Ä±", "ı")
-        .replace("Ä°", "İ")
-        .replace("ÄŸ", "ğ")
-        .replace("Ä\u{009f}", "ğ")
-        .replace("Äž", "Ğ")
-        .replace("Ä\u{009e}", "Ğ")
-        .replace("ÅŸ", "ş")
-        .replace("Å\u{009f}", "ş")
-        .replace("Åž", "Ş")
-        .replace("Å\u{009e}", "Ş")
-        .replace("Ã§", "ç")
-        .replace("Ã‡", "Ç")
-        .replace("Ã\u{0087}", "Ç")
-        .replace("Ã¶", "ö")
-        .replace("Ã–", "Ö")
-        .replace("Ã\u{0096}", "Ö")
-        .replace("Ã¼", "ü")
-        .replace("Ãœ", "Ü")
-        .replace("Ã\u{009c}", "Ü")
-        .replace("â€™", "'")
-        .replace("â€˜", "'")
-        .replace("â€œ", "\"")
-        .replace("â€\u{009d}", "\"")
-        .replace("â€”", "—")
-        .replace("â€“", "–")
-        .replace("â€¦", "…")
-        .replace("Â ", " ")
+
+    let should_repair_cp1254_as_1252 = if cp1254_hits == 0 {
+        false
+    } else if non_tr_latin_accents > 0
+        && (tr_exclusive_diacritics == 0 || non_tr_latin_accents >= cp1254_hits)
+    {
+        false
+    } else if tr_exclusive_diacritics == 0 && y_hits == 0 && looks_like_icelandic_text(&out) {
+        false
+    } else {
+        cp1254_hits >= 2 || (cp1254_hits >= 1 && tr_exclusive_diacritics >= 1)
+    };
+
+    if should_repair_cp1254_as_1252 {
+        out = out
+            .chars()
+            .map(|ch| match ch {
+                'ý' => 'ı',
+                'Ý' => 'İ',
+                'þ' => 'ş',
+                'Þ' => 'Ş',
+                'ð' => 'ğ',
+                'Ð' => 'Ğ',
+                other => other,
+            })
+            .collect();
+    }
+
+    out
+}
+
+/// Detects BOM-less UTF-16LE (`Some(true)`) or UTF-16BE (`Some(false)`) text buffers.
+fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 16 || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return None;
+    }
+    const MAGIC_SIGS: &[&[u8]] = &[
+        b"Rar!",
+        b"7z\xBC\xAF",
+        b"%PDF-",
+        b"\x89PNG\r\n\x1A\n",
+        b"\xFF\xD8\xFF",
+        b"\x7FELF",
+        b"\x1A\x45\xDF\xA3",
+        b"PK\x03\x04",
+        b"\x1F\x8B\x08",
+    ];
+    if MAGIC_SIGS.iter().any(|sig| bytes.starts_with(sig)) {
+        return None;
+    }
+
+    let sample_len = bytes.len().min(4096) & !1;
+    let pairs = sample_len / 2;
+    if pairs < 8 {
+        return None;
+    }
+
+    let is_text_ascii = |b: u8| (0x20..=0x7E).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r');
+    let mut le_ascii = 0usize;
+    let mut be_ascii = 0usize;
+    let mut both_zero = 0usize;
+
+    for chunk in bytes[..sample_len].chunks_exact(2) {
+        let (b0, b1) = (chunk[0], chunk[1]);
+        if b0 == 0 && b1 == 0 {
+            both_zero += 1;
+        } else if is_text_ascii(b0) && b1 == 0 {
+            le_ascii += 1;
+        } else if b0 == 0 && is_text_ascii(b1) {
+            be_ascii += 1;
+        }
+    }
+
+    if both_zero > 1 {
+        return None;
+    }
+    if le_ascii * 100 >= pairs * 55 && be_ascii * 20 <= pairs {
+        Some(true)
+    } else if be_ascii * 100 >= pairs * 55 && le_ascii * 20 <= pairs {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Decodes raw subtitle bytes cleanly:
-/// 1. Handles UTF-8 BOM and UTF-16 LE/BE BOMs.
-/// 2. Decodes valid UTF-8 directly.
-/// 3. Falls back automatically to `WINDOWS-1254` (Turkish ANSI) so `ğ, Ğ, ı, İ, ş, Ş, ö, Ö, ü, Ü, ç, Ç`
-///    render with 100% fidelity.
-/// 4. Repairs double-encoded UTF-8/CP1254 Turkish mojibake automatically.
+/// 1. Handles UTF-8 BOM (with `WINDOWS-1254` fallback if invalid UTF-8) and UTF-16 LE/BE BOMs.
+/// 2. Detects BOM-less UTF-16LE / UTF-16BE automatically.
+/// 3. Decodes valid UTF-8 directly, otherwise falls back to `WINDOWS-1254` (Turkish ANSI).
+/// 4. Repairs double-encoded UTF-8/CP1254 and CP1254-as-CP1252 Turkish mojibake automatically.
 pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
     let raw = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        String::from_utf8_lossy(&bytes[3..]).into_owned()
+        match std::str::from_utf8(&bytes[3..]) {
+            Ok(utf8) => utf8.to_string(),
+            Err(_) => {
+                let (cow, _, _) = WINDOWS_1254.decode(&bytes[3..]);
+                cow.into_owned()
+            }
+        }
     } else if bytes.starts_with(&[0xFF, 0xFE]) {
         let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
         cow.into_owned()
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        cow.into_owned()
+    } else if let Some(is_le) = detect_bomless_utf16(bytes) {
+        let enc = if is_le {
+            encoding_rs::UTF_16LE
+        } else {
+            encoding_rs::UTF_16BE
+        };
+        let (cow, _, _) = enc.decode(bytes);
         cow.into_owned()
     } else if let Ok(utf8) = std::str::from_utf8(bytes) {
         utf8.to_string()
@@ -2465,12 +2712,604 @@ pub fn clamp_sub_delay(sec: f64) -> f64 {
 pub fn shift_cues(cues: &[SubtitleCue], delay_sec: f64) -> Vec<SubtitleCue> {
     let d = clamp_sub_delay(delay_sec);
     cues.iter()
-        .map(|c| SubtitleCue {
-            start_sec: (((c.start_sec + d).max(0.0)) * 1000.0).round() / 1000.0,
-            end_sec: (((c.end_sec + d).max(0.0)) * 1000.0).round() / 1000.0,
-            text: c.text.clone(),
+        .filter_map(|c| {
+            let raw_end = c.end_sec + d;
+            if raw_end <= 0.0 {
+                return None;
+            }
+            let start_sec = (((c.start_sec + d).max(0.0)) * 1000.0).round() / 1000.0;
+            let end_sec = ((raw_end.max(0.0)) * 1000.0).round() / 1000.0;
+            if end_sec <= start_sec {
+                return None;
+            }
+            Some(SubtitleCue {
+                start_sec,
+                end_sec,
+                text: c.text.clone(),
+            })
         })
         .collect()
+}
+
+// ============================================================================
+// LIVE FPS DRIFT, 2-POINT AFFINE RE-TIMING & PURE-RUST ANCHOR AUTO-SYNC
+// ============================================================================
+
+/// Applies an affine timestamp transform `t' = a * t + b` to immutable base cues,
+/// clamping `a` to `[0.85, 1.18]` and filtering out cues where `end_sec <= 0.0` or
+/// `end_sec <= start_sec`.
+pub fn apply_affine_sync(cues: &[SubtitleCue], a: f64, b: f64) -> Vec<SubtitleCue> {
+    let safe_a = if a.is_finite() {
+        a.clamp(0.85, 1.18)
+    } else {
+        1.0
+    };
+    let safe_b = if b.is_finite() { b } else { 0.0 };
+
+    cues.iter()
+        .filter_map(|c| {
+            let raw_start = safe_a * c.start_sec + safe_b;
+            let raw_end = safe_a * c.end_sec + safe_b;
+            if raw_end <= 0.0 {
+                return None;
+            }
+            let start_sec = (raw_start.max(0.0) * 1000.0).round() / 1000.0;
+            let end_sec = (raw_end.max(0.0) * 1000.0).round() / 1000.0;
+            if end_sec <= start_sec {
+                return None;
+            }
+            Some(SubtitleCue {
+                start_sec,
+                end_sec,
+                text: c.text.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Rescales cue timestamps from `from_fps` to `to_fps` (`t' = t * (from_fps / to_fps)`).
+/// For example, converting a 25.0 fps PAL subtitle to a 23.976 fps NTSC video stretches
+/// timestamps by `25.0 / 23.976 ≈ 1.04271`.
+pub fn rescale_cues_fps(cues: &[SubtitleCue], from_fps: f64, to_fps: f64) -> Vec<SubtitleCue> {
+    if !from_fps.is_finite() || !to_fps.is_finite() || from_fps <= 1.0 || to_fps <= 1.0 {
+        return cues.to_vec();
+    }
+    apply_affine_sync(cues, from_fps / to_fps, 0.0)
+}
+
+/// Computes a 2-point affine sync `(a, b)` such that `t_vid ≈ a * t_sub + b`.
+/// Requires `|t_sub2 - t_sub1| >= 60.0` seconds and a sanity-checked drift ratio
+/// `0.85 <= a <= 1.18`.
+pub fn compute_two_point_affine(
+    t_sub1: f64,
+    t_vid1: f64,
+    t_sub2: f64,
+    t_vid2: f64,
+) -> Result<(f64, f64)> {
+    if ![t_sub1, t_vid1, t_sub2, t_vid2]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Err(anyhow!("Geçersiz zaman damgası değeri."));
+    }
+    let dt_sub = t_sub2 - t_sub1;
+    if dt_sub.abs() < 60.0 {
+        return Err(anyhow!(
+            "İki nokta arası en az 60 saniye olmalıdır (mevcut: {:.1} sn).",
+            dt_sub.abs()
+        ));
+    }
+    let a = (t_vid2 - t_vid1) / dt_sub;
+    if !a.is_finite() || !(0.85..=1.18).contains(&a) {
+        return Err(anyhow!(
+            "Hesaplanan hız oranı ({a:.4}×) güvenli aralığın (0.85–1.18) dışında."
+        ));
+    }
+    let b = t_vid1 - a * t_sub1;
+    Ok((a, b))
+}
+
+/// Detects likely FPS mismatch returning `Some((from_fps, to_fps))` when:
+/// 1. Explicit `sub_fps_milli` differs from `video_fps` by `>= 0.5`, OR
+/// 2. `last_cue_end / video_duration` falls into the PAL↔NTSC ratio bands
+///    `0.955..=0.962` (25 → 23.976) or `1.038..=1.046` (23.976 → 25).
+pub fn detect_fps_mismatch(
+    sub_fps_milli: Option<u32>,
+    video_fps: f64,
+    last_cue_end: f64,
+    video_duration: f64,
+) -> Option<(f64, f64)> {
+    let valid_vfps = video_fps.is_finite() && (10.0..=120.0).contains(&video_fps);
+
+    if let Some(milli) = sub_fps_milli {
+        let sub_fps = f64::from(milli) / 1000.0;
+        if (10.0..=120.0).contains(&sub_fps) && valid_vfps {
+            if (sub_fps - video_fps).abs() >= 0.5 {
+                return Some((sub_fps, video_fps));
+            }
+            // Explicit FPS metadata matches video FPS cleanly.
+            return None;
+        }
+    }
+
+    if video_duration.is_finite()
+        && video_duration > 300.0
+        && last_cue_end.is_finite()
+        && last_cue_end > 60.0
+    {
+        let ratio = last_cue_end / video_duration;
+        if (0.955..=0.962).contains(&ratio) {
+            let to_fps = if valid_vfps && (23.5..=24.5).contains(&video_fps) {
+                video_fps
+            } else {
+                23.976
+            };
+            return Some((25.0, to_fps));
+        }
+        if (1.038..=1.046).contains(&ratio) {
+            let to_fps = if valid_vfps && (24.5..=25.5).contains(&video_fps) {
+                video_fps
+            } else {
+                25.0
+            };
+            return Some((23.976, to_fps));
+        }
+    }
+
+    None
+}
+
+/// Returns a Turkish warning string when a subtitle's final cue timestamp diverges
+/// significantly from the video's duration (`> 107%` or `< 65%` for videos `> 300s`).
+pub fn check_duration_mismatch(last_cue_end_sec: f64, video_duration: f64) -> Option<String> {
+    if !video_duration.is_finite()
+        || video_duration <= 300.0
+        || !last_cue_end_sec.is_finite()
+        || last_cue_end_sec <= 0.0
+    {
+        return None;
+    }
+    let ratio = last_cue_end_sec / video_duration;
+    if ratio > 1.07 {
+        Some(format!(
+            "Altyazı süresi videodan uzun (%{:.0}) — farklı kurgu veya FPS kayması olabilir.",
+            ratio * 100.0
+        ))
+    } else if ratio < 0.65 {
+        Some(format!(
+            "Altyazı videonun yalnızca %{:.0}'ini kapsıyor — eksik veya farklı sürüm olabilir.",
+            ratio * 100.0
+        ))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnchorSyncResult {
+    pub affine_a: f64,
+    pub offset_b: f64,
+    pub matched_ratio: f64,
+    pub peak_snr: f64,
+    pub confidence_pct: u8,
+    pub suggested_fps_note: Option<String>,
+}
+
+fn is_hi_or_music_only_cue(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('\u{266A}') || trimmed.contains('\u{266B}') {
+        let non_music: String = trimmed
+            .chars()
+            .filter(|c| {
+                !matches!(c, '\u{266A}' | '\u{266B}' | '[' | ']' | '(' | ')') && !c.is_whitespace()
+            })
+            .collect();
+        if non_music.is_empty()
+            || trimmed.starts_with('\u{266A}')
+            || trimmed.starts_with('\u{266B}')
+        {
+            return true;
+        }
+    }
+    let no_html = sub_re().html_tag.replace_all(trimmed, "");
+    let s = no_html.trim();
+    if s.is_empty() {
+        return true;
+    }
+    (s.starts_with('[') && s.ends_with(']') && !s[1..s.len() - 1].contains('['))
+        || (s.starts_with('(') && s.ends_with(')') && !s[1..s.len() - 1].contains('('))
+}
+
+fn extract_dialogue_onsets(cues: &[SubtitleCue]) -> Vec<f64> {
+    let mut filtered: Vec<f64> = cues
+        .iter()
+        .filter(|c| c.start_sec.is_finite() && c.end_sec > c.start_sec && !is_hi_or_music_only_cue(&c.text))
+        .map(|c| c.start_sec)
+        .collect();
+    if filtered.len() < 8 {
+        filtered = cues
+            .iter()
+            .filter(|c| c.start_sec.is_finite() && c.end_sec > c.start_sec && !c.text.trim().is_empty())
+            .map(|c| c.start_sec)
+            .collect();
+    }
+    filtered.sort_by(f64::total_cmp);
+    // Deduplicate near-simultaneous onsets within 150ms.
+    let mut deduped: Vec<f64> = Vec::with_capacity(filtered.len());
+    for t in filtered {
+        if deduped.last().map(|&prev| (t - prev) >= 0.15).unwrap_or(true) {
+            deduped.push(t);
+        }
+    }
+    deduped
+}
+
+fn nearest_scaled_match(sorted_tgt: &[f64], a: f64, b: f64, ref_t: f64) -> Option<(f64, f64)> {
+    if sorted_tgt.is_empty() || a <= 0.0 {
+        return None;
+    }
+    let query_t = (ref_t - b) / a;
+    let idx = sorted_tgt.partition_point(|&t| t < query_t);
+    let mut best: Option<(f64, f64)> = None;
+    for cand_idx in [idx.saturating_sub(1), idx] {
+        if let Some(&t) = sorted_tgt.get(cand_idx) {
+            let err = (ref_t - (a * t + b)).abs();
+            if best.map(|(_, be)| err < be).unwrap_or(true) {
+                best = Some((t, err));
+            }
+        }
+    }
+    best
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+/// Pure-Rust embedded-to-online anchor auto-sync (`< 5ms`).
+///
+/// Computes an affine transform `(affine_a, offset_b)` aligning `target_cues` onto `ref_cues`
+/// (`t_ref ≈ affine_a * t_target + offset_b`) by stripping HI/music cues, cross-correlating
+/// onset impulses across standard cinema/TV FPS ratios (`|Δ| <= 90s`, 100ms bins, Gaussian
+/// smoothing), refining via robust median / Huber IRLS regression, and enforcing a strict
+/// confidence gate (`matched_ratio >= 0.30 && peak_snr >= 2.0`).
+pub fn compute_anchor_alignment(
+    ref_cues: &[SubtitleCue],
+    target_cues: &[SubtitleCue],
+) -> Option<AnchorSyncResult> {
+    const MAX_LAG_SEC: f64 = 90.0;
+    const BINS_PER_SEC: f64 = 10.0; // 100ms bins
+    const HALF_BINS: usize = 900; // [-90.0s .. +90.0s]
+    const NUM_BINS: usize = HALF_BINS * 2 + 1; // 1801 bins
+    const CANDIDATE_RATIOS: &[f64] = &[
+        1.0,
+        23.976 / 25.0,
+        25.0 / 23.976,
+        24.0 / 23.976,
+        23.976 / 24.0,
+        25.0 / 24.0,
+        24.0 / 25.0,
+    ];
+    // Precomputed 1D Gaussian kernel with sigma = 200ms (2 bins), radius = 6 bins.
+    const GAUSS_RADIUS: usize = 6;
+    const GAUSS_KERNEL: [f64; 13] = [
+        0.011_108_997,
+        0.043_936_934,
+        0.135_335_283,
+        0.324_652_467,
+        0.606_530_660,
+        0.882_496_903,
+        1.0,
+        0.882_496_903,
+        0.606_530_660,
+        0.324_652_467,
+        0.135_335_283,
+        0.043_936_934,
+        0.011_108_997,
+    ];
+
+    let ref_onsets = extract_dialogue_onsets(ref_cues);
+    let tgt_onsets = extract_dialogue_onsets(target_cues);
+    if ref_onsets.len() < 8 || tgt_onsets.len() < 8 {
+        return None;
+    }
+
+    let mut hist = vec![0.0f64; NUM_BINS];
+    let mut smooth = vec![0.0f64; NUM_BINS];
+    let mut scaled_tgt = vec![0.0f64; tgt_onsets.len()];
+
+    struct CoarseCandidate {
+        a: f64,
+        b: f64,
+        inliers: usize,
+        peak_snr: f64,
+        score: f64,
+    }
+    let mut best: Option<CoarseCandidate> = None;
+
+    for &a_cand in CANDIDATE_RATIOS {
+        hist.fill(0.0);
+        for (dst, &t) in scaled_tgt.iter_mut().zip(tgt_onsets.iter()) {
+            *dst = t * a_cand;
+        }
+
+        // Two-pointer O(N * window) onset difference accumulation.
+        let mut lo = 0usize;
+        for &r in &ref_onsets {
+            let min_st = r - (MAX_LAG_SEC + 0.05);
+            let max_st = r + (MAX_LAG_SEC + 0.05);
+            while lo < scaled_tgt.len() && scaled_tgt[lo] < min_st {
+                lo += 1;
+            }
+            let mut j = lo;
+            while j < scaled_tgt.len() && scaled_tgt[j] <= max_st {
+                let delta = r - scaled_tgt[j];
+                let bin = ((delta + MAX_LAG_SEC) * BINS_PER_SEC).round() as isize;
+                if (0..NUM_BINS as isize).contains(&bin) {
+                    hist[bin as usize] += 1.0;
+                }
+                j += 1;
+            }
+        }
+
+        // Gaussian smoothing (sigma = 200ms).
+        smooth.fill(0.0);
+        for i in 0..NUM_BINS {
+            let v = hist[i];
+            if v == 0.0 {
+                continue;
+            }
+            let k_start = GAUSS_RADIUS.saturating_sub(i);
+            let k_end = (NUM_BINS - 1 + GAUSS_RADIUS - i).min(GAUSS_KERNEL.len() - 1);
+            for (k_off, &w) in GAUSS_KERNEL[k_start..=k_end].iter().enumerate() {
+                let dst_idx = i + (k_start + k_off) - GAUSS_RADIUS;
+                smooth[dst_idx] += v * w;
+            }
+        }
+
+        // Locate peak bin and compute out-of-peak SNR (excluding +/-1.5s around peak).
+        let mut peak_bin = 0usize;
+        let mut peak_val = 0.0f64;
+        for (idx, &val) in smooth.iter().enumerate() {
+            if val > peak_val {
+                peak_val = val;
+                peak_bin = idx;
+            }
+        }
+        if peak_val <= 0.0 {
+            continue;
+        }
+
+        let excl_lo = peak_bin.saturating_sub(15);
+        let excl_hi = (peak_bin + 15).min(NUM_BINS - 1);
+        let mut bg_sum = 0.0f64;
+        let mut bg_sq = 0.0f64;
+        let mut bg_n = 0usize;
+        for (idx, &val) in smooth.iter().enumerate() {
+            if idx >= excl_lo && idx <= excl_hi {
+                continue;
+            }
+            bg_sum += val;
+            bg_sq += val * val;
+            bg_n += 1;
+        }
+        let bg_mean = if bg_n > 0 {
+            bg_sum / (bg_n as f64)
+        } else {
+            0.0
+        };
+        let bg_var = if bg_n > 0 {
+            ((bg_sq / (bg_n as f64)) - bg_mean * bg_mean).max(0.0)
+        } else {
+            0.0
+        };
+        let bg_std = bg_var.sqrt();
+        let peak_snr = if bg_std > 1e-6 {
+            (peak_val - bg_mean) / bg_std
+        } else if peak_val >= 3.0 {
+            12.0
+        } else {
+            0.0
+        };
+
+        let coarse_b = (peak_bin as f64 - HALF_BINS as f64) / BINS_PER_SEC;
+        let mut inliers = 0usize;
+        for &r in &ref_onsets {
+            if let Some((_, err)) = nearest_scaled_match(&tgt_onsets, a_cand, coarse_b, r) {
+                if err <= 0.65 {
+                    inliers += 1;
+                }
+            }
+        }
+
+        // Tiny tie-breaker bonus for identity ratio a=1.0 when matches are indistinguishable.
+        let identity_tie = if (a_cand - 1.0).abs() < 1e-9 {
+            0.005
+        } else {
+            0.0
+        };
+        let score = (inliers as f64 / ref_onsets.len() as f64) + identity_tie + peak_snr * 0.002;
+        if best.as_ref().map(|prev| score > prev.score).unwrap_or(true) {
+            best = Some(CoarseCandidate {
+                a: a_cand,
+                b: coarse_b,
+                inliers,
+                peak_snr,
+                score,
+            });
+        }
+    }
+
+    let coarse = best?;
+    if coarse.inliers < 4 {
+        return None;
+    }
+
+    // Collect coarse inlier pairs `(t_tgt, t_ref)` within +/-0.75s.
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(coarse.inliers);
+    for &r in &ref_onsets {
+        if let Some((t, err)) = nearest_scaled_match(&tgt_onsets, coarse.a, coarse.b, r) {
+            if err <= 0.75 {
+                pairs.push((t, r));
+            }
+        }
+    }
+    if pairs.len() < 4 {
+        return None;
+    }
+
+    // Baseline median-offset refinement at coarse `a`.
+    let mut diffs: Vec<f64> = pairs.iter().map(|&(t, r)| r - coarse.a * t).collect();
+    let median_b = median_f64(&mut diffs);
+    let mut best_a = coarse.a;
+    let mut best_b = median_b;
+
+    // Robust Huber IRLS linear refinement when inliers span >= 120s.
+    let min_t = pairs
+        .iter()
+        .map(|&(t, _)| t)
+        .fold(f64::INFINITY, f64::min);
+    let max_t = pairs
+        .iter()
+        .map(|&(t, _)| t)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    if pairs.len() >= 6 && (max_t - min_t) >= 120.0 {
+        let mut cur_a = best_a;
+        let mut cur_b = best_b;
+        const HUBER_DELTA: f64 = 0.25;
+        for _ in 0..4 {
+            let mut sw = 0.0f64;
+            let mut swt = 0.0f64;
+            let mut swr = 0.0f64;
+            let mut swtt = 0.0f64;
+            let mut swtr = 0.0f64;
+            for &(t, r) in &pairs {
+                let res = (r - (cur_a * t + cur_b)).abs();
+                let w = if res <= HUBER_DELTA {
+                    1.0
+                } else {
+                    HUBER_DELTA / res
+                };
+                sw += w;
+                swt += w * t;
+                swr += w * r;
+                swtt += w * t * t;
+                swtr += w * t * r;
+            }
+            let denom = sw * swtt - swt * swt;
+            if denom.abs() < 1e-9 || sw <= 0.0 {
+                break;
+            }
+            let next_a = (sw * swtr - swt * swr) / denom;
+            let next_b = (swr - next_a * swt) / sw;
+            if next_a.is_finite() && next_b.is_finite() && (0.85..=1.18).contains(&next_a) {
+                cur_a = next_a;
+                cur_b = next_b;
+            } else {
+                break;
+            }
+        }
+
+        // Compare Huber-refined (cur_a, cur_b) against coarse (best_a, best_b).
+        let huber_loss = |a: f64, b: f64| -> (usize, f64) {
+            let mut cnt = 0usize;
+            let mut loss = 0.0f64;
+            for &r in &ref_onsets {
+                if let Some((_, err)) = nearest_scaled_match(&tgt_onsets, a, b, r) {
+                    if err <= 0.55 {
+                        cnt += 1;
+                    }
+                    let clamped = err.min(1.0);
+                    loss += if clamped <= HUBER_DELTA {
+                        0.5 * clamped * clamped
+                    } else {
+                        HUBER_DELTA * (clamped - 0.5 * HUBER_DELTA)
+                    };
+                }
+            }
+            (cnt, loss)
+        };
+
+        let (base_cnt, base_loss) = huber_loss(best_a, best_b);
+        let (ref_cnt, ref_loss) = huber_loss(cur_a, cur_b);
+        if ref_cnt > base_cnt || (ref_cnt == base_cnt && ref_loss < base_loss) {
+            best_a = cur_a;
+            best_b = cur_b;
+        }
+    }
+
+    // Snap microscopic drift around 1.0 (< 0.00025) back to clean 1.0 and recompute median b.
+    if (best_a - 1.0).abs() < 0.00025 {
+        best_a = 1.0;
+        let mut r_diffs: Vec<f64> = pairs.iter().map(|&(t, r)| r - t).collect();
+        best_b = median_f64(&mut r_diffs);
+    }
+
+    if !(0.85..=1.18).contains(&best_a) || !best_b.is_finite() {
+        return None;
+    }
+
+    // Final matched_ratio check within +/-0.55s.
+    let mut final_inliers = 0usize;
+    for &r in &ref_onsets {
+        if let Some((_, err)) = nearest_scaled_match(&tgt_onsets, best_a, best_b, r) {
+            if err <= 0.55 {
+                final_inliers += 1;
+            }
+        }
+    }
+    let matched_ratio = final_inliers as f64 / ref_onsets.len() as f64;
+    if matched_ratio < 0.30 || coarse.peak_snr < 2.0 {
+        return None;
+    }
+
+    let r_norm = ((matched_ratio - 0.30) / 0.60).clamp(0.0, 1.0);
+    let s_norm = ((coarse.peak_snr - 2.0) / 8.0).clamp(0.0, 1.0);
+    let confidence_pct = (40.0 + 40.0 * r_norm + 19.0 * s_norm)
+        .round()
+        .clamp(1.0, 99.0) as u8;
+
+    let suggested_fps_note = if (best_a - 1.0).abs() < 0.0005 {
+        None
+    } else if (best_a - (24.0 / 23.976)).abs() < 0.0005 {
+        Some("24 → 23.976 fps".to_string())
+    } else if (best_a - (23.976 / 24.0)).abs() < 0.0005 {
+        Some("23.976 → 24 fps".to_string())
+    } else if (best_a - (25.0 / 23.976)).abs() < 0.004 {
+        Some("25 → 23.976 fps".to_string())
+    } else if (best_a - (23.976 / 25.0)).abs() < 0.004 {
+        Some("23.976 → 25 fps".to_string())
+    } else if (best_a - (25.0 / 24.0)).abs() < 0.004 {
+        Some("25 → 24 fps".to_string())
+    } else if (best_a - (24.0 / 25.0)).abs() < 0.004 {
+        Some("24 → 25 fps".to_string())
+    } else if (best_a - 1.0).abs() >= 0.005 {
+        Some(format!("Özel oran ({best_a:.4}×)"))
+    } else {
+        None
+    };
+
+    Some(AnchorSyncResult {
+        affine_a: (best_a * 1_000_000.0).round() / 1_000_000.0,
+        offset_b: (best_b * 1000.0).round() / 1000.0,
+        matched_ratio,
+        peak_snr: (coarse.peak_snr * 100.0).round() / 100.0,
+        confidence_pct,
+        suggested_fps_note,
+    })
 }
 
 fn parse_timestamp_sec(raw: &str) -> Option<f64> {
@@ -2483,7 +3322,7 @@ fn parse_timestamp_sec(raw: &str) -> Option<f64> {
     let ss: f64 = caps[3].parse().ok()?;
     let ms_str = caps.get(4).map(|m| m.as_str()).unwrap_or("0");
     let padded = format!("{ms_str:0<3}");
-    let ms: f64 = padded[..3].parse().ok().unwrap_or(0.0);
+    let ms: f64 = padded.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     Some(hh * 3600.0 + mm * 60.0 + ss + ms / 1000.0)
 }
 
@@ -2496,7 +3335,11 @@ fn parse_ass_time_sec(raw: &str) -> Option<f64> {
         Some(f) if f.len() == 2 => f.parse::<f64>().unwrap_or(0.0) / 100.0,
         Some(f) => {
             let padded = format!("{f:0<3}");
-            padded[..3].parse::<f64>().unwrap_or(0.0) / 1000.0
+            padded
+                .get(..3)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                / 1000.0
         }
         None => 0.0,
     };
@@ -2517,6 +3360,20 @@ pub fn seconds_to_vtt_time(sec: f64) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}.{ms:03}")
 }
 
+fn seconds_to_srt_time(sec: f64) -> String {
+    let clamped = if sec.is_finite() && sec > 0.0 {
+        sec
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let hh = total_ms / 3_600_000;
+    let mm = (total_ms % 3_600_000) / 60_000;
+    let ss = (total_ms % 60_000) / 1_000;
+    let ms = total_ms % 1_000;
+    format!("{hh:02}:{mm:02}:{ss:02},{ms:03}")
+}
+
 fn clean_cue_text(text: &str) -> String {
     sub_re()
         .ass_tag
@@ -2528,15 +3385,114 @@ fn clean_cue_text(text: &str) -> String {
         .to_string()
 }
 
+/// Cleans ASS/SSA dialogue text:
+/// - Strips ALL `{...}` override blocks and `{comments}`
+/// - Tracks `\p<n>` vector drawing mode (`{\p1}...{\p0}` / `{\p2}...`), discarding vector
+///   drawing coordinates completely so raw `m 0 0 l 100 0...` paths never render on screen
+/// - Converts `\N`, `\n` -> `\n` and `\h` -> space.
+fn clean_ass_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut drawing_mode = false;
+    let mut rest = raw;
+
+    while let Some(open) = rest.find('{') {
+        if !drawing_mode {
+            out.push_str(&rest[..open]);
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            // Unclosed `{` -> stop stripping safely.
+            break;
+        };
+        let tag_body = &after_open[..close];
+
+        // Scan `\p<digits>` commands inside `{...}` (distinguishing `\p1`/`\p0` from `\pos`/`\pbo`).
+        let bytes = tag_body.as_bytes();
+        let mut i = 0usize;
+        while i + 2 < bytes.len() {
+            if bytes[i] == b'\\'
+                && (bytes[i + 1] == b'p' || bytes[i + 1] == b'P')
+                && bytes[i + 2].is_ascii_digit()
+            {
+                let mut j = i + 2;
+                let mut val = 0u32;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    val = val.saturating_mul(10).saturating_add(u32::from(bytes[j] - b'0'));
+                    j += 1;
+                }
+                drawing_mode = val > 0;
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+
+        rest = &after_open[close + 1..];
+    }
+
+    if !drawing_mode {
+        out.push_str(rest);
+    }
+
+    out.replace("\\N", "\n")
+        .replace("\\n", "\n")
+        .replace("\\h", " ")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn looks_like_ass_script(normalized: &str) -> bool {
+    for raw_line in normalized.lines().take(60) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line
+            .get(..13)
+            .map(|p| p.eq_ignore_ascii_case("[script info]"))
+            .unwrap_or(false)
+            || line
+                .get(..8)
+                .map(|p| p.eq_ignore_ascii_case("[events]"))
+                .unwrap_or(false)
+            || line
+                .get(..9)
+                .map(|p| p.eq_ignore_ascii_case("dialogue:"))
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_ass_cues(normalized: &str) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
     let mut start_idx = 1usize;
     let mut end_idx = 2usize;
     let mut text_idx = 9usize;
+    let mut seen_section = false;
+    let mut in_events = false;
 
     for raw_line in normalized.lines() {
         let line = raw_line.trim();
-        if line.len() >= 7 && line[..7].eq_ignore_ascii_case("format:") {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            seen_section = true;
+            in_events = line.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if (in_events || !seen_section)
+            && line
+                .get(..7)
+                .map(|p| p.eq_ignore_ascii_case("format:"))
+                .unwrap_or(false)
+        {
             let cols: Vec<String> = line[7..]
                 .split(',')
                 .map(|c| c.trim().to_ascii_lowercase())
@@ -2552,17 +3508,31 @@ fn parse_ass_cues(normalized: &str) -> Vec<SubtitleCue> {
             }
             continue;
         }
-        if line.len() >= 9 && line[..9].eq_ignore_ascii_case("dialogue:") {
+        if (in_events || !seen_section)
+            && line
+                .get(..9)
+                .map(|p| p.eq_ignore_ascii_case("dialogue:"))
+                .unwrap_or(false)
+        {
             let body = line[9..].trim();
-            let parts: Vec<&str> = body.splitn(text_idx + 1, ',').collect();
-            if parts.len() <= text_idx {
+            let max_col = start_idx.max(end_idx).max(text_idx);
+            let split_limit = if text_idx == max_col {
+                text_idx + 1
+            } else {
+                max_col + 1
+            };
+            let parts: Vec<&str> = body.splitn(split_limit, ',').collect();
+            let (Some(start_raw), Some(end_raw), Some(text_raw)) = (
+                parts.get(start_idx).copied(),
+                parts.get(end_idx).copied(),
+                parts.get(text_idx).copied(),
+            ) else {
                 continue;
-            }
-            if let (Some(start), Some(end)) = (
-                parse_ass_time_sec(parts[start_idx]),
-                parse_ass_time_sec(parts[end_idx]),
-            ) {
-                let text = clean_cue_text(parts[text_idx]);
+            };
+            if let (Some(start), Some(end)) =
+                (parse_ass_time_sec(start_raw), parse_ass_time_sec(end_raw))
+            {
+                let text = clean_ass_text(text_raw);
                 if end > start && !text.is_empty() {
                     cues.push(SubtitleCue {
                         start_sec: start,
@@ -2573,6 +3543,139 @@ fn parse_ass_cues(normalized: &str) -> Vec<SubtitleCue> {
             }
         }
     }
+    cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    cues
+}
+
+/// Parses MicroDVD `.sub` (`{start_frame}{end_frame}text`, optional `{1}{1}23.976` header FPS,
+/// `|` -> `\n`, stripping `{y:*}` / `{f:*}` / `{c:*}` formatting tags).
+fn parse_microdvd_cues(normalized: &str, video_fps: Option<f64>) -> Vec<SubtitleCue> {
+    let re = sub_re();
+    let mut fps = video_fps
+        .filter(|f| f.is_finite() && (10.0..=120.0).contains(f))
+        .unwrap_or(23.976);
+    let mut raw_entries: Vec<(u64, u64, String)> = Vec::new();
+    let mut checked_header = false;
+
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(caps) = re.microdvd_line.captures(line) else {
+            continue;
+        };
+        let Ok(start_frame) = caps[1].parse::<u64>() else {
+            continue;
+        };
+        let Ok(end_frame) = caps[2].parse::<u64>() else {
+            continue;
+        };
+        let payload = caps[3].trim();
+
+        if !checked_header {
+            checked_header = true;
+            if start_frame <= 1 && end_frame <= 1 {
+                let candidate = payload.replace(',', ".");
+                if let Ok(hdr_fps) = candidate.trim().parse::<f64>() {
+                    if hdr_fps.is_finite() && (10.0..=120.0).contains(&hdr_fps) {
+                        fps = hdr_fps;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if end_frame <= start_frame {
+            continue;
+        }
+        let without_tags = re.microdvd_tag.replace_all(payload, "");
+        let cleaned = without_tags
+            .replace('|', "\n")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !cleaned.is_empty() {
+            raw_entries.push((start_frame, end_frame, cleaned));
+        }
+    }
+
+    let mut cues: Vec<SubtitleCue> = raw_entries
+        .into_iter()
+        .filter_map(|(sf, ef, text)| {
+            let start_sec = ((sf as f64 / fps) * 1000.0).round() / 1000.0;
+            let end_sec = ((ef as f64 / fps) * 1000.0).round() / 1000.0;
+            if end_sec > start_sec {
+                Some(SubtitleCue {
+                    start_sec,
+                    end_sec,
+                    text,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    cues
+}
+
+/// Parses SubViewer `.sub` (`HH:MM:SS.cc,HH:MM:SS.cc`, `[br]` -> `\n`).
+fn parse_subviewer_cues(normalized: &str) -> Vec<SubtitleCue> {
+    let re = sub_re();
+    let mut cues = Vec::new();
+    let mut cur_timing: Option<(f64, f64)> = None;
+    let mut lines: Vec<String> = Vec::new();
+
+    let flush_sv = |out: &mut Vec<SubtitleCue>,
+                    timing: &mut Option<(f64, f64)>,
+                    buf: &mut Vec<String>| {
+        if let Some((start_sec, end_sec)) = timing.take() {
+            if end_sec > start_sec && !buf.is_empty() {
+                let joined = buf.join("\n");
+                let replaced = re.subviewer_br.replace_all(&joined, "\n");
+                let text = replaced
+                    .lines()
+                    .map(|l| clean_cue_text(l))
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    out.push(SubtitleCue {
+                        start_sec,
+                        end_sec,
+                        text,
+                    });
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            flush_sv(&mut cues, &mut cur_timing, &mut lines);
+            continue;
+        }
+        if let Some(caps) = re.subviewer_timing.captures(trimmed) {
+            flush_sv(&mut cues, &mut cur_timing, &mut lines);
+            if let (Some(s), Some(e)) = (
+                parse_ass_time_sec(&caps[1]),
+                parse_ass_time_sec(&caps[2]),
+            ) {
+                cur_timing = Some((s, e));
+            }
+            continue;
+        }
+        if cur_timing.is_some() {
+            lines.push(trimmed.to_string());
+        }
+    }
+    flush_sv(&mut cues, &mut cur_timing, &mut lines);
+
     cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     cues
 }
@@ -2604,10 +3707,9 @@ fn flush_cue(cues: &mut Vec<SubtitleCue>, start_sec: f64, end_sec: f64, lines: &
     lines.clear();
 }
 
-/// Parses SRT, WebVTT, and ASS/SSA subtitle text using a line-scanning state machine
-/// that handles whitespace-only blank lines (`" \n"`, `"\t\n"`), WebVTT `STYLE`/`NOTE`/`REGION`
-/// blocks, and missing blank lines without merging or dropping cues.
-pub fn parse_subtitle_cues(raw_text: &str) -> Vec<SubtitleCue> {
+/// Parses SRT, WebVTT, ASS/SSA, MicroDVD (`.sub`), and SubViewer (`.sub`) subtitle text.
+/// Accepts optional `video_fps` as fallback framerate for MicroDVD files without a `{1}{1}FPS` header.
+pub fn parse_subtitle_cues_with_fps(raw_text: &str, video_fps: Option<f64>) -> Vec<SubtitleCue> {
     let normalized = raw_text
         .trim_start_matches('\u{FEFF}')
         .replace("\r\n", "\n")
@@ -2617,11 +3719,11 @@ pub fn parse_subtitle_cues(raw_text: &str) -> Vec<SubtitleCue> {
         return Vec::new();
     }
 
-    if trimmed.starts_with("[Script Info]")
-        || trimmed.contains("\nDialogue:")
-        || trimmed.starts_with("Dialogue:")
-    {
-        return parse_ass_cues(trimmed);
+    if looks_like_ass_script(trimmed) {
+        let ass_cues = parse_ass_cues(trimmed);
+        if !ass_cues.is_empty() {
+            return ass_cues;
+        }
     }
 
     enum ParserState {
@@ -2644,7 +3746,11 @@ pub fn parse_subtitle_cues(raw_text: &str) -> Vec<SubtitleCue> {
                 if trimmed_line.is_empty() {
                     continue;
                 }
-                if trimmed_line.len() >= 6 && trimmed_line[..6].eq_ignore_ascii_case("WEBVTT") {
+                if trimmed_line
+                    .get(..6)
+                    .map(|p| p.eq_ignore_ascii_case("WEBVTT"))
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 if trimmed_line.eq_ignore_ascii_case("STYLE")
@@ -2721,19 +3827,81 @@ pub fn parse_subtitle_cues(raw_text: &str) -> Vec<SubtitleCue> {
         flush_cue(&mut cues, start_sec, end_sec, &mut lines);
     }
 
-    cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
-    cues
+    if !cues.is_empty() {
+        cues.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        return cues;
+    }
+
+    let mdvd = parse_microdvd_cues(trimmed, video_fps);
+    if !mdvd.is_empty() {
+        return mdvd;
+    }
+
+    parse_subviewer_cues(trimmed)
+}
+
+/// Parses SRT, WebVTT, ASS/SSA, MicroDVD, and SubViewer subtitle text (delegating to
+/// `parse_subtitle_cues_with_fps` with `video_fps = None`).
+pub fn parse_subtitle_cues(raw_text: &str) -> Vec<SubtitleCue> {
+    parse_subtitle_cues_with_fps(raw_text, None)
+}
+
+/// Sanitizes cue text for WebVTT/SRT output: collapses blank lines (`\n\n` / whitespace-only
+/// lines) that would prematurely terminate a WebVTT cue, and escapes `-->` to `—>`.
+fn sanitize_cue_body_for_export(text: &str) -> String {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("-->", "—>");
+    normalized
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn cues_to_vtt(cues: &[SubtitleCue]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for cue in cues {
+        let body = sanitize_cue_body_for_export(&cue.text);
+        if body.is_empty() {
+            continue;
+        }
         out.push_str(&seconds_to_vtt_time(cue.start_sec));
         out.push_str(" --> ");
         out.push_str(&seconds_to_vtt_time(cue.end_sec));
         out.push('\n');
-        out.push_str(&cue.text);
+        out.push_str(&body);
         out.push_str("\n\n");
+    }
+    out
+}
+
+/// Exports `SubtitleCue` slice to clean UTF-8 SubRip (`.srt`) format with 1-based sequential
+/// cue indices, comma milliseconds, and sanitized cue bodies.
+pub fn cues_to_srt(cues: &[SubtitleCue]) -> String {
+    let mut out = String::with_capacity(cues.len() * 64);
+    let mut idx = 1usize;
+    for cue in cues {
+        let body = sanitize_cue_body_for_export(&cue.text);
+        if body.is_empty() {
+            continue;
+        }
+        let end = if cue.end_sec > cue.start_sec {
+            cue.end_sec
+        } else {
+            cue.start_sec + 0.1
+        };
+        out.push_str(&idx.to_string());
+        out.push('\n');
+        out.push_str(&seconds_to_srt_time(cue.start_sec));
+        out.push_str(" --> ");
+        out.push_str(&seconds_to_srt_time(end));
+        out.push('\n');
+        out.push_str(&body);
+        out.push_str("\n\n");
+        idx += 1;
     }
     out
 }
@@ -2748,6 +3916,9 @@ pub fn srt_to_vtt(raw_text: &str) -> String {
 pub fn cues_to_dual_vtt(primary_tr: &[SubtitleCue], secondary_en: &[SubtitleCue]) -> String {
     let mut combined = Vec::with_capacity(primary_tr.len());
     for (idx, tr) in primary_tr.iter().enumerate() {
+        if tr.text.trim().is_empty() {
+            continue;
+        }
         let en_text = secondary_en
             .get(idx)
             .filter(|e| (e.start_sec - tr.start_sec).abs() < 1.0)
@@ -2765,6 +3936,340 @@ pub fn cues_to_dual_vtt(primary_tr: &[SubtitleCue], secondary_en: &[SubtitleCue]
         });
     }
     cues_to_vtt(&combined)
+}
+
+/// Lightweight offline `"tr"` / `"en"` / `"und"` language detector for manually imported subtitles.
+pub fn detect_subtitle_language_from_cues(cues: &[SubtitleCue]) -> &'static str {
+    if cues.is_empty() {
+        return "und";
+    }
+    const TR_WORDS: &[&str] = &[
+        "bir", "ve", "bu", "de", "da", "için", "ile", "ama", "ben", "sen", "biz", "siz", "var",
+        "yok", "değil", "ne", "mi", "mı", "mu", "mü", "evet", "hayır", "tamam", "hadi", "şimdi",
+        "burada", "neden", "nasıl", "kim", "şey", "çok", "daha", "gibi", "kadar", "bana", "sana",
+        "beni", "seni", "onu", "oldu", "olur", "geldin", "git", "gel", "bak", "lütfen",
+    ];
+    const EN_WORDS: &[&str] = &[
+        "the", "and", "you", "that", "have", "for", "not", "with", "this", "but", "from", "they",
+        "what", "are", "was", "were", "your", "just", "know", "don't", "can't", "i'm", "it's",
+        "we're", "you're", "there", "here", "about", "would", "could", "should", "going", "think",
+        "right", "yeah", "okay", "wait", "please", "thank", "sorry", "where", "when", "why",
+        "who", "will", "been",
+    ];
+
+    let step = (cues.len() / 80).max(1);
+    let mut tr_score = 0usize;
+    let mut tr_unique_chars = 0usize;
+    let mut en_score = 0usize;
+
+    for cue in cues.iter().step_by(step).take(80) {
+        let stripped = sub_re().html_tag.replace_all(&cue.text, " ");
+        for ch in stripped.chars() {
+            match ch {
+                'ğ' | 'Ğ' | 'ş' | 'Ş' | 'ı' | 'İ' => {
+                    tr_score += 3;
+                    tr_unique_chars += 1;
+                }
+                'ç' | 'Ç' | 'ö' | 'Ö' | 'ü' | 'Ü' => {
+                    tr_score += 1;
+                }
+                _ => {}
+            }
+        }
+        for raw_tok in stripped.split(|c: char| !c.is_alphabetic() && c != '\'') {
+            let tok = raw_tok.trim_matches('\'');
+            if tok.len() < 2 {
+                continue;
+            }
+            let low = tok.to_lowercase();
+            if TR_WORDS.contains(&low.as_str()) {
+                tr_score += 2;
+            } else if EN_WORDS.contains(&low.as_str()) {
+                en_score += 2;
+            }
+        }
+    }
+
+    if (tr_score >= 4 && tr_score * 2 > en_score * 3)
+        || (tr_unique_chars >= 3 && tr_score > en_score)
+        || (tr_score >= 2 && en_score == 0)
+    {
+        "tr"
+    } else if (en_score >= 4 && en_score * 2 > tr_score * 3) || (en_score >= 2 && tr_score == 0) {
+        "en"
+    } else {
+        "und"
+    }
+}
+
+// ============================================================================
+// ATOMIC WINDOWS FILE REPLACEMENT, PER-EPISODE SYNC MEMORY & MANUAL SUBS
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+mod win_atomic {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    fn to_wide_nul(path: &Path) -> Vec<u16> {
+        OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+        let src_w = to_wide_nul(tmp);
+        let dst_w = to_wide_nul(dest);
+        for attempt in 0..4u32 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0);
+            if attempt < 3 && (code == 32 || code == 5) {
+                std::thread::sleep(std::time::Duration::from_millis(12 * u64::from(attempt + 1)));
+                continue;
+            }
+            return Err(err);
+        }
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Atomically writes `bytes` to `dest` via a unique flushed sibling temp file + Win32
+/// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows
+/// (or POSIX `rename` on Unix). Never truncates `dest` in-place while readers (`libmpv`) reload.
+pub(crate) fn write_file_atomic_win32(dest: &Path, bytes: &[u8]) -> Result<()> {
+    static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Dizin oluşturulamadı: {}", parent.display()))?;
+        }
+    }
+
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        "{}.{}.{}.{}.tmp",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sub.vtt"),
+        std::process::id(),
+        seq,
+        nanos
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+
+    {
+        let mut file = fs::File::create(&tmp_path)
+            .with_context(|| format!("Geçici dosya oluşturulamadı: {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("Geçici dosyaya yazılamadı: {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Geçici dosya diske aktarılamadı: {}", tmp_path.display()))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    let move_res = win_atomic::replace_file_atomic(&tmp_path, dest);
+
+    #[cfg(not(target_os = "windows"))]
+    let move_res = fs::rename(&tmp_path, dest);
+
+    if let Err(err) = move_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "Dosya atomik olarak güncellenemedi ({}): {err}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+pub const SUB_PREFS_MAX_ENTRIES: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubEpisodePref {
+    pub sub_fingerprint: String,
+    pub sub_delay: f64,
+    pub affine_a: f64,
+    pub affine_b: f64,
+    pub manual_vtt_path: Option<String>,
+    pub manual_label: Option<String>,
+    pub updated_at: i64,
+}
+
+impl Default for SubEpisodePref {
+    fn default() -> Self {
+        Self {
+            sub_fingerprint: String::new(),
+            sub_delay: 0.0,
+            affine_a: 1.0,
+            affine_b: 0.0,
+            manual_vtt_path: None,
+            manual_label: None,
+            updated_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubPrefsStore {
+    #[serde(default)]
+    pub entries: HashMap<String, SubEpisodePref>,
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl SubPrefsStore {
+    /// Returns `%APPDATA%\aether-gpui\sub_prefs.json`.
+    pub fn file_path() -> PathBuf {
+        app_data_dir().join("sub_prefs.json")
+    }
+
+    /// Loads the persistent per-episode subtitle sync/manual preference store from disk.
+    pub fn load() -> Self {
+        Self::load_from(&Self::file_path())
+    }
+
+    /// Loads `SubPrefsStore` from an explicit JSON file path (returns empty store if missing/corrupt).
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        store.enforce_lru_cap();
+        store
+    }
+
+    /// Atomically persists the preference store to `%APPDATA%\aether-gpui\sub_prefs.json`.
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::file_path())
+    }
+
+    /// Atomically persists the preference store to an explicit JSON path.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let json = serde_json::to_vec_pretty(self)
+            .context("Altyazı tercihleri JSON olarak serileştirilemedi.")?;
+        write_file_atomic_win32(path, &json)
+    }
+
+    pub fn get(&self, ep_key: &str) -> Option<&SubEpisodePref> {
+        self.entries.get(ep_key)
+    }
+
+    pub fn upsert(&mut self, ep_key: impl Into<String>, mut pref: SubEpisodePref) {
+        if pref.updated_at <= 0 {
+            pref.updated_at = unix_now_secs();
+        }
+        pref.sub_delay = clamp_sub_delay(pref.sub_delay);
+        pref.affine_a = if pref.affine_a.is_finite() {
+            pref.affine_a.clamp(0.85, 1.18)
+        } else {
+            1.0
+        };
+        if !pref.affine_b.is_finite() {
+            pref.affine_b = 0.0;
+        }
+        self.entries.insert(ep_key.into(), pref);
+        self.enforce_lru_cap();
+    }
+
+    pub fn clear_manual(&mut self, ep_key: &str) -> bool {
+        if let Some(pref) = self.entries.get_mut(ep_key) {
+            let changed = pref.manual_vtt_path.is_some() || pref.manual_label.is_some();
+            pref.manual_vtt_path = None;
+            pref.manual_label = None;
+            if changed {
+                pref.updated_at = unix_now_secs();
+            }
+            changed
+        } else {
+            false
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn enforce_lru_cap(&mut self) {
+        if self.entries.len() <= SUB_PREFS_MAX_ENTRIES {
+            return;
+        }
+        let mut keys_by_age: Vec<(String, i64)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.updated_at))
+            .collect();
+        keys_by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let to_drop = self.entries.len().saturating_sub(SUB_PREFS_MAX_ENTRIES);
+        for (k, _) in keys_by_age.into_iter().take(to_drop) {
+            self.entries.remove(&k);
+        }
+    }
+}
+
+/// Returns `%APPDATA%\aether-gpui\manual-subs\` (created automatically).
+pub fn manual_subtitles_dir() -> PathBuf {
+    let dir = app_data_dir().join("manual-subs");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Atomically persists a manually imported subtitle `.vtt` into `%APPDATA%\aether-gpui\manual-subs\<fnv_hash>.vtt`
+/// so user-imported subtitles survive reboots cleanly.
+pub fn save_manual_subtitle_vtt(episode_key: &str, vtt_content: &str) -> Result<PathBuf> {
+    let dir = manual_subtitles_dir();
+    save_manual_subtitle_vtt_in_dir(&dir, episode_key, vtt_content)
+}
+
+/// Atomically persists a manual subtitle `.vtt` into an explicit directory (for isolated testing).
+pub fn save_manual_subtitle_vtt_in_dir(
+    dir: &Path,
+    episode_key: &str,
+    vtt_content: &str,
+) -> Result<PathBuf> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Yerel altyazı dizini oluşturulamadı: {}", dir.display()))?;
+    let hash = hash_subtitle_key(episode_key.trim());
+    let dest = dir.join(format!("{hash}.vtt"));
+    write_file_atomic_win32(&dest, vtt_content.as_bytes())?;
+    Ok(dest)
 }
 
 // ============================================================================
@@ -2814,10 +4319,6 @@ fn looks_like_binary_junk(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    // UTF-16 LE / BE BOM files legitimately contain NUL bytes.
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        return false;
-    }
     // Reject known binary container magic headers (RAR, 7z, PDF, PNG, JPEG, ELF, EBML/MKV).
     const MAGIC_SIGS: &[&[u8]] = &[
         b"Rar!",
@@ -2830,6 +4331,13 @@ fn looks_like_binary_junk(bytes: &[u8]) -> bool {
     ];
     if MAGIC_SIGS.iter().any(|sig| bytes.starts_with(sig)) {
         return true;
+    }
+    // UTF-16 LE / BE files (with or without BOM) legitimately contain NUL bytes.
+    if bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || detect_bomless_utf16(bytes).is_some()
+    {
+        return false;
     }
     let sample_len = bytes.len().min(8192);
     let sample = &bytes[..sample_len];
@@ -2845,7 +4353,8 @@ fn looks_like_binary_junk(bytes: &[u8]) -> bool {
     nul_count > 2 || (ctrl_count * 20) > sample_len
 }
 
-fn looks_like_html_or_error_page(decoded: &str) -> bool {
+/// Detects HTML / Cloudflare / addon error pages returned with HTTP 200 instead of subtitle text.
+pub fn looks_like_html_or_error_page(decoded: &str) -> bool {
     let head: String = decoded
         .trim_start_matches('\u{FEFF}')
         .trim_start()
@@ -2895,10 +4404,7 @@ fn validate_cue_metrics(cues: &[SubtitleCue]) -> Result<(usize, f64, bool)> {
     Ok((cue_count, span_sec, looks_forced))
 }
 
-/// Validates raw downloaded subtitle bytes (unpacking `.gz`/`.zip`, rejecting HTML error pages,
-/// binary junk, `> 3%` `\u{FFFD}` replacement characters, and `< 15` valid cues / `< 5` for clips
-/// `< 300s`), repairs Turkish mojibake, and converts to clean UTF-8 WebVTT.
-pub fn validate_and_convert_subtitle_bytes(raw_bytes: &[u8]) -> Result<(String, usize, f64, bool)> {
+fn unpack_and_decode_subtitle_bytes(raw_bytes: &[u8]) -> Result<String> {
     let unpacked = unpack_subtitle_archive_bytes(raw_bytes)?;
     if unpacked.is_empty() {
         return Err(anyhow!("Altyazı içeriği boş."));
@@ -2930,39 +4436,56 @@ pub fn validate_and_convert_subtitle_bytes(raw_bytes: &[u8]) -> Result<(String, 
         return Err(anyhow!("Altyazı karakter kodlaması bozuk (>%3 geçersiz karakter)."));
     }
 
+    Ok(decoded)
+}
+
+/// Validates and converts manually imported subtitle bytes (`.srt`, `.vtt`, `.ass`, `.ssa`,
+/// MicroDVD `.sub`, SubViewer `.sub`, `.zip`, `.gz`) to clean UTF-8 WebVTT + parsed cues.
+/// Unlike strict auto-downloaded subtitles, explicit user files with `< 15` cues are accepted
+/// as long as `>= 1` cue parses cleanly (emitting a soft `looks_forced = true` flag instead of
+/// a hard rejection).
+pub fn validate_and_convert_subtitle_bytes_manual(
+    raw_bytes: &[u8],
+    video_fps: Option<f64>,
+) -> Result<(String, Vec<SubtitleCue>, usize, f64, bool)> {
+    let decoded = unpack_and_decode_subtitle_bytes(raw_bytes)?;
+    let cues = parse_subtitle_cues_with_fps(&decoded, video_fps);
+    if cues.is_empty() {
+        return Err(anyhow!("Altyazı dosyasında geçerli zamanlı satır bulunamadı."));
+    }
+    let cue_count = cues.len();
+    let span_sec = if cues.len() >= 2 {
+        (cues.last().unwrap().end_sec - cues.first().unwrap().start_sec).max(0.0)
+    } else {
+        (cues[0].end_sec - cues[0].start_sec).max(0.0)
+    };
+    let looks_forced = cue_count < 15 || (cue_count < 60 && span_sec > 900.0);
+    let vtt = cues_to_vtt(&cues);
+    Ok((vtt, cues, cue_count, span_sec, looks_forced))
+}
+
+fn validate_and_convert_subtitle_bytes_detailed(
+    raw_bytes: &[u8],
+) -> Result<(String, usize, f64, f64, bool)> {
+    let decoded = unpack_and_decode_subtitle_bytes(raw_bytes)?;
     let cues = parse_subtitle_cues(&decoded);
     let (cue_count, span_sec, looks_forced) = validate_cue_metrics(&cues)?;
+    let last_cue_end_sec = cues.last().map(|c| c.end_sec).unwrap_or(0.0);
     let vtt = cues_to_vtt(&cues);
+    Ok((vtt, cue_count, span_sec, last_cue_end_sec, looks_forced))
+}
+
+/// Validates raw downloaded subtitle bytes (unpacking `.gz`/`.zip`, rejecting HTML error pages,
+/// binary junk, `> 3%` `\u{FFFD}` replacement characters, and `< 15` valid cues / `< 5` for clips
+/// `< 300s`), repairs Turkish mojibake, and converts to clean UTF-8 WebVTT.
+pub fn validate_and_convert_subtitle_bytes(raw_bytes: &[u8]) -> Result<(String, usize, f64, bool)> {
+    let (vtt, cue_count, span_sec, _, looks_forced) =
+        validate_and_convert_subtitle_bytes_detailed(raw_bytes)?;
     Ok((vtt, cue_count, span_sec, looks_forced))
 }
 
 fn atomic_write_vtt(dest: &Path, content: &str) -> Result<()> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(
-        "{}.{}.{}.tmp",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("sub.vtt"),
-        std::process::id(),
-        nanos
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)?;
-    match fs::rename(&tmp_path, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // On Windows, `fs::rename` fails when replacing an existing destination file.
-            let _ = fs::remove_file(dest);
-            if let Err(err) = fs::rename(&tmp_path, dest) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-            Ok(())
-        }
-    }
+    write_file_atomic_win32(dest, content.as_bytes())
 }
 
 /// Downloads, unpacks (`.gz`/`.zip`), strictly validates, repairs Turkish mojibake, and
@@ -2990,10 +4513,12 @@ pub async fn download_and_validate_subtitle_to_vtt(
                         let cues = parse_subtitle_cues(&existing);
                         if let Ok((cue_count, span_sec, looks_forced)) = validate_cue_metrics(&cues)
                         {
+                            let last_cue_end_sec = cues.last().map(|c| c.end_sec).unwrap_or(0.0);
                             return Ok(ValidatedSubtitle {
                                 vtt_path,
                                 cue_count,
                                 span_sec,
+                                last_cue_end_sec,
                                 looks_forced,
                             });
                         }
@@ -3034,12 +4559,14 @@ pub async fn download_and_validate_subtitle_to_vtt(
     }
 
     let bytes = resp.bytes().await?;
-    let (vtt, cue_count, span_sec, looks_forced) = validate_and_convert_subtitle_bytes(&bytes)?;
+    let (vtt, cue_count, span_sec, last_cue_end_sec, looks_forced) =
+        validate_and_convert_subtitle_bytes_detailed(&bytes)?;
     atomic_write_vtt(&vtt_path, &vtt)?;
     Ok(ValidatedSubtitle {
         vtt_path,
         cue_count,
         span_sec,
+        last_cue_end_sec,
         looks_forced,
     })
 }
@@ -4314,5 +5841,440 @@ mod tests {
         assert!(dual.contains("Hello world.\nMerhaba dünya."));
         assert!(dual.contains("Storm is coming.\nFırtına geliyor."));
         assert!(subtitle_cache_dir().is_dir());
+    }
+
+    #[test]
+    fn manual_import_parsers_microdvd_subviewer_hardened_ass_and_bomless_utf16() {
+        // 1. Explicit manual import accepts < 15 cues (even 2 cues) with soft looks_forced = true!
+        let short_manual = "1\n00:00:01,000 --> 00:00:03,000\nKısa manuel altyazı.\n\n2\n00:00:04,000 --> 00:00:06,000\nİkinci satır.\n";
+        let (vtt, cues, count, span, forced) =
+            validate_and_convert_subtitle_bytes_manual(short_manual.as_bytes(), None).unwrap();
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert_eq!(count, 2);
+        assert_eq!(cues.len(), 2);
+        assert!((span - 5.0).abs() < 0.01);
+        assert!(forced, "manual import with <15 cues must set soft looks_forced = true");
+
+        // 2. MicroDVD with explicit {1}{1}25.000 header FPS, `|` -> `\n`, stripping `{y:i}`
+        let microdvd = "{1}{1}25.000\r\n{25}{75}{y:i}Merhaba dünya!|{f:Arial}İkinci satır.\r\n{100}{150}Üçüncü satır.\r\n";
+        let (_, md_cues, md_count, _, _) =
+            validate_and_convert_subtitle_bytes_manual(microdvd.as_bytes(), Some(23.976)).unwrap();
+        assert_eq!(md_count, 2, "FPS header line must not become a cue");
+        assert!((md_cues[0].start_sec - 1.0).abs() < 0.01);
+        assert!((md_cues[0].end_sec - 3.0).abs() < 0.01);
+        assert_eq!(md_cues[0].text, "Merhaba dünya!\nİkinci satır.");
+        assert!((md_cues[1].start_sec - 4.0).abs() < 0.01);
+
+        // MicroDVD without FPS header uses passed video_fps
+        let microdvd_no_hdr = "{24}{48}One second at 24fps\n";
+        let md2 = parse_subtitle_cues_with_fps(microdvd_no_hdr, Some(24.0));
+        assert_eq!(md2.len(), 1);
+        assert!((md2[0].start_sec - 1.0).abs() < 0.01);
+        assert!((md2[0].end_sec - 2.0).abs() < 0.01);
+
+        // 3. SubViewer `.sub` with `[br]` -> `\n`
+        let subviewer = "[INFORMATION]\n[TITLE]Test\n[SUBTITLE]\n00:00:02.50,00:00:05.25\nİlk satır[br]İkinci satır\n\n00:00:06.00,00:00:08.00\nÜçüncü[BR]Dördüncü\n";
+        let sv_cues = parse_subtitle_cues(subviewer);
+        assert_eq!(sv_cues.len(), 2);
+        assert!((sv_cues[0].start_sec - 2.5).abs() < 0.01);
+        assert!((sv_cues[0].end_sec - 5.25).abs() < 0.01);
+        assert_eq!(sv_cues[0].text, "İlk satır\nİkinci satır");
+        assert_eq!(sv_cues[1].text, "Üçüncü\nDördüncü");
+
+        // 4. Hardened ASS/SSA: lowercase sections, [V4+ Styles] Format doesn't clobber [Events],
+        //    reordered/short malformed lines don't OOB-panic, vector drawings {\p1}...{\p0} and {comments} stripped!
+        let ass = "[script info]\nTitle: Hardened\n\n[v4+ styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[events]\nformat: Start, End, Text\ndialogue: 0:00:01.00,0:00:03.50,{\\an8}{translator comment}Merhaba {\\p1}m 0 0 l 100 0 100 100{\\p0}Dünya!\ndialogue: 0:00:04.00,0:00:06.00,{\\p1}m 0 0 l 50 50{\\p0}\ndialogue: malformed_only_one_col\n";
+        let ass_cues = parse_subtitle_cues(ass);
+        assert_eq!(ass_cues.len(), 1, "pure vector drawing cue and malformed line must be dropped safely");
+        assert_eq!(ass_cues[0].text, "Merhaba Dünya!");
+        assert!((ass_cues[0].start_sec - 1.0).abs() < 0.01);
+        assert!((ass_cues[0].end_sec - 3.5).abs() < 0.01);
+
+        // 5. UTF-8 BOM containing Windows-1254 Turkish bytes falls back cleanly to CP1254
+        let tr_text = "1\r\n00:00:01,000 --> 00:00:03,000\r\nİstanbul güneş doğacak şğçıöü.\r\n";
+        let (cp1254_bytes, _, _) = WINDOWS_1254.encode(tr_text);
+        let mut bom_cp1254 = vec![0xEF, 0xBB, 0xBF];
+        bom_cp1254.extend_from_slice(&cp1254_bytes);
+        let decoded_bom = decode_subtitle_bytes(&bom_cp1254);
+        assert!(decoded_bom.contains("İstanbul güneş doğacak şğçıöü."));
+
+        // 6. BOM-less UTF-16LE SRT is NOT rejected as binary junk and decodes cleanly!
+        let utf16_le_bytes: Vec<u8> = tr_text
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert!(!looks_like_binary_junk(&utf16_le_bytes));
+        let (_, u16_cues, u16_cnt, _, _) =
+            validate_and_convert_subtitle_bytes_manual(&utf16_le_bytes, None).unwrap();
+        assert_eq!(u16_cnt, 1);
+        assert_eq!(u16_cues[0].text, "İstanbul güneş doğacak şğçıöü.");
+    }
+
+    #[test]
+    fn cp1254_as_cp1252_mojibake_repair_and_utf8_slicing_safety() {
+        // P0 #2: CP1254 decoded as CP1252 (`ý/Ý/þ/Þ/ð/Ð`) repaired cleanly
+        let broken = "Güneþ doðacak, hazýr mýsýn? Ýstanbul'da Þehir ve Ð.";
+        let repaired = repair_turkish_mojibake(broken);
+        assert_eq!(repaired, "Güneş doğacak, hazır mısın? İstanbul'da Şehir ve Ğ.");
+
+        // Single-hit with Turkish diacritic neighborhood (`ü`) also repairs cleanly
+        assert_eq!(repair_turkish_mojibake("güneþ"), "güneş");
+
+        // Zero false positives on Icelandic (both accented and unaccented), Czech, and English!
+        let icelandic_1 = "Það er mjög gott veður í dag, ég fer heim á morgun.";
+        assert_eq!(repair_turkish_mojibake(icelandic_1), icelandic_1);
+        let icelandic_2 = "Það er gott veður";
+        assert_eq!(repair_turkish_mojibake(icelandic_2), icelandic_2);
+        let czech = "Dobrý den";
+        assert_eq!(repair_turkish_mojibake(czech), czech);
+        let english = "Hello world, let's watch a movie!";
+        assert_eq!(repair_turkish_mojibake(english), english);
+
+        // P0 UTF-8 multi-byte Turkish byte-index slicing safety (zero panics!)
+        let turkish_yify_html = r#"
+        <table>
+            <tr data-id="999999">
+                <td class="rating-cell"><span>5</span></td>
+                <td class="flag-cell"><span class="sub-lang">Turkish</span></td>
+                <td><a href="/subtitles/test-tr-999999">Şüpheli.İçerik.2025.1080p</a></td>
+            </tr>
+        </table>
+        "#;
+        let yify = parse_yifysubtitles_html(turkish_yify_html, YIFYSUBTITLES_PRIMARY_HOST);
+        assert_eq!(yify.len(), 1);
+        assert_eq!(yify[0].label, "Şüpheli.İçerik.2025.1080p");
+
+        let multibyte_srt = "Şüpheli\n00:00:01,000 --> 00:00:03,000\nİstanbul'da görüşürüz.\n\nÖzgürlük\n00:00:04,000 --> 00:00:06,000\nŞafak vakti.\n";
+        let mb_cues = parse_subtitle_cues(multibyte_srt);
+        assert_eq!(mb_cues.len(), 2);
+
+        let multibyte_ass = "[Events]\nŞüpheli: 1,2,3\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,İstanbul\n";
+        let mb_ass = parse_subtitle_cues(multibyte_ass);
+        assert_eq!(mb_ass.len(), 1);
+        assert_eq!(mb_ass[0].text, "İstanbul");
+    }
+
+    #[test]
+    fn vtt_sanitization_srt_export_shift_filtering_and_lang_detection() {
+        // P0 #3: cues_to_vtt collapses blank lines & escapes `-->` so roundtrip loses zero text!
+        let tricky = vec![
+            SubtitleCue {
+                start_sec: 1.0,
+                end_sec: 4.0,
+                text: "First line\n\nSecond line after blank\n   \nThird --> Fourth".into(),
+            },
+            SubtitleCue {
+                start_sec: 5.0,
+                end_sec: 8.0,
+                text: "Normal line".into(),
+            },
+        ];
+        let vtt = cues_to_vtt(&tricky);
+        assert!(!vtt.contains("Third --> Fourth"));
+        assert!(vtt.contains("Third —> Fourth"));
+        let reparsed = parse_subtitle_cues(&vtt);
+        assert_eq!(reparsed.len(), 2);
+        assert_eq!(
+            reparsed[0].text,
+            "First line\nSecond line after blank\nThird —> Fourth"
+        );
+
+        // cues_to_srt export & roundtrip
+        let srt = cues_to_srt(&reparsed);
+        assert!(srt.starts_with("1\n00:00:01,000 --> 00:00:04,000\n"));
+        let srt_reparsed = parse_subtitle_cues(&srt);
+        assert_eq!(srt_reparsed.len(), 2);
+        assert_eq!(srt_reparsed[1].text, "Normal line");
+
+        // P2 #15: negative shift_cues filters out cues with end_sec <= 0.0 (no 0.000 --> 0.000!)
+        let shifted = shift_cues(&tricky, -4.5);
+        assert_eq!(shifted.len(), 1);
+        assert!((shifted[0].start_sec - 0.5).abs() < 0.001);
+        assert!((shifted[0].end_sec - 3.5).abs() < 0.001);
+
+        // Lightweight TR / EN / UND language detection
+        let tr_cues = vec![
+            SubtitleCue { start_sec: 1.0, end_sec: 3.0, text: "Şimdi hemen buraya gel, çok önemli bir şey var.".into() },
+            SubtitleCue { start_sec: 4.0, end_sec: 6.0, text: "Evet, güneş doğmadan yola çıkmalıyız.".into() },
+        ];
+        let en_cues = vec![
+            SubtitleCue { start_sec: 1.0, end_sec: 3.0, text: "We need to leave right now, don't wait for them.".into() },
+            SubtitleCue { start_sec: 4.0, end_sec: 6.0, text: "Yeah, I think that is the right choice.".into() },
+        ];
+        let und_cues = vec![SubtitleCue { start_sec: 1.0, end_sec: 2.0, text: "12345...".into() }];
+        assert_eq!(detect_subtitle_language_from_cues(&tr_cues), "tr");
+        assert_eq!(detect_subtitle_language_from_cues(&en_cues), "en");
+        assert_eq!(detect_subtitle_language_from_cues(&und_cues), "und");
+    }
+
+    #[test]
+    fn fps_drift_two_point_affine_duration_mismatch_and_edition_scoring() {
+        let base_cues = vec![
+            SubtitleCue { start_sec: 10.0, end_sec: 12.0, text: "Early".into() },
+            SubtitleCue { start_sec: 1000.0, end_sec: 1004.0, text: "Mid".into() },
+        ];
+
+        // 1. Live FPS drift conversion: 25.0 fps PAL -> 23.976 fps NTSC stretches by 25/23.976
+        let stretched = rescale_cues_fps(&base_cues, 25.0, 23.976);
+        assert!((stretched[1].start_sec - (1000.0 * 25.0 / 23.976)).abs() < 0.01);
+
+        // 2. apply_affine_sync clamps `a` to [0.85, 1.18] and drops negative end_sec cues
+        let affine = apply_affine_sync(&base_cues, 2.0, -20.0);
+        assert_eq!(affine.len(), 1, "first cue shifted negative must be filtered");
+        assert!((affine[0].start_sec - (1.18 * 1000.0 - 20.0)).abs() < 0.01);
+
+        // 3. compute_two_point_affine guards >= 60s span and [0.85, 1.18] ratio
+        assert!(compute_two_point_affine(100.0, 102.0, 140.0, 142.0).is_err());
+        assert!(compute_two_point_affine(100.0, 100.0, 200.0, 300.0).is_err());
+        let true_a = 25.0 / 23.976;
+        let true_b = -3.5;
+        let (a, b) = compute_two_point_affine(
+            100.0,
+            true_a * 100.0 + true_b,
+            2000.0,
+            true_a * 2000.0 + true_b,
+        )
+        .unwrap();
+        assert!((a - true_a).abs() < 1e-6);
+        assert!((b - true_b).abs() < 1e-4);
+
+        // 4. detect_fps_mismatch (explicit metadata + PAL<->NTSC duration ratio)
+        assert_eq!(
+            detect_fps_mismatch(Some(25000), 23.976, 3000.0, 3100.0),
+            Some((25.0, 23.976))
+        );
+        assert_eq!(
+            detect_fps_mismatch(Some(23976), 23.976, 3450.0, 3600.0),
+            None
+        );
+        assert_eq!(
+            detect_fps_mismatch(None, 23.976, 3452.0, 3600.0),
+            Some((25.0, 23.976))
+        );
+        assert_eq!(
+            detect_fps_mismatch(None, 25.0, 3753.0, 3600.0),
+            Some((23.976, 25.0))
+        );
+
+        // 5. check_duration_mismatch
+        assert!(check_duration_mismatch(3900.0, 3600.0).is_some());
+        assert!(check_duration_mismatch(2000.0, 3600.0).is_some());
+        assert!(check_duration_mismatch(3400.0, 3600.0).is_none());
+        assert!(check_duration_mismatch(100.0, 200.0).is_none());
+
+        // 6. Release-cut / edition scoring
+        let tok_dc = tokenize_release("Blade.Runner.1982.Directors.Cut.2160p.BluRay-FLUX", None, None, None);
+        assert_eq!(tok_dc.edition.as_deref(), Some("directors_cut"));
+        let tok_ext = tokenize_release("LOTR.2001.Extended.Cut.1080p.BluRay-SPARKS", None, None, None);
+        assert_eq!(tok_ext.edition.as_deref(), Some("extended"));
+        let tok_fc = tokenize_release("Blade.Runner.Final.Cut.2160p.REMUX", None, None, None);
+        assert_eq!(tok_fc.edition.as_deref(), Some("final_cut"));
+
+        let video_ext = VideoMatchContext {
+            media_type: "movie".into(),
+            imdb_id: "tt0120737".into(),
+            season: None,
+            episode: None,
+            release_name: "LOTR.2001.Extended.Cut.2160p.BluRay.x265-FLUX.mkv".into(),
+            release_group: Some("FLUX".into()),
+        };
+        let mut sub_ext = make_sub(
+            "1",
+            "tur",
+            "https://s.test/ext.srt",
+            "LOTR.2001.Extended.2160p.BluRay-FLUX",
+        );
+        let mut sub_theatrical = make_sub(
+            "2",
+            "tur",
+            "https://s.test/theatrical.srt",
+            "LOTR.2001.2160p.BluRay-FLUX",
+        );
+        score_subtitle_candidate(&video_ext, &mut sub_ext, false);
+        score_subtitle_candidate(&video_ext, &mut sub_theatrical, false);
+        assert!(sub_ext.match_score >= 95);
+        assert!(sub_ext.match_reasons.iter().any(|r| r == "EXTENDED"));
+        assert!(
+            sub_theatrical.match_score <= 64,
+            "explicit cut mismatch must be capped <= 64, got {}",
+            sub_theatrical.match_score
+        );
+    }
+
+    #[test]
+    fn pure_rust_anchor_auto_sync_offset_pal_ntsc_dual_window_and_rejection() {
+        // Generate realistic 40-minute episode dialogue timeline (irregular spacing like real speech!)
+        let mut full_ref: Vec<SubtitleCue> = Vec::new();
+        let mut t = 15.0f64;
+        for i in 0..320usize {
+            let gap = 2.8 + ((i * 37 + 13) % 19) as f64 * 0.45;
+            t += gap;
+            full_ref.push(SubtitleCue {
+                start_sec: t,
+                end_sec: t + 1.9,
+                text: format!("Dialogue line #{i}"),
+            });
+        }
+
+        // Case 1: Constant offset (-11.6s shift + HI/music noise injected)
+        let mut shifted_target: Vec<SubtitleCue> = full_ref
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let jitter = ((i % 5) as f64 - 2.0) * 0.04; // +/- 80ms human jitter
+                SubtitleCue {
+                    start_sec: (c.start_sec + 11.6 + jitter).max(0.1),
+                    end_sec: (c.end_sec + 11.6 + jitter).max(1.5),
+                    text: format!("Türkçe #{i}"),
+                }
+            })
+            .collect();
+        shifted_target.push(SubtitleCue {
+            start_sec: 2.0,
+            end_sec: 4.0,
+            text: "[dramatic music]".into(),
+        });
+
+        let started = Instant::now();
+        let res_const = compute_anchor_alignment(&full_ref, &shifted_target)
+            .expect("constant offset alignment must succeed");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "anchor sync must run in milliseconds"
+        );
+        assert!((res_const.affine_a - 1.0).abs() < 0.002);
+        assert!(
+            (res_const.offset_b - (-11.6)).abs() < 0.15,
+            "expected offset ~-11.6s, got {}",
+            res_const.offset_b
+        );
+        assert!(res_const.matched_ratio >= 0.85);
+        assert!(res_const.peak_snr >= 4.0);
+        assert!(res_const.confidence_pct >= 80);
+        assert_eq!(res_const.suggested_fps_note, None);
+
+        // Case 2: PAL (25fps) target on NTSC (23.976fps) video using ONLY dual-window reference cues!
+        let dual_window_ref: Vec<SubtitleCue> = full_ref
+            .iter()
+            .filter(|c| (120.0..=300.0).contains(&c.start_sec) || (1600.0..=1780.0).contains(&c.start_sec))
+            .cloned()
+            .collect();
+        assert!(dual_window_ref.len() >= 30);
+
+        let true_a = 25.0 / 23.976; // t_ref = true_a * t_tgt + true_b
+        let true_b = 4.25;
+        let pal_target: Vec<SubtitleCue> = full_ref
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let t_tgt = (c.start_sec - true_b) / true_a;
+                let e_tgt = (c.end_sec - true_b) / true_a;
+                SubtitleCue {
+                    start_sec: t_tgt.max(0.1),
+                    end_sec: e_tgt.max(t_tgt + 0.8),
+                    text: format!("PAL TR #{i}"),
+                }
+            })
+            .collect();
+
+        let res_pal = compute_anchor_alignment(&dual_window_ref, &pal_target)
+            .expect("dual-window PAL->NTSC alignment must succeed");
+        assert!(
+            (res_pal.affine_a - true_a).abs() < 0.002,
+            "expected a ~ {true_a:.5}, got {}",
+            res_pal.affine_a
+        );
+        assert!(
+            (res_pal.offset_b - true_b).abs() < 0.25,
+            "expected b ~ {true_b:.2}, got {}",
+            res_pal.offset_b
+        );
+        assert_eq!(
+            res_pal.suggested_fps_note.as_deref(),
+            Some("25 → 23.976 fps")
+        );
+
+        // Case 3: Completely unrelated sparse/random episode must be rejected (None)!
+        let unrelated: Vec<SubtitleCue> = (0..25usize)
+            .map(|i| {
+                let ts = 5000.0 + (i * i) as f64 * 17.3;
+                SubtitleCue {
+                    start_sec: ts,
+                    end_sec: ts + 1.5,
+                    text: format!("Other show #{i}"),
+                }
+            })
+            .collect();
+        assert!(compute_anchor_alignment(&dual_window_ref, &unrelated).is_none());
+    }
+
+    #[test]
+    fn sub_prefs_store_atomic_persistence_lru_eviction_and_manual_vtt_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-sub-prefs-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let prefs_path = dir.join("sub_prefs.json");
+
+        let mut store = SubPrefsStore::default();
+        for i in 0..520i64 {
+            store.upsert(
+                format!("tt1234567:S01E{i:03}"),
+                SubEpisodePref {
+                    sub_fingerprint: format!("fp-{i}"),
+                    sub_delay: 1.25,
+                    affine_a: 1.0,
+                    affine_b: 0.0,
+                    manual_vtt_path: if i == 519 {
+                        Some("C:\\subs\\ep519.vtt".into())
+                    } else {
+                        None
+                    },
+                    manual_label: if i == 519 {
+                        Some("Yerel · ep519.srt".into())
+                    } else {
+                        None
+                    },
+                    updated_at: 1_700_000_000 + i,
+                },
+            );
+        }
+
+        // Bounded 500 entries with LRU eviction of oldest updated_at (0..20 evicted!)
+        assert_eq!(store.len(), SUB_PREFS_MAX_ENTRIES);
+        assert!(store.get("tt1234567:S01E000").is_none());
+        assert!(store.get("tt1234567:S01E019").is_none());
+        assert!(store.get("tt1234567:S01E020").is_some());
+        assert!(store.get("tt1234567:S01E519").is_some());
+
+        store.save_to(&prefs_path).expect("atomic save sub_prefs.json");
+        let mut loaded = SubPrefsStore::load_from(&prefs_path);
+        assert_eq!(loaded.len(), 500);
+        assert_eq!(
+            loaded
+                .get("tt1234567:S01E519")
+                .and_then(|p| p.manual_label.as_deref()),
+            Some("Yerel · ep519.srt")
+        );
+
+        assert!(loaded.clear_manual("tt1234567:S01E519"));
+        assert!(!loaded.clear_manual("tt1234567:S01E519"));
+        assert_eq!(
+            loaded
+                .get("tt1234567:S01E519")
+                .and_then(|p| p.manual_vtt_path.as_deref()),
+            None
+        );
+
+        // Persistent manual VTT atomic write (including repeated overwrites via MoveFileExW)
+        let manual_dir = dir.join("manual-subs");
+        let p1 = save_manual_subtitle_vtt_in_dir(&manual_dir, "tt1234567:S01E519", "WEBVTT\n\nv1\n")
+            .unwrap();
+        let p2 = save_manual_subtitle_vtt_in_dir(&manual_dir, "tt1234567:S01E519", "WEBVTT\n\nv2\n")
+            .unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(fs::read_to_string(&p2).unwrap(), "WEBVTT\n\nv2\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

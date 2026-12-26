@@ -2750,11 +2750,14 @@ fn dead_addon_circuit_breaker_and_progressive_fast_stream_emission() {
             version: "1.0.0".to_string(),
             description: String::new(),
             transport_url: format!("http://127.0.0.1:{port}/manifest.json"),
+            logo: None,
             resources: vec!["stream".to_string()],
             types: vec!["movie".to_string()],
             catalogs: vec![],
             enabled: true,
             official: false,
+            configurable: false,
+            configuration_required: false,
         };
 
         let fast_addon = mk_addon("org.qa.torrentio.rd", "Torrentio RD", fast_port);
@@ -3189,11 +3192,14 @@ fn no_debrid_mode_config_detection_ranking_and_addon_skip_integration() {
         version: "1.0.0".to_string(),
         description: String::new(),
         transport_url: url.to_string(),
+        logo: None,
         resources: resources.iter().map(|s| (*s).to_string()).collect(),
         types: vec!["movie".to_string(), "series".to_string()],
         catalogs: vec![],
         official: false,
         enabled: true,
+        configurable: false,
+        configuration_required: false,
     };
 
     for debrid_addon in [
@@ -4441,6 +4447,7 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
             batch_size: 35,
             context_window: 3,
             tone: AiSubtitleTone::NaturalCinema,
+            ..Default::default()
         };
         let err = resolve_active_backend(&bad_ollama, &http)
             .await
@@ -4570,6 +4577,7 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
             batch_size: 20,
             context_window: 3,
             tone: AiSubtitleTone::NaturalCinema,
+            ..Default::default()
         };
         let media_ctx = MediaSubtitleContext {
             title: "Fallout".to_string(),
@@ -4903,12 +4911,13 @@ fn performance_invariants_lru_cache_pooled_http_zero_wakeup_mpv_tuning_and_disk_
 
     // 4. Runtime MPV stream tuning options in player/mpv_ffi.rs
     let opts = player::mpv_ffi::MPV_STREAM_TUNING_OPTIONS;
-    assert_eq!(opts.len(), 10, "Expected 10 MPV_STREAM_TUNING_OPTIONS entries");
+    assert_eq!(opts.len(), 11, "Expected 11 MPV_STREAM_TUNING_OPTIONS entries");
     for expected_key in [
         "demuxer-thread",
         "demuxer-readahead-secs",
         "demuxer-lavf-probesize",
         "demuxer-lavf-analyzeduration",
+        "hwdec-codecs",
         "hr-seek",
         "hr-seek-framedrop",
         "cache-pause-initial",
@@ -5456,12 +5465,15 @@ fn v020_calendar_taste_watch_stats_and_person_invariants() {
         stremio_poster_shape: None,
         stremio_no_notif: false,
         synced_from_stremio: false,
+        watched_episodes: std::collections::HashSet::new(),
     };
 
     let mut tracked_entry = make_lib_entry("tt12637874", "series", "Fallout".to_string());
     tracked_entry.status = Some(WatchStatus::Watching);
     tracked_entry.last_season = Some(2);
     tracked_entry.last_episode_num = Some(1);
+    tracked_entry.resume_position_sec = 2900.0;
+    tracked_entry.duration_sec = 3000.0;
 
     let mut cache_map = HashMap::new();
     cache_map.insert("tt12637874".to_string(), cached_sched);
@@ -5719,7 +5731,7 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     use serde_json::json;
 
     // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
-    assert_eq!(APP_VERSION, "0.4.0");
+    assert_eq!(APP_VERSION, "0.5.0");
     assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
 
     let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
@@ -5907,7 +5919,7 @@ fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
 
     let settings_rs = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
         .expect("read addons_settings.rs");
-    for token in ["Güncellemeleri Kontrol Et", "open_libmpv_download_page", "refresh_libmpv_status"] {
+    for token in ["Güncellemeleri Denetle", "open_libmpv_download_page", "refresh_libmpv_status"] {
         assert!(
             settings_rs.contains(token),
             "src/ui/addons_settings.rs missing '{token}'"
@@ -6301,7 +6313,7 @@ fn v030_first_frame_ready_adaptive_failover_and_mpv_tuning() {
         .any(|&(k, v)| k == "cache-pause-wait" && v == "0.5"));
     assert!(MPV_STREAM_TUNING_OPTIONS
         .iter()
-        .any(|&(k, v)| k == "demuxer-lavf-analyzeduration" && v == "2"));
+        .any(|&(k, v)| k == "demuxer-lavf-analyzeduration" && v == "1.5"));
     assert!(MPV_STREAM_TUNING_OPTIONS
         .iter()
         .all(|&(k, _)| k != "demuxer-lavf-o-add"));
@@ -6395,11 +6407,14 @@ fn v030_imdb_suggestion_parser_heroku_exclusion_and_circuit_breaker() {
         version: "1.0.0".into(),
         description: String::new(),
         transport_url: "https://stremio-kickass.herokuapp.com/manifest.json".into(),
+        logo: None,
         types: vec!["movie".into(), "series".into()],
         resources: vec!["stream".into()],
         catalogs: vec![],
         enabled: true,
         official: false,
+        configurable: false,
+        configuration_required: false,
     };
     let torrentio_addon = InstalledAddon {
         id: "com.stremio.torrentio.addon".into(),
@@ -6407,11 +6422,14 @@ fn v030_imdb_suggestion_parser_heroku_exclusion_and_circuit_breaker() {
         version: "0.0.15".into(),
         description: String::new(),
         transport_url: "https://torrentio.strem.fun/manifest.json".into(),
+        logo: None,
         types: vec!["movie".into(), "series".into()],
         resources: vec!["stream".into()],
         catalogs: vec![],
         enabled: true,
         official: false,
+        configurable: false,
+        configuration_required: false,
     };
     assert!(
         stream_addon_priority_tier_with_options(&heroku_addon, 0, false) >= 2,
@@ -6564,7 +6582,7 @@ fn v030_zero_cmd_free_ai_and_optional_apikey_invariants() {
         "pub fn ai_active_engine_summary_tr(&self) -> String",
         "Google Translate (İndirmesiz · Hazır)",
         "test_ai_connection_with_preset",
-        "translate_cues_with_ai_progressive_with_priority",
+        "translate_cues_with_resolved_backend",
         "resolve_active_backend_with_preset",
     ] {
         assert!(
@@ -7202,8 +7220,8 @@ fn v032_turbo_ai_subtitle_engine_invariants() {
     let app_raw = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
     let app_prod = app_raw.split("#[cfg(test)]").next().unwrap_or(&app_raw);
     assert!(
-        app_prod.contains("translate_cues_with_ai_progressive_with_priority"),
-        "src/app.rs must call translate_cues_with_ai_progressive_with_priority"
+        app_prod.contains("translate_cues_with_resolved_backend"),
+        "src/app.rs must call translate_cues_with_resolved_backend"
     );
     assert!(
         app_prod.contains("self.mpv_state.time_pos > 1.0"),
@@ -7238,23 +7256,23 @@ fn v040_version_sync_and_security_hygiene_invariants() {
     let root = manifest_dir();
 
     // 1. Version sync across Cargo.toml, src/main.rs, and src/core/updater.rs
-    assert_eq!(APP_VERSION, "0.4.0");
+    assert_eq!(APP_VERSION, "0.5.0");
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(
-        cargo_toml.contains("version = \"0.4.0\""),
-        "Cargo.toml must declare version = \"0.4.0\""
+        cargo_toml.contains("version = \"0.5.0\""),
+        "Cargo.toml must declare version = \"0.5.0\""
     );
     let main_rs = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
     assert!(
-        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.4.0\"))"),
-        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.4.0"
+        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.5.0\"))"),
+        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.5.0"
     );
     let updater_rs =
         fs::read_to_string(root.join("src/core/updater.rs")).expect("read src/core/updater.rs");
     assert!(
-        updater_rs.contains("assert_eq!(APP_VERSION, \"0.4.0\")")
-            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.4.0\")"),
-        "src/core/updater.rs must sync version assertions to 0.4.0"
+        updater_rs.contains("assert_eq!(APP_VERSION, \"0.5.0\")")
+            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.5.0\")"),
+        "src/core/updater.rs must sync version assertions to 0.5.0"
     );
 
     // 2. Security & Hygiene across ALL src/**/*.rs:
@@ -7768,4 +7786,732 @@ fn v040_freshness_performance_virtualization_and_settings_invariants() {
             "src/ui/addons_settings.rs missing v0.4.0 playback setting token '{token}'"
         );
     }
+}
+
+#[test]
+fn v050_manual_subtitles_sync_innovations_and_ai_glossary_invariants() {
+    use core::ai_subtitles::{clean_sdh_text, extract_proper_noun_glossary};
+    use core::subtitles::{
+        compute_anchor_alignment, compute_two_point_affine, cues_to_srt, cues_to_vtt,
+        parse_subtitle_cues, repair_turkish_mojibake, rescale_cues_fps,
+        validate_and_convert_subtitle_bytes_manual, SubEpisodePref, SubPrefsStore, SubtitleCue,
+        SUB_PREFS_MAX_ENTRIES,
+    };
+
+    // 1. Manual subtitle import accepts < 15 cues with soft `looks_forced = true`
+    let short_srt =
+        "1\n00:00:01,000 --> 00:00:03,200\nManuel altyazı satırı.\n\n2\n00:00:04,000 --> 00:00:06,500\nİkinci satır.\n";
+    let (vtt, cues, count, span, forced) =
+        validate_and_convert_subtitle_bytes_manual(short_srt.as_bytes(), None)
+            .expect("manual import must accept < 15 cues");
+    assert_eq!(count, 2);
+    assert_eq!(cues.len(), 2);
+    assert!(forced, "2-cue manual file must flag looks_forced = true");
+    assert!(span >= 5.0);
+    assert!(vtt.starts_with("WEBVTT"));
+
+    // 2. MicroDVD `{start}{end}`, SubViewer `HH:MM:SS.cc,HH:MM:SS.cc`, and hardened ASS vector drawing skip
+    let microdvd =
+        "{1}{1}25.000\r\n{25}{75}{y:i}Merhaba dünya!|{f:Arial}İkinci satır.\r\n{100}{150}Üçüncü satır.\r\n";
+    let (_, md_cues, md_count, _, _) =
+        validate_and_convert_subtitle_bytes_manual(microdvd.as_bytes(), None)
+            .expect("MicroDVD manual import");
+    assert_eq!(md_count, 2);
+    assert!((md_cues[0].start_sec - 1.0).abs() < 0.05);
+    assert!((md_cues[0].end_sec - 3.0).abs() < 0.05);
+    assert_eq!(md_cues[0].text, "Merhaba dünya!\nİkinci satır.");
+
+    let subviewer = "[INFORMATION]\n[TITLE]Test\n[SUBTITLE]\n00:00:02.50,00:00:05.00\nİlk satır[br]Alt satır\n\n00:00:06.00,00:00:08.50\nSonraki cümle\n";
+    let (_, sv_cues, sv_count, _, _) =
+        validate_and_convert_subtitle_bytes_manual(subviewer.as_bytes(), None)
+            .expect("SubViewer manual import");
+    assert_eq!(sv_count, 2);
+    assert!((sv_cues[0].start_sec - 2.5).abs() < 0.05);
+    assert_eq!(sv_cues[0].text, "İlk satır\nAlt satır");
+
+    let ass = "[Script Info]\nTitle: Hardened\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100{\\p0}\nDialogue: 0,0:00:04.00,0:00:06.50,Default,,0,0,0,,{\\i1}Gerçek diyalog{\\i0}\n";
+    let ass_cues = parse_subtitle_cues(ass);
+    assert_eq!(ass_cues.len(), 1, "ASS vector drawing cue must be discarded");
+    assert!(ass_cues[0].text.contains("Gerçek diyalog"));
+
+    // 3. CP1254-as-CP1252 (`ý/þ/ð`) mojibake repair + Icelandic/Czech guard
+    let cp1254_broken = "Güneþ doðacak, hazýr mýsýn? Ýstanbul'da Þehir ve Ð.";
+    assert_eq!(
+        repair_turkish_mojibake(cp1254_broken),
+        "Güneş doğacak, hazır mısın? İstanbul'da Şehir ve Ğ."
+    );
+    let icelandic = "Það er mjög gott veður í dag, ég fer heim á morgun.";
+    assert_eq!(repair_turkish_mojibake(icelandic), icelandic);
+
+    // 4. `cues_to_vtt` sanitization & `cues_to_srt` export
+    let dirty_cues = vec![
+        SubtitleCue {
+            start_sec: 1.25,
+            end_sec: 3.75,
+            text: "Satır bir\n\n00:00:02.000 --> 00:00:03.000\nSatır iki".to_string(),
+        },
+        SubtitleCue {
+            start_sec: 5.0,
+            end_sec: 7.5,
+            text: "Temiz satır".to_string(),
+        },
+    ];
+    let exported_vtt = cues_to_vtt(&dirty_cues);
+    assert!(exported_vtt.starts_with("WEBVTT\n\n"));
+    let reparsed_vtt = parse_subtitle_cues(&exported_vtt);
+    assert_eq!(
+        reparsed_vtt.len(),
+        2,
+        "cues_to_vtt sanitization must prevent embedded blank lines / arrows from splitting cues"
+    );
+
+    let exported_srt = cues_to_srt(&dirty_cues);
+    assert!(exported_srt.contains("1\n00:00:01,250 --> 00:00:03,750\n"));
+    assert!(exported_srt.contains("2\n00:00:05,000 --> 00:00:07,500\nTemiz satır"));
+
+    // 5. `SubPrefsStore` persistence, clamping, manual clear & 500-entry LRU cap
+    assert_eq!(SUB_PREFS_MAX_ENTRIES, 500);
+    let tmp_prefs = std::env::temp_dir().join(format!(
+        "aether-qa-sub-prefs-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let mut prefs = SubPrefsStore::default();
+    prefs.upsert(
+        "tt12637874:1:1",
+        SubEpisodePref {
+            sub_fingerprint: "fp-fallout-s1e1".to_string(),
+            sub_delay: 9999.0, // clamped to +/- 600s
+            affine_a: 2.5,     // clamped to 0.85..=1.18
+            affine_b: -1.25,
+            manual_vtt_path: Some("fallout_manual.vtt".to_string()),
+            manual_label: Some("Fallout.S01E01.TR.srt".to_string()),
+            updated_at: 1_700_000_001,
+        },
+    );
+    prefs.save_to(&tmp_prefs).expect("save SubPrefsStore");
+    let mut loaded_prefs = SubPrefsStore::load_from(&tmp_prefs);
+    let p = loaded_prefs
+        .get("tt12637874:1:1")
+        .expect("loaded episode pref");
+    assert!((p.sub_delay - 600.0).abs() < 1e-6);
+    assert!((p.affine_a - 1.18).abs() < 1e-6);
+    assert!(loaded_prefs.clear_manual("tt12637874:1:1"));
+    assert!(loaded_prefs.get("tt12637874:1:1").unwrap().manual_vtt_path.is_none());
+    let _ = fs::remove_file(&tmp_prefs);
+
+    // 6. FPS rescale, 2-point affine sync & embedded-to-online anchor alignment
+    let pal_cues = vec![SubtitleCue {
+        start_sec: 100.0,
+        end_sec: 104.0,
+        text: "PAL cue".to_string(),
+    }];
+    let ntsc_cues = rescale_cues_fps(&pal_cues, 25.0, 23.976);
+    assert!((ntsc_cues[0].start_sec - (100.0 * 25.0 / 23.976)).abs() < 0.01);
+
+    let (a, b) = compute_two_point_affine(100.0, 102.0, 1100.0, 1144.71)
+        .expect("valid 2-point affine sync");
+    assert!((a - 1.04271).abs() < 0.001);
+    assert!((a * 100.0 + b - 102.0).abs() < 0.01);
+    assert!(
+        compute_two_point_affine(100.0, 100.0, 120.0, 120.0).is_err(),
+        "< 60s separation must be rejected"
+    );
+    assert!(
+        compute_two_point_affine(100.0, 100.0, 200.0, 400.0).is_err(),
+        "extreme drift ratio outside 0.85..=1.18 must be rejected"
+    );
+
+    let ref_cues: Vec<SubtitleCue> = (0..30)
+        .map(|i| {
+            let t = 15.0 + (i as f64) * 12.0 + ((i % 3) as f64) * 1.7;
+            SubtitleCue {
+                start_sec: t,
+                end_sec: t + 2.5,
+                text: format!("Reference dialogue line {i}"),
+            }
+        })
+        .collect();
+    // Target cues shifted by -3.4s relative to reference (so aligning target->ref yields +3.4s)
+    let tgt_cues: Vec<SubtitleCue> = ref_cues
+        .iter()
+        .map(|c| SubtitleCue {
+            start_sec: c.start_sec - 3.4,
+            end_sec: c.end_sec - 3.4,
+            text: format!("Türkçe satır {}", c.start_sec as i32),
+        })
+        .collect();
+    let anchor = compute_anchor_alignment(&ref_cues, &tgt_cues)
+        .expect("anchor alignment must succeed on shifted cues");
+    assert!((anchor.affine_a - 1.0).abs() < 0.01);
+    assert!((anchor.offset_b - 3.4).abs() < 0.25);
+    assert!(anchor.matched_ratio >= 0.8);
+
+    // 7. AI Subtitle proper-noun glossary extraction & SDH cleaner
+    let glossary_cues: Vec<SubtitleCue> = [
+        "We must reach Arrakis before dawn.",
+        "The spice on Arrakis controls everything.",
+        "Tell Harkonnen that Arrakis belongs to the Fremen.",
+        "The Fremen never forget Harkonnen.",
+        "Our Fremen scouts spotted Harkonnen ships.",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| SubtitleCue {
+        start_sec: i as f64 * 4.0,
+        end_sec: i as f64 * 4.0 + 3.0,
+        text: (*t).to_string(),
+    })
+    .collect();
+    let glossary = extract_proper_noun_glossary(
+        &glossary_cues,
+        Some("Dune: Part Two"),
+        &["Timothée Chalamet".to_string(), "Zendaya".to_string()],
+    );
+    assert!(glossary.len() <= 18);
+    assert!(
+        glossary.iter().any(|g| g == "Arrakis"),
+        "recurring proper noun Arrakis must appear in glossary: {glossary:?}"
+    );
+    assert!(
+        glossary.iter().any(|g| g == "Fremen"),
+        "recurring proper noun Fremen must appear in glossary: {glossary:?}"
+    );
+
+    assert_eq!(
+        clean_sdh_text("[door slams]\nJOHN: (whispering) Hold the line!\n\u{266A} dramatic music \u{266A}"),
+        "Hold the line!"
+    );
+    assert_eq!(
+        clean_sdh_text("- LUCY: <i>We made it.</i>"),
+        "- <i>We made it.</i>"
+    );
+
+    // 8. Win32 native file picker & GPUI drag-and-drop wiring invariants
+    let root = manifest_dir();
+    let vh_src = fs::read_to_string(root.join("src/player/video_host.rs"))
+        .expect("read src/player/video_host.rs");
+    let vh_prod = vh_src.split("#[cfg(test)]").next().unwrap_or(&vh_src);
+    assert!(
+        vh_prod.contains("pub fn open_subtitle_file_dialog_async("),
+        "src/player/video_host.rs must export open_subtitle_file_dialog_async"
+    );
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    assert!(
+        app_prod.contains("open_subtitle_file_dialog_async("),
+        "src/app.rs must invoke open_subtitle_file_dialog_async"
+    );
+    assert!(
+        app_prod.contains(".on_drop::<ExternalPaths>("),
+        "src/app.rs must wire GPUI .on_drop::<ExternalPaths> for subtitle drag-and-drop"
+    );
+}
+
+#[test]
+fn v050_player_perf_pip_sleep_timer_and_bugfix_invariants() {
+    use api::stremio::{normalize_manifest_url, RawAddonStream};
+    use chrono::NaiveDate;
+    use core::calendar::is_calendar_episode_watched;
+    use core::config::{PreferredLang, StreamProfile};
+    use core::library::{episode_key, LibraryStore, WatchHistoryEntry, WatchStatus};
+    use core::stream_ranker::{rank_streams_with_context, RankContext};
+    use core::subtitles::{decode_subtitle_bytes, parse_subtitle_cues};
+    use player::mpv_ffi::{MPV_STREAM_LAVF_O_BASE, MPV_STREAM_LAVF_O_REMOTE_HTTP};
+    use player::server::merge_tracker_urls;
+
+    let root = manifest_dir();
+
+    // 1. Player perf & libmpv reliability invariants
+    assert!(MPV_STREAM_LAVF_O_BASE.contains("reconnect_on_network_error=1"));
+    assert!(MPV_STREAM_LAVF_O_REMOTE_HTTP.contains("reconnect_on_network_error=1"));
+
+    let mpv_src =
+        fs::read_to_string(root.join("src/player/mpv_ffi.rs")).expect("read src/player/mpv_ffi.rs");
+    let mpv_prod = mpv_src.split("#[cfg(test)]").next().unwrap_or(&mpv_src);
+    for token in [
+        "(\"demuxer-lavf-probesize\", \"2000000\")",
+        "(\"demuxer-lavf-analyzeduration\", \"1.5\")",
+        "(\"hwdec-codecs\", \"all\")",
+        "reconnect_on_network_error=1",
+        "pub fn seek_absolute_keyframes(",
+        "pub fn set_muted(",
+        "pub fn set_video_aspect_override(",
+        "wait_event_raw(-1.0)",
+        "struct PlaylistEntryTracker",
+    ] {
+        assert!(
+            mpv_prod.contains(token),
+            "src/player/mpv_ffi.rs missing v0.5.0 perf/reliability token '{token}'"
+        );
+    }
+
+    // 2. Picture-in-Picture (PiP), Sleep Timer & "What Did They Say?" invariants
+    let vh_src = fs::read_to_string(root.join("src/player/video_host.rs"))
+        .expect("read src/player/video_host.rs");
+    let vh_prod = vh_src.split("#[cfg(test)]").next().unwrap_or(&vh_src);
+    for token in [
+        "pub fn enter_pip_mode(",
+        "pub fn exit_pip_mode(",
+        "pub fn begin_pip_window_drag(",
+    ] {
+        assert!(
+            vh_prod.contains(token),
+            "src/player/video_host.rs missing PiP Win32 helper '{token}'"
+        );
+    }
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    for token in [
+        "pub enum SleepTimerMode",
+        "SleepTimerMode::EndOfEpisode",
+        "pub fn what_did_they_say(",
+        "enter_pip_mode(",
+        "exit_pip_mode(",
+        "begin_pip_window_drag(",
+    ] {
+        assert!(
+            app_prod.contains(token),
+            "src/app.rs missing v0.5.0 cinema feature token '{token}'"
+        );
+    }
+
+    // 3. UTF-8 non-ASCII safety across stremio.rs, subtitles.rs, stream_ranker.rs & server.rs
+    let _ = normalize_manifest_url("şğüçöıİ://example.com/manifest.json");
+    let _ = normalize_manifest_url("çöşğüıİ");
+
+    let non_ascii_sub = "1\n00:00:01,000 --> 00:00:03,000\nŞöhretli öğrenci çağdaş İstanbul'da.\n";
+    let decoded = decode_subtitle_bytes(non_ascii_sub.as_bytes());
+    let parsed_cues = parse_subtitle_cues(&decoded);
+    assert_eq!(parsed_cues.len(), 1);
+
+    let turkish_url_stream = RawAddonStream {
+        addon_id: "qa.utf8".into(),
+        addon_name: "UTF8 Test".into(),
+        name: "1080p".into(),
+        title: "Şöhret.1080p.WEB-DL".into(),
+        description: String::new(),
+        url: Some("Şöhreğ://stream.example/film.mkv".into()),
+        external_url: None,
+        info_hash: None,
+        file_idx: None,
+        sources: Vec::new(),
+        filename: None,
+        binge_group: None,
+        video_size: None,
+        request_headers: std::collections::BTreeMap::new(),
+        is_external_hint: false,
+    };
+    let _ = rank_streams_with_context(
+        &[turkish_url_stream],
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        false,
+        &RankContext::default(),
+    );
+
+    let bad_trackers = vec![
+        "ağaçları://example.com".to_string(),
+        "şğü".to_string(),
+        "TRACKER:udp://tracker.opentrackr.org:1337/announce".to_string(),
+    ];
+    let merged_trackers = merge_tracker_urls(Some(&bad_trackers));
+    assert!(
+        merged_trackers
+            .iter()
+            .any(|t| t == "udp://tracker.opentrackr.org:1337/announce"),
+        "merge_tracker_urls must safely ignore non-ASCII prefixes while normalizing valid trackers"
+    );
+
+    // 4. Watchlist remove clears `Planned` cleanly when no other user metadata exists
+    let mut store = LibraryStore::default();
+    let added = store
+        .set_in_stremio_library(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            Some("2024".into()),
+            Some("8.5".into()),
+            true,
+        )
+        .expect("adding to library must create entry");
+    assert_eq!(added.status, Some(WatchStatus::Planned));
+    assert!(store.get("tt15239678").is_some_and(|e| e.in_stremio_library));
+
+    let after_remove = store.set_in_stremio_library(
+        "tt15239678",
+        "movie",
+        "Dune: Part Two",
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    assert!(
+        after_remove
+            .as_ref()
+            .is_some_and(|e| !e.in_stremio_library && e.status.is_none())
+            && store.get("tt15239678").is_none(),
+        "removing a Planned-only item from watchlist must clear Planned and remove empty record"
+    );
+
+    // 5. Backup merge preserves newer episode & resume position, unions watched_episodes & merges history
+    let mut local_store = LibraryStore::default();
+    local_store.update_playback_progress(
+        "tt11280740",
+        "series",
+        "Severance",
+        None,
+        None,
+        Some(1),
+        Some(4),
+        900.0,
+        3000.0,
+    );
+    local_store.toggle_episode_watched("tt11280740", "series", "Severance", None, 1, 1);
+
+    let mut incoming_backup = LibraryStore::default();
+    incoming_backup.update_playback_progress(
+        "tt11280740",
+        "series",
+        "Severance",
+        None,
+        None,
+        Some(1),
+        Some(2),
+        2400.0,
+        3000.0,
+    );
+    incoming_backup.toggle_episode_watched("tt11280740", "series", "Severance", None, 1, 2);
+    incoming_backup.record_watch_history_entry(WatchHistoryEntry {
+        id: "tt11280740".into(),
+        media_type: "series".into(),
+        title: "Severance".into(),
+        poster: None,
+        season: Some(1),
+        episode: Some(2),
+        episode_title: Some("Half Loop".into()),
+        position_sec: 2400.0,
+        duration_sec: 3000.0,
+        watched_at: chrono::Utc::now(),
+    });
+
+    local_store.merge_from_backup(incoming_backup);
+    let sev = local_store.get("tt11280740").expect("merged series entry");
+    assert_eq!(sev.last_season, Some(1));
+    assert_eq!(
+        sev.last_episode_num,
+        Some(4),
+        "older backup episode must NOT overwrite newer local episode progress"
+    );
+    assert!((sev.resume_position_sec - 900.0).abs() < 1.0);
+    assert!(sev.watched_episodes.contains(&episode_key(1, 1)));
+    assert!(sev.watched_episodes.contains(&episode_key(1, 2)));
+    assert!(
+        !local_store.watch_history.is_empty(),
+        "backup merge must preserve watch_history entries"
+    );
+
+    // 6. Calendar 3-second accidental play MUST NOT be marked watched
+    let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+    let yesterday = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+    let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+
+    let mut cal_store = LibraryStore::default();
+    cal_store.update_playback_progress(
+        "tt12637874",
+        "series",
+        "Fallout",
+        None,
+        None,
+        Some(2),
+        Some(4),
+        3.0,
+        3000.0,
+    );
+    let entry = cal_store.get("tt12637874").unwrap();
+    assert!(
+        !is_calendar_episode_watched(entry, 2, 4, today, today),
+        "3-second accidental play must NEVER be treated as watched in Calendar"
+    );
+    assert!(
+        is_calendar_episode_watched(entry, 2, 3, yesterday, today),
+        "strictly earlier episode should remain watched via legacy watermark fallback"
+    );
+    cal_store.toggle_episode_watched("tt12637874", "series", "Fallout", None, 2, 4);
+    let entry_explicit = cal_store.get("tt12637874").unwrap();
+    assert!(is_calendar_episode_watched(entry_explicit, 2, 4, today, today));
+    assert!(
+        !is_calendar_episode_watched(entry_explicit, 2, 4, tomorrow, today),
+        "unaired future episode must never appear watched"
+    );
+}
+
+#[test]
+fn v050_addons_hub_and_github_auto_updater_invariants() {
+    use api::stremio::{
+        curated_featured_addons, AddonCatalogCategory, AddonCatalogTab, InstalledAddon,
+        StremioSession,
+    };
+    use core::local_ai::extract_zip_entry_bytes;
+    use core::updater::{
+        apply_staged_update_and_spawn, can_self_update_in_place, parse_sha256sums, sha256_hex,
+        verify_windows_gui_pe, Sha256, StagedUpdate,
+    };
+
+    // 1. Addons Hub tabs, categories & curated 15 verified / 8 starter pack addons
+    assert_eq!(
+        AddonCatalogTab::ALL,
+        &[
+            AddonCatalogTab::Installed,
+            AddonCatalogTab::Community,
+            AddonCatalogTab::Official,
+        ]
+    );
+    assert_eq!(AddonCatalogCategory::ALL.len(), 8);
+
+    let curated = curated_featured_addons();
+    assert_eq!(
+        curated.len(),
+        15,
+        "curated_featured_addons must expose exactly 15 live-verified addons"
+    );
+    let starter_pack: Vec<_> = curated.iter().filter(|a| a.starter_pack).collect();
+    assert_eq!(
+        starter_pack.len(),
+        8,
+        "curated starter pack must contain exactly 8 zero-config addons"
+    );
+    for entry in &starter_pack {
+        assert!(
+            !entry.configuration_required,
+            "starter pack addon '{}' must not require manual configuration",
+            entry.name
+        );
+    }
+    assert!(curated
+        .iter()
+        .any(|a| a.matches_category(AddonCatalogCategory::Streams)));
+    assert!(curated
+        .iter()
+        .any(|a| a.matches_category(AddonCatalogCategory::Subtitles)));
+    assert!(curated.iter().any(|a| a.matches_query("altyazı")));
+
+    // 2. `StremioSession::merge_synced_addons` preserves local enabled state
+    let mut session = StremioSession::default();
+    session.addons = vec![InstalledAddon {
+        id: "com.stremio.torrentio.addon".into(),
+        name: "Torrentio".into(),
+        version: "0.0.14".into(),
+        description: String::new(),
+        transport_url: "https://torrentio.strem.fun/manifest.json".into(),
+        logo: None,
+        resources: vec!["stream".into()],
+        types: vec!["movie".into(), "series".into()],
+        catalogs: vec![],
+        enabled: false, // user explicitly disabled locally
+        official: false,
+        configurable: true,
+        configuration_required: false,
+    }];
+    session.merge_synced_addons(vec![InstalledAddon {
+        id: "com.stremio.torrentio.addon".into(),
+        name: "Torrentio".into(),
+        version: "0.0.15".into(),
+        description: "Updated".into(),
+        transport_url: "https://torrentio.strem.fun/manifest.json".into(),
+        logo: Some("https://torrentio.strem.fun/images/logo_v1.png".into()),
+        resources: vec!["stream".into()],
+        types: vec!["movie".into(), "series".into()],
+        catalogs: vec![],
+        enabled: true,
+        official: false,
+        configurable: true,
+        configuration_required: false,
+    }]);
+    assert_eq!(session.addons.len(), 1);
+    assert!(
+        !session.addons[0].enabled,
+        "merge_synced_addons must preserve user's local disabled state"
+    );
+    assert_eq!(session.addons[0].version, "0.0.15");
+
+    // 3. Pure-Rust SHA-256 NIST FIPS 180-4 test vectors
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let mut streaming_hasher = Sha256::new();
+    streaming_hasher.update(b"abcdbcdecdefdefgefghfghighij");
+    streaming_hasher.update(b"hijkijkljklmklmnlmnomnopnopq");
+    assert_eq!(
+        streaming_hasher.finalize_hex(),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // 4. `parse_sha256sums` GNU format parsing & validation
+    let zip_h = "a".repeat(64);
+    let exe_h = "b".repeat(64);
+    let sums_txt = format!(
+        "# comment\n{zip_h}  AetherPlayer-v0.5.0-windows-x64.zip\n{exe_h} *./aether-gpui.exe\ndeadbeef  invalid.bin\n"
+    );
+    let sums = parse_sha256sums(&sums_txt);
+    assert_eq!(sums.len(), 2);
+    assert_eq!(
+        sums.get("AetherPlayer-v0.5.0-windows-x64.zip").map(String::as_str),
+        Some(zip_h.as_str())
+    );
+    assert_eq!(
+        sums.get("aether-gpui.exe").map(String::as_str),
+        Some(exe_h.as_str())
+    );
+
+    // 5. `verify_windows_gui_pe` accepts x64 PE32+ GUI (Subsystem == 2) and rejects CUI (Subsystem == 3)
+    let make_synthetic_pe = |subsystem: u16| -> Vec<u8> {
+        let mut buf = vec![0u8; 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        let e_lfanew: u32 = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let pe = e_lfanew as usize;
+        buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe + 4;
+        buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        buf[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    };
+    let valid_gui_pe = make_synthetic_pe(2);
+    assert!(verify_windows_gui_pe(&valid_gui_pe).is_ok());
+    assert!(verify_windows_gui_pe(&make_synthetic_pe(3)).is_err());
+    assert!(verify_windows_gui_pe(b"not a pe binary").is_err());
+
+    // 6. `extract_zip_entry_bytes` pure-Rust ZIP extraction & security guards
+    let crc32_ieee = |data: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    };
+    let build_stored_zip = |name: &str, payload: &[u8]| -> Vec<u8> {
+        let crc = crc32_ieee(payload);
+        let len = payload.len() as u32;
+        let name_b = name.as_bytes();
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(payload);
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_b);
+        let cd_size = (out.len() as u32) - cd_offset;
+        // EOCD
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    };
+    let synthetic_zip = build_stored_zip("aether-gpui.exe", &valid_gui_pe);
+    let extracted_pe = extract_zip_entry_bytes(&synthetic_zip, "aether-gpui.exe", 1024 * 1024)
+        .expect("extract_zip_entry_bytes must extract valid stored PE");
+    assert_eq!(extracted_pe, valid_gui_pe);
+    assert!(verify_windows_gui_pe(&extracted_pe).is_ok());
+    assert!(
+        extract_zip_entry_bytes(&synthetic_zip, "../aether-gpui.exe", 1024 * 1024).is_err(),
+        "path traversal target basename must be rejected"
+    );
+    assert!(
+        extract_zip_entry_bytes(&synthetic_zip, "aether-gpui.exe", 16).is_err(),
+        "max_bytes cap must be enforced"
+    );
+
+    // 7. `can_self_update_in_place` + `apply_staged_update_and_spawn` zero-CMD & shell banner wiring
+    let _ = can_self_update_in_place();
+    let missing_staged = StagedUpdate {
+        version: "0.5.0".into(),
+        staged_exe_path: std::env::temp_dir().join("nonexistent-aether-staged.new.exe"),
+        target_exe_path: std::env::temp_dir().join("nonexistent-aether-target.exe"),
+    };
+    assert!(apply_staged_update_and_spawn(&missing_staged).is_err());
+
+    let root = manifest_dir();
+    let updater_src =
+        fs::read_to_string(root.join("src/core/updater.rs")).expect("read src/core/updater.rs");
+    let updater_prod = updater_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&updater_src);
+    assert!(
+        updater_prod.contains("MoveFileExW")
+            && updater_prod.contains("--updated-from=")
+            && !updater_prod.to_ascii_lowercase().contains("cmd.exe"),
+        "src/core/updater.rs must use pure Win32 MoveFileExW atomic swap with zero cmd.exe"
+    );
+
+    let shell_src = fs::read_to_string(root.join("src/ui/shell.rs")).expect("read src/ui/shell.rs");
+    let shell_prod = shell_src.split("#[cfg(test)]").next().unwrap_or(&shell_src);
+    assert!(
+        shell_prod.contains("fn render_update_banner(")
+            && shell_prod.contains("render_update_banner(app, t, cx)"),
+        "src/ui/shell.rs must render the in-app auto-update banner"
+    );
+
+    let settings_src = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read src/ui/addons_settings.rs");
+    let settings_prod = settings_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&settings_src);
+    assert!(
+        settings_prod.contains("Açılışta Otomatik Güncelleme Kontrolü")
+            && settings_prod.contains("Hızlı Başlangıç Paketi"),
+        "src/ui/addons_settings.rs must surface Auto-Update toggle and 1-Click Starter Pack"
+    );
 }

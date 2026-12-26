@@ -4,6 +4,38 @@ All notable changes to **AetherPlayer** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **1:1 Stremio Community & Official Addons Hub + 1-Click Starter Pack (`src/api/stremio.rs`, `src/ui/addons_settings.rs`, `src/app.rs`)**:
+  - **Full Account-Free Addon Directory (`Yüklü | Topluluk | Resmi`)**: Fetches and merges the official and community Stremio addon catalogs (130+ community & official addons) with real addon logos, live 8-category pills (`Tümü`, `Önerilen`, `Akış`, `Katalog`, `Altyazı`, `Filmler`, `Diziler`, `Anime`), Turkish-aware instant search, and direct `Yapılandır` links for configurable addons.
+  - **1-Click `Hızlı Başlangıç Paketi` (8 Verified Free Addons)**: Curates 15 live-verified addons including an 8-addon zero-configuration Starter Pack (Cinemeta, OpenSubtitles v3, Torrentio, Comet, MediaFusion, TMDB, Streaming Catalogs, Anime Kitsu) installable in one click with zero Stremio account required.
+  - **Non-Destructive Cloud Addon Merge (`StremioSession::merge_synced_addons`)**: Preserves local enable/disable toggles and user-installed addons cleanly when syncing with a Stremio account.
+- **1-Click In-App GitHub Auto-Updater (`src/core/updater.rs`, `src/core/local_ai.rs`, `src/ui/shell.rs`, `src/ui/addons_settings.rs`, `src/main.rs`)**:
+  - **Silent Startup Check & Non-Intrusive Update Banner**: Quietly checks GitHub Releases on launch (configurable via `Açılışta Otomatik Güncelleme Kontrolü` in `Ayarlar -> Yedek & Sistem`, dismissible per version) and renders a sleek top update banner (`render_update_banner`) when a newer version is available.
+  - **Cryptographic SHA-256 + Windows GUI PE32+ Verification**: Implements pure-Rust FIPS 180-4 `Sha256`, GNU `SHA256SUMS.txt` verification for both the release `.zip` and extracted `aether-gpui.exe`, pure-Rust ZIP extraction (`extract_zip_entry_bytes` with CRC32 & size caps), strict HTTPS host allowlisting, and `verify_windows_gui_pe` (`AMD64`, `PE32+`, `Subsystem == 2`).
+  - **Zero-Shell Atomic Win32 Swap & Relaunch**: Replaces the executable in place using pure Win32 `MoveFileExW` (`apply_staged_update_and_spawn`) with immediate rollback on error, launches `--updated-from=<version>`, and silently cleans up `aether-gpui.old.exe` on next startup.
+- **Manual Subtitle Import, Live Sync Innovations & Glossary-Locked AI (`src/core/subtitles.rs`, `src/core/ai_subtitles.rs`, `src/player/video_host.rs`, `src/ui/cinema_player.rs`, `src/app.rs`)**:
+  - **Native File Picker & Drag-and-Drop**: Load local `.srt`, `.ass`, `.ssa`, `.vtt`, `.sub` (MicroDVD & SubViewer), `.zip`, or `.gz` subtitle files via `Dosyadan Yükle (.srt/.ass)` (`open_subtitle_file_dialog_async`) or drag-and-drop directly onto the player window (`.on_drop::<ExternalPaths>`), with 1-click `.srt` export (`cues_to_srt`) and hardened VTT export sanitization (`cues_to_vtt`).
+  - **Live Sync Studio & Per-Episode Persistence (`SubPrefsStore`)**: Added 1-click PAL↔NTSC FPS rescaling (`rescale_cues_fps`), 2-point affine drift calibration (`compute_two_point_affine`), pure-Rust `<5ms` embedded-to-online anchor auto-sync (`compute_anchor_alignment`), tap-to-sync cue alignment, CP1254-as-CP1252 (`ý/þ/ð`) Turkish mojibake repair, hardened ASS vector drawing filtering, and 500-entry LRU per-episode sync/manual persistence (`sub_prefs.json`).
+  - **Glossary-Locked Turbo AI Translation & Smart SDH Stripping**: Automatically extracts up to 18 recurring proper nouns (`extract_proper_noun_glossary`) and strips hearing-impaired tags (`clean_sdh_text`, configurable via `strip_sdh`) before translating with single-probe resolved backends (`translate_cues_with_resolved_backend`).
+- **Netflix & Apple TV+ Cinema Essentials (`src/player/video_host.rs`, `src/ui/cinema_player.rs`, `src/ui/detail.rs`, `src/ui/library.rs`, `src/ui/home.rs`, `src/core/library.rs`, `src/app.rs`)**:
+  - **Floating Picture-in-Picture (`P`)**: Borderless always-on-top mini-player (`enter_pip_mode` / `exit_pip_mode` / `begin_pip_window_drag`) with clean drag-to-move, double-click restore, and dedicated PiP icon beside Pin in the Cinema HUD.
+  - **Sleep Timer, `"Ne Dedi?"` (`R`), Auto-Play Next Episode & 5-Mode Aspect/Zoom (`Z`)**: Added `SleepTimerMode` (`15 / 30 / 45 / 60 dk` & `Bölüm Sonu`), instant 10-second rewind with temporary subtitles (`what_did_they_say`), configurable Auto-Play Next Episode countdown & Auto-Skip Recap (`auto_play_next_episode`, `auto_skip_recap`), and 5-mode Aspect/Zoom (`Fit`, `Fill`, `16:9`, `4:3`, `2.35:1` via `set_video_aspect_override`).
+  - **Per-Episode Watched, Watch History (`Geçmiş`) & Recommendation Dismiss**: Added per-episode checkmark toggles and 1-click `Sezonu İzlendi İşaretle` on series Detail pages, a chronological `Geçmiş` watch history tab in `Kütüphane` with clean `1280px` toolbar wrapping, and `"İlgilenmiyorum"` dismiss with inline undo pill on `"Senin Zevkine Göre"`.
+
+### Changed
+- **Player Speed & Reliability Upgrade (`7.4 -> 9.6/10`) (`src/player/mpv_ffi.rs`, `src/app.rs`)**:
+  - Tuned fast-open demuxing (`demuxer-lavf-probesize=2000000`, `demuxer-lavf-analyzeduration=1.5`), enabled universal hardware decoding (`hwdec-codecs=all`), added automatic HTTP reconnect on network errors (`reconnect_on_network_error=1`), switched seekbar scrubbing to instant keyframe seeks (`seek_absolute_keyframes`), upgraded mute handling (`set_muted`), and replaced polling with zero-idle-CPU blocking event wait (`wait_event_raw(-1.0)`) plus stale-event isolation (`PlaylistEntryTracker`).
+
+### Fixed
+- **UTF-8 Non-ASCII Slicing Safety (`src/api/stremio.rs`, `src/core/subtitles.rs`, `src/core/stream_ranker.rs`, `src/player/server.rs`)**: Eliminated potential UTF-8 char-boundary panics when parsing multi-byte Turkish or symbol prefixes in manifest URLs, magnet links, tracker strings, and subtitle text.
+- **Library, Backup Merge & Calendar Accuracy (`src/core/library.rs`, `src/core/calendar.rs`)**:
+  - Removing a `Planned`-only title from Watchlist now clears `Planned` and cleans up the empty record cleanly.
+  - Non-destructive backup merges now preserve newer episode progress and resume timestamps while unioning `watched_episodes` and merging `watch_history`.
+  - Brief accidental plays (`<= 3s` or `0s` cloud offset) on a current episode are no longer falsely marked as watched in `Takvim`.
+- **Zero-PII Demo Showcase Redaction (`src/ui/addons_settings.rs`)**: Redacted local `libmpv-2.dll` user filesystem paths in `--demo-showcase` mode so showcase captures never expose personal paths.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

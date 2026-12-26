@@ -15,8 +15,8 @@ use crate::ui::{
     compute_responsive_grid_columns, compute_responsive_poster_card_size, format_runtime_tr,
     icon_arrow_right, icon_check, icon_chevron, icon_film_reel, icon_fullscreen_mini,
     icon_play_solid, icon_plus, icon_speaker_mini, localize_genre_tr,
-    render_cinema_poster_card_sized, render_horizontal_scroll_rail, sanitize_synopsis_source,
-    truncate_words,
+    render_cinema_poster_card_sized, render_horizontal_scroll_rail,
+    render_recommendation_poster_card_sized, sanitize_synopsis_source, truncate_words,
 };
 
 /// Preserved constant for `app.rs` compatibility (the 12-pill genre strip has been removed from Home).
@@ -82,7 +82,9 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
     let new_releases_mixed = app.home_new_releases_mixed();
     let has_continue = !continue_items.is_empty();
     let show_taste_rail = app.taste_profile.is_some()
-        && (!app.taste_recs.is_empty() || app.taste_recs_loading);
+        && (!app.taste_recs.is_empty()
+            || app.taste_recs_loading
+            || app.last_dismissed_title.is_some());
 
     div()
         .id("home-scroll-root")
@@ -1112,6 +1114,12 @@ fn render_rail_header(
     render_rail_header_with_subtitle(id_prefix, title, None, target, t, cx)
 }
 
+/// Formats the inline undo-dismiss pill label shown in the `"Senin Zevkine Göre"` header.
+fn format_undo_dismiss_pill_label(title: &str) -> String {
+    let clean = truncate_words(&decode_html_entities(title.trim()), 28);
+    format!("Gizlendi: {clean} · Geri Al")
+}
+
 /// Personalized 100% local `"Senin Zevkine Göre"` horizontal cinema poster rail routed via `TASTE_RAIL_ID`.
 fn render_taste_row(
     app: &AetherApp,
@@ -1128,29 +1136,147 @@ fn render_taste_row(
         "series" => "series",
         _ => "all",
     };
+    let text_primary = t.text_primary;
+    let control_hover = t.bg_control_hover;
+    let border_strong = t.border_strong;
+    let see_all_target = RailSeeAllTarget::discover(
+        media_type,
+        "top",
+        &top_genre,
+        None,
+        DiscoverYearRange::All,
+        DiscoverSort::Recommended,
+        None,
+    );
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(t.s(12.0))
+        .gap_y(t.s(6.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(t.s(10.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(t.s(18.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child("Senin Zevkine Göre"),
+                )
+                .when(!profile.subtitle_tr.trim().is_empty(), |row| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .text_size(t.s(12.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child(profile.subtitle_tr.clone()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(12.0))
+                .when_some(app.last_dismissed_title.as_ref(), |row, (_, title)| {
+                    let pill_label = format_undo_dismiss_pill_label(title);
+                    row.child(
+                        div()
+                            .id("taste-undo-dismiss-pill")
+                            .h(t.s(26.0))
+                            .px(t.s(10.0))
+                            .rounded(t.pill_radius())
+                            .bg(rgba(0xffffff0d))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(control_hover)
+                                    .border_color(border_strong)
+                                    .text_color(text_primary)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.undo_last_dismiss(cx);
+                            }))
+                            .child(pill_label),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{TASTE_RAIL_ID}-see-all")))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .py(px(2.0))
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(text_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| match &see_all_target {
+                            RailSeeAllTarget::Library(tab) => this.open_library_tab(*tab, cx),
+                            RailSeeAllTarget::Discover {
+                                media_type,
+                                catalog_id,
+                                genre,
+                                min_imdb,
+                                year_range,
+                                sort,
+                                mood,
+                            } => {
+                                this.open_discover_preset(
+                                    media_type.clone(),
+                                    (*catalog_id).to_string(),
+                                    genre.clone(),
+                                    *min_imdb,
+                                    *year_range,
+                                    *sort,
+                                    mood.map(str::to_string),
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child("Tümü")
+                        .child(icon_chevron(t.s(11.0), t.text_muted, true)),
+                ),
+        );
 
     div()
         .flex()
         .flex_col()
         .gap(t.s(12.0))
-        .child(render_rail_header_with_subtitle(
-            TASTE_RAIL_ID,
-            "Senin Zevkine Göre",
-            Some(profile.subtitle_tr.as_str()),
-            RailSeeAllTarget::discover(
-                media_type,
-                "top",
-                &top_genre,
-                None,
-                DiscoverYearRange::All,
-                DiscoverSort::Recommended,
-                None,
-            ),
-            t,
-            cx,
-        ))
+        .child(header)
         .child(if app.taste_recs_loading && app.taste_recs.is_empty() {
             render_skeleton_row_responsive(app.viewport_width_px, t)
+        } else if app.taste_recs.is_empty() {
+            div()
+                .py(t.s(14.0))
+                .text_size(t.s(12.5))
+                .text_color(t.text_muted)
+                .child("Tüm öneriler gizlendi — dilersen yukarıdan son gizlediğin yapımı geri alabilirsin.")
+                .into_any_element()
         } else {
             let count = app.taste_recs.len().min(24);
             let cards: Vec<AnyElement> = app
@@ -1164,7 +1290,7 @@ fn render_taste_row(
                         .get(&item.id)
                         .map(|e| e.progress_ratio())
                         .filter(|&r| r > 0.02 && r < 0.96);
-                    render_cinema_poster_card_sized(
+                    render_recommendation_poster_card_sized(
                         &format!("{TASTE_RAIL_ID}-{idx}-{}", item.id),
                         item,
                         prog,
@@ -1689,7 +1815,7 @@ pub fn render_skeleton_row(t: &ThemeTokens) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::format_continue_watching_subtitle;
+    use super::{format_continue_watching_subtitle, format_undo_dismiss_pill_label};
     use crate::core::library::LibraryEntry;
     use chrono::Utc;
 
@@ -1727,6 +1853,7 @@ mod tests {
             stremio_poster_shape: None,
             stremio_no_notif: false,
             synced_from_stremio: false,
+            watched_episodes: std::collections::HashSet::new(),
         }
     }
 
@@ -1765,5 +1892,19 @@ mod tests {
         unknown.duration_sec = 0.0;
         unknown.resume_position_sec = 0.0;
         assert_eq!(format_continue_watching_subtitle(&unknown), "S1 E1 · %6");
+    }
+
+    #[test]
+    fn undo_dismiss_pill_formats_and_truncates_cleanly() {
+        assert_eq!(
+            format_undo_dismiss_pill_label("Dune: Part Two"),
+            "Gizlendi: Dune: Part Two · Geri Al"
+        );
+        let long_out = format_undo_dismiss_pill_label(
+            "A Very Long Cinema Title With Lots Of Words For Testing Truncation",
+        );
+        assert!(long_out.starts_with("Gizlendi: "));
+        assert!(long_out.ends_with(" · Geri Al"));
+        assert!(long_out.contains("..."));
     }
 }

@@ -17,6 +17,14 @@ use crate::core::config::{app_data_dir, AppConfig};
 /// Maximum number of daily rolling JSON snapshots retained in `Documents\AetherPlayer\snapshots`.
 pub const MAX_PORTABLE_SNAPSHOTS: usize = 14;
 
+/// Maximum number of chronological watch history entries retained in `LibraryStore`.
+pub const MAX_WATCH_HISTORY: usize = 200;
+
+/// Canonical per-episode key stored inside `LibraryEntry::watched_episodes` (e.g. `"S2E4"`).
+pub fn episode_key(season: u32, episode: u32) -> String {
+    format!("S{season}E{episode}")
+}
+
 /// Returns `%APPDATA%\aether-gpui\library.json`.
 pub fn library_file_path() -> PathBuf {
     app_data_dir().join("library.json")
@@ -215,6 +223,7 @@ pub enum LibraryFilterTab {
     Planned,
     Dropped,
     Favorites,
+    History,
 }
 
 impl LibraryFilterTab {
@@ -227,6 +236,7 @@ impl LibraryFilterTab {
         LibraryFilterTab::Planned,
         LibraryFilterTab::Dropped,
         LibraryFilterTab::Favorites,
+        LibraryFilterTab::History,
     ];
 
     pub fn label_tr(self) -> &'static str {
@@ -239,6 +249,7 @@ impl LibraryFilterTab {
             LibraryFilterTab::Planned => "İzleyeceğim",
             LibraryFilterTab::Dropped => "Bıraktım",
             LibraryFilterTab::Favorites => "Favoriler",
+            LibraryFilterTab::History => "Geçmiş",
         }
     }
 
@@ -252,6 +263,7 @@ impl LibraryFilterTab {
             LibraryFilterTab::Planned => "Plan to Watch",
             LibraryFilterTab::Dropped => "Dropped",
             LibraryFilterTab::Favorites => "Favorites",
+            LibraryFilterTab::History => "History",
         }
     }
 }
@@ -328,6 +340,20 @@ pub fn default_collections() -> Vec<LibraryCollection> {
     ]
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchHistoryEntry {
+    pub id: String,
+    pub media_type: String,
+    pub title: String,
+    pub poster: Option<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub episode_title: Option<String>,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub watched_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LibraryEntry {
     pub id: String,
@@ -381,6 +407,8 @@ pub struct LibraryEntry {
     pub stremio_no_notif: bool,
     #[serde(default)]
     pub synced_from_stremio: bool,
+    #[serde(default)]
+    pub watched_episodes: HashSet<String>,
 }
 
 impl LibraryEntry {
@@ -402,6 +430,32 @@ impl LibraryEntry {
         self.status == Some(WatchStatus::Completed)
             || self.flagged_watched
             || (!self.media_type.eq_ignore_ascii_case("series") && self.times_watched > 0)
+    }
+
+    /// Returns whether a specific series episode `(season, episode)` has been watched:
+    /// - Consults `watched_episodes` first when non-empty.
+    /// - When `watched_episodes` is empty, falls back to the legacy `(last_season, last_episode_num)`
+    ///   watermark ONLY for strictly earlier episodes OR a genuinely completed current episode
+    ///   (`duration_sec > 30.0 && progress_ratio() >= 0.90`, `flagged_watched`, or `Completed`).
+    pub fn is_episode_watched(&self, season: u32, episode: u32) -> bool {
+        if season == 0 || episode == 0 {
+            return false;
+        }
+        if !self.watched_episodes.is_empty() {
+            return self.watched_episodes.contains(&episode_key(season, episode));
+        }
+        if let (Some(ls), Some(le)) = (self.last_season, self.last_episode_num) {
+            if (season, episode) < (ls, le) {
+                return true;
+            }
+            if (season, episode) == (ls, le) {
+                return (self.duration_sec > 30.0 && self.progress_ratio() >= 0.90)
+                    || self.flagged_watched
+                    || self.status == Some(WatchStatus::Completed);
+            }
+            return false;
+        }
+        false
     }
 
     pub fn is_continue_watching(&self) -> bool {
@@ -494,6 +548,7 @@ impl LibraryEntry {
             && !self.stremio_temp
             && !self.flagged_watched
             && self.times_watched == 0
+            && self.watched_episodes.is_empty()
     }
 }
 
@@ -507,6 +562,7 @@ pub struct LibraryCounts {
     pub planned: usize,
     pub dropped: usize,
     pub favorites: usize,
+    pub history: usize,
     pub movies: usize,
     pub series: usize,
 }
@@ -522,6 +578,7 @@ impl LibraryCounts {
             LibraryFilterTab::Planned => self.planned,
             LibraryFilterTab::Dropped => self.dropped,
             LibraryFilterTab::Favorites => self.favorites,
+            LibraryFilterTab::History => self.history,
         }
     }
 }
@@ -695,6 +752,8 @@ pub struct LibraryStore {
     pub entries: HashMap<String, LibraryEntry>,
     #[serde(default = "default_collections")]
     pub collections: Vec<LibraryCollection>,
+    #[serde(default)]
+    pub watch_history: Vec<WatchHistoryEntry>,
 }
 
 fn default_version() -> u32 {
@@ -707,6 +766,7 @@ impl Default for LibraryStore {
             version: 1,
             entries: HashMap::new(),
             collections: default_collections(),
+            watch_history: Vec::new(),
         }
     }
 }
@@ -880,13 +940,62 @@ impl LibraryStore {
                     (a, b) => a.or(b),
                 };
 
-                if inc.resume_position_sec.is_finite() {
-                    existing.resume_position_sec =
-                        existing.resume_position_sec.max(inc.resume_position_sec);
+                // Compare (season, episode) FIRST so merging an older episode's resume
+                // position NEVER overwrites a newer episode's resume position!
+                let cur_ep = match (existing.last_season, existing.last_episode_num) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+                let inc_ep = match (inc.last_season, inc.last_episode_num) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                };
+                let inc_advances_ep = match (cur_ep, inc_ep) {
+                    (None, Some(_)) => true,
+                    (Some(c), Some(i)) if i > c => true,
+                    _ => false,
+                };
+                let cur_ahead_ep = match (cur_ep, inc_ep) {
+                    (Some(_), None) => true,
+                    (Some(c), Some(i)) if c > i => true,
+                    _ => false,
+                };
+
+                if inc_advances_ep {
+                    existing.last_season = inc.last_season;
+                    existing.last_episode_num = inc.last_episode_num;
+                    existing.last_episode = inc.last_episode.or_else(|| {
+                        format_episode_tag(existing.last_season, existing.last_episode_num)
+                    });
+                    if inc.resume_position_sec.is_finite() {
+                        existing.resume_position_sec = inc.resume_position_sec;
+                    }
+                    if inc.duration_sec.is_finite() {
+                        existing.duration_sec = inc.duration_sec;
+                    }
+                    if inc.stremio_video_id.is_some() {
+                        existing.stremio_video_id = inc.stremio_video_id;
+                    }
+                } else if cur_ahead_ep {
+                    if existing.stremio_video_id.is_none() && inc.stremio_video_id.is_some() {
+                        existing.stremio_video_id = inc.stremio_video_id;
+                    }
+                } else {
+                    if inc.resume_position_sec.is_finite() {
+                        existing.resume_position_sec =
+                            existing.resume_position_sec.max(inc.resume_position_sec);
+                    }
+                    if inc.duration_sec.is_finite() {
+                        existing.duration_sec = existing.duration_sec.max(inc.duration_sec);
+                    }
+                    if inc_newer && inc.stremio_video_id.is_some() {
+                        existing.stremio_video_id = inc.stremio_video_id;
+                    } else if existing.stremio_video_id.is_none() && inc.stremio_video_id.is_some()
+                    {
+                        existing.stremio_video_id = inc.stremio_video_id;
+                    }
                 }
-                if inc.duration_sec.is_finite() {
-                    existing.duration_sec = existing.duration_sec.max(inc.duration_sec);
-                }
+
                 existing.times_watched = existing.times_watched.max(inc.times_watched);
                 existing.time_watched_ms = existing.time_watched_ms.max(inc.time_watched_ms);
                 existing.overall_time_watched_ms = existing
@@ -900,6 +1009,10 @@ impl LibraryStore {
                     !existing.in_stremio_library && (existing.stremio_temp || inc.stremio_temp);
                 existing.synced_from_stremio |= inc.synced_from_stremio;
 
+                for ep_key in inc.watched_episodes {
+                    existing.watched_episodes.insert(ep_key);
+                }
+
                 if existing.rating.is_none() {
                     existing.rating = inc.rating;
                 }
@@ -912,27 +1025,6 @@ impl LibraryStore {
 
                 if watch_status_richness(inc.status) > watch_status_richness(existing.status) {
                     existing.status = inc.status;
-                }
-
-                let cur_ep = match (existing.last_season, existing.last_episode_num) {
-                    (Some(s), Some(e)) => Some((s, e)),
-                    _ => None,
-                };
-                let inc_ep = match (inc.last_season, inc.last_episode_num) {
-                    (Some(s), Some(e)) => Some((s, e)),
-                    _ => None,
-                };
-                if inc_ep.is_some() && (cur_ep.is_none() || inc_newer || inc_ep > cur_ep) {
-                    existing.last_season = inc.last_season;
-                    existing.last_episode_num = inc.last_episode_num;
-                    existing.last_episode = inc.last_episode.or_else(|| {
-                        format_episode_tag(existing.last_season, existing.last_episode_num)
-                    });
-                    if inc.stremio_video_id.is_some() {
-                        existing.stremio_video_id = inc.stremio_video_id;
-                    }
-                } else if existing.stremio_video_id.is_none() && inc.stremio_video_id.is_some() {
-                    existing.stremio_video_id = inc.stremio_video_id;
                 }
 
                 if existing.title.trim().is_empty() || existing.title == existing.id {
@@ -961,6 +1053,51 @@ impl LibraryStore {
                 self.entries.insert(id, inc);
             }
             merged_count += 1;
+        }
+
+        if !incoming.watch_history.is_empty() {
+            let mut merged_history: HashMap<(String, Option<u32>, Option<u32>), WatchHistoryEntry> =
+                HashMap::with_capacity(self.watch_history.len() + incoming.watch_history.len());
+            for mut h in self.watch_history.drain(..).chain(incoming.watch_history) {
+                let norm_id = normalize_media_id(&h.id);
+                if norm_id.is_empty() {
+                    continue;
+                }
+                h.id = norm_id.clone();
+                let key = (norm_id, h.season, h.episode);
+                if let Some(cur) = merged_history.get_mut(&key) {
+                    let h_is_newer = h.watched_at > cur.watched_at
+                        || (h.watched_at == cur.watched_at && h.position_sec > cur.position_sec);
+                    if h_is_newer {
+                        if h.episode_title.is_none() {
+                            h.episode_title = cur.episode_title.clone();
+                        }
+                        if h.poster.is_none() {
+                            h.poster = cur.poster.clone();
+                        }
+                        *cur = h;
+                    } else {
+                        if cur.episode_title.is_none() && h.episode_title.is_some() {
+                            cur.episode_title = h.episode_title;
+                        }
+                        if cur.poster.is_none() && h.poster.is_some() {
+                            cur.poster = h.poster;
+                        }
+                    }
+                } else {
+                    merged_history.insert(key, h);
+                }
+            }
+            let mut combined: Vec<WatchHistoryEntry> = merged_history.into_values().collect();
+            combined.sort_by(|a, b| {
+                b.watched_at
+                    .cmp(&a.watched_at)
+                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.season.cmp(&b.season))
+                    .then_with(|| a.episode.cmp(&b.episode))
+            });
+            combined.truncate(MAX_WATCH_HISTORY);
+            self.watch_history = combined;
         }
 
         merged_count
@@ -1028,6 +1165,7 @@ impl LibraryStore {
             stremio_poster_shape: None,
             stremio_no_notif: false,
             synced_from_stremio: false,
+            watched_episodes: HashSet::new(),
         });
 
         if !title.trim().is_empty() {
@@ -1128,6 +1266,12 @@ impl LibraryStore {
         if !in_library {
             if let Some(existing) = self.entries.get_mut(&id) {
                 existing.in_stremio_library = false;
+                if existing.status == Some(WatchStatus::Planned)
+                    && existing.resume_position_sec < 1.0
+                    && existing.watched_episodes.is_empty()
+                {
+                    existing.status = None;
+                }
                 existing.updated_at = Utc::now();
                 let snapshot = existing.clone();
                 if existing.is_empty_record() {
@@ -1321,6 +1465,15 @@ impl LibraryStore {
             if duration_sec.is_finite() && duration_sec > 0.0 {
                 entry.duration_sec = duration_sec;
             }
+            if let (Some(s), Some(e)) = (eff_season, eff_episode) {
+                if s > 0
+                    && e > 0
+                    && entry.duration_sec > 30.0
+                    && (entry.resume_position_sec / entry.duration_sec) >= 0.90
+                {
+                    entry.watched_episodes.insert(episode_key(s, e));
+                }
+            }
         }
         let ratio = entry.progress_ratio();
         if entry.media_type == "movie" && ratio >= 0.90 {
@@ -1338,7 +1491,282 @@ impl LibraryStore {
         let now = Utc::now();
         entry.last_watched_at = Some(now);
         entry.updated_at = now;
-        Some(entry.clone())
+        let snapshot = entry.clone();
+
+        if !preserve_existing_resume && position_sec.is_finite() && position_sec >= 15.0 {
+            self.record_watch_history_entry(WatchHistoryEntry {
+                id: snapshot.id.clone(),
+                media_type: snapshot.media_type.clone(),
+                title: snapshot.title.clone(),
+                poster: snapshot.poster.clone(),
+                season: eff_season,
+                episode: eff_episode,
+                episode_title: None,
+                position_sec,
+                duration_sec: snapshot.duration_sec,
+                watched_at: now,
+            });
+        }
+
+        Some(snapshot)
+    }
+
+    pub fn is_episode_watched(&self, id: &str, season: u32, episode: u32) -> bool {
+        self.get(id)
+            .map(|e| e.is_episode_watched(season, episode))
+            .unwrap_or(false)
+    }
+
+    /// Toggles per-episode watched state for `(season, episode)` and returns the new watched state.
+    pub fn toggle_episode_watched(
+        &mut self,
+        id: &str,
+        media_type: &str,
+        title: &str,
+        poster: Option<String>,
+        season: u32,
+        episode: u32,
+    ) -> bool {
+        if season == 0 || episode == 0 {
+            return false;
+        }
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() {
+            return false;
+        }
+        let currently_watched = self.is_episode_watched(&norm_id, season, episode);
+        let key = episode_key(season, episode);
+
+        if !currently_watched {
+            let Some(entry) =
+                self.ensure_entry_mut(&norm_id, media_type, title, poster, None, None, None)
+            else {
+                return false;
+            };
+            if entry.watched_episodes.is_empty() {
+                if let (Some(ls), Some(le)) = (entry.last_season, entry.last_episode_num) {
+                    if ls == season {
+                        for prev in 1..le {
+                            entry.watched_episodes.insert(episode_key(ls, prev));
+                        }
+                        if (entry.duration_sec > 30.0 && entry.progress_ratio() >= 0.90)
+                            || entry.flagged_watched
+                            || entry.status == Some(WatchStatus::Completed)
+                        {
+                            entry.watched_episodes.insert(episode_key(ls, le));
+                        }
+                    }
+                }
+            }
+            entry.watched_episodes.insert(key);
+            if entry.status.is_none() || entry.status == Some(WatchStatus::Planned) {
+                entry.status = Some(WatchStatus::Watching);
+            }
+            entry.updated_at = Utc::now();
+            return true;
+        }
+
+        if let Some(entry) = self.entries.get_mut(&norm_id) {
+            if entry.watched_episodes.is_empty() {
+                if let (Some(ls), Some(le)) = (entry.last_season, entry.last_episode_num) {
+                    if ls == season && episode < le {
+                        for prev in 1..le {
+                            if prev != episode {
+                                entry.watched_episodes.insert(episode_key(ls, prev));
+                            }
+                        }
+                        if (entry.duration_sec > 30.0 && entry.progress_ratio() >= 0.90)
+                            || entry.flagged_watched
+                            || entry.status == Some(WatchStatus::Completed)
+                        {
+                            entry.watched_episodes.insert(episode_key(ls, le));
+                        }
+                    }
+                }
+            }
+            entry.watched_episodes.remove(&key);
+            if entry.is_episode_watched(season, episode) {
+                if entry.last_season == Some(season) && entry.last_episode_num == Some(episode) {
+                    entry.resume_position_sec = 0.0;
+                    entry.flagged_watched = false;
+                    if entry.status == Some(WatchStatus::Completed) {
+                        entry.status = Some(WatchStatus::Watching);
+                    }
+                } else {
+                    entry.last_season = None;
+                    entry.last_episode_num = None;
+                    entry.last_episode = None;
+                }
+            }
+            entry.updated_at = Utc::now();
+            if entry.is_empty_record() {
+                self.entries.remove(&norm_id);
+            }
+        }
+        false
+    }
+
+    /// Marks every episode in `episodes` for `season` as watched or unwatched in one operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_season_watched(
+        &mut self,
+        id: &str,
+        media_type: &str,
+        title: &str,
+        poster: Option<String>,
+        season: u32,
+        episodes: &[u32],
+        watched: bool,
+    ) {
+        if season == 0 || episodes.is_empty() {
+            return;
+        }
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() {
+            return;
+        }
+        if watched {
+            let Some(entry) =
+                self.ensure_entry_mut(&norm_id, media_type, title, poster, None, None, None)
+            else {
+                return;
+            };
+            let mut inserted_any = false;
+            for &ep in episodes {
+                if ep > 0 {
+                    entry.watched_episodes.insert(episode_key(season, ep));
+                    inserted_any = true;
+                }
+            }
+            if inserted_any {
+                if entry.status.is_none() || entry.status == Some(WatchStatus::Planned) {
+                    entry.status = Some(WatchStatus::Watching);
+                }
+                entry.updated_at = Utc::now();
+            }
+            return;
+        }
+
+        if let Some(entry) = self.entries.get_mut(&norm_id) {
+            for &ep in episodes {
+                if ep > 0 {
+                    entry.watched_episodes.remove(&episode_key(season, ep));
+                }
+            }
+            if entry.watched_episodes.is_empty() {
+                if let (Some(ls), Some(le)) = (entry.last_season, entry.last_episode_num) {
+                    let touches_current = ls == season && episodes.contains(&le);
+                    let touches_earlier = episodes
+                        .iter()
+                        .copied()
+                        .any(|ep| ep > 0 && (season, ep) < (ls, le));
+                    if touches_current {
+                        entry.resume_position_sec = 0.0;
+                        entry.flagged_watched = false;
+                        if entry.status == Some(WatchStatus::Completed) {
+                            entry.status = Some(WatchStatus::Watching);
+                        }
+                    }
+                    if touches_earlier {
+                        entry.last_season = None;
+                        entry.last_episode_num = None;
+                        entry.last_episode = None;
+                    }
+                }
+            }
+            entry.updated_at = Utc::now();
+            if entry.is_empty_record() {
+                self.entries.remove(&norm_id);
+            }
+        }
+    }
+
+    pub fn is_season_all_watched(&self, id: &str, season: u32, episodes: &[u32]) -> bool {
+        if season == 0 || episodes.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.get(id) else {
+            return false;
+        };
+        let mut saw_valid = false;
+        for &ep in episodes {
+            if ep == 0 {
+                continue;
+            }
+            saw_valid = true;
+            if !entry.is_episode_watched(season, ep) {
+                return false;
+            }
+        }
+        saw_valid
+    }
+
+    /// Inserts or updates a chronological watch history entry (deduped by `(id, season, episode)`,
+    /// newest-first, capped at `MAX_WATCH_HISTORY = 200`).
+    pub fn record_watch_history_entry(&mut self, mut entry: WatchHistoryEntry) {
+        let norm_id = normalize_media_id(&entry.id);
+        if norm_id.is_empty() {
+            return;
+        }
+        entry.id = norm_id.clone();
+
+        let mut preserved_ep_title = None;
+        let mut preserved_poster = None;
+        self.watch_history.retain(|existing| {
+            let same = normalize_media_id(&existing.id) == norm_id
+                && existing.season == entry.season
+                && existing.episode == entry.episode;
+            if same {
+                if preserved_ep_title.is_none() {
+                    preserved_ep_title = existing.episode_title.clone();
+                }
+                if preserved_poster.is_none() {
+                    preserved_poster = existing.poster.clone();
+                }
+            }
+            !same
+        });
+        if entry.episode_title.is_none() {
+            entry.episode_title = preserved_ep_title;
+        }
+        if entry.poster.is_none() {
+            entry.poster = preserved_poster;
+        }
+
+        let needs_sort = self
+            .watch_history
+            .first()
+            .is_some_and(|head| entry.watched_at < head.watched_at);
+        self.watch_history.insert(0, entry);
+        if needs_sort {
+            self.watch_history.sort_by(|a, b| {
+                b.watched_at
+                    .cmp(&a.watched_at)
+                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.season.cmp(&b.season))
+                    .then_with(|| a.episode.cmp(&b.episode))
+            });
+        }
+        self.watch_history.truncate(MAX_WATCH_HISTORY);
+    }
+
+    pub fn remove_watch_history_entry(
+        &mut self,
+        id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) {
+        let norm_id = normalize_media_id(id);
+        if norm_id.is_empty() {
+            return;
+        }
+        self.watch_history.retain(|h| {
+            !(normalize_media_id(&h.id) == norm_id && h.season == season && h.episode == episode)
+        });
+    }
+
+    pub fn clear_watch_history(&mut self) {
+        self.watch_history.clear();
     }
 
     pub fn create_collection(&mut self, name: &str) -> Option<LibraryCollection> {
@@ -1424,6 +1852,7 @@ impl LibraryStore {
     pub fn counts(&self) -> LibraryCounts {
         let mut counts = LibraryCounts {
             all: self.entries.len(),
+            history: self.watch_history.len(),
             ..Default::default()
         };
         for e in self.entries.values() {
@@ -1453,6 +1882,16 @@ impl LibraryStore {
     }
 
     pub fn list(&self, filter: &LibraryFilter) -> Vec<LibraryEntry> {
+        let history_ids: Option<HashSet<String>> = if filter.tab == LibraryFilterTab::History {
+            Some(
+                self.watch_history
+                    .iter()
+                    .map(|h| normalize_media_id(&h.id))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let mut items: Vec<LibraryEntry> = self
             .entries
             .values()
@@ -1465,6 +1904,9 @@ impl LibraryStore {
                 LibraryFilterTab::Planned => e.status == Some(WatchStatus::Planned),
                 LibraryFilterTab::Dropped => e.status == Some(WatchStatus::Dropped),
                 LibraryFilterTab::Favorites => e.favorite,
+                LibraryFilterTab::History => history_ids
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&e.id)),
             })
             .filter(|e| {
                 filter
@@ -2035,6 +2477,7 @@ impl LibraryStore {
                     stremio_poster_shape: item.poster_shape.clone(),
                     stremio_no_notif: item.state.no_notif,
                     synced_from_stremio: true,
+                    watched_episodes: HashSet::new(),
                 };
                 if entry.in_stremio_library {
                     stats.library_items += 1;
@@ -2597,6 +3040,8 @@ mod tests {
         assert!(entry.last_watched_at.is_none());
         assert!(entry.genres.is_empty());
         assert!(entry.runtime_min.is_none());
+        assert!(entry.watched_episodes.is_empty());
+        assert!(store.watch_history.is_empty());
     }
 
     #[test]
@@ -2830,6 +3275,7 @@ mod tests {
                 batch_size: 35,
                 context_window: 3,
                 tone: AiSubtitleTone::NaturalCinema,
+                strip_sdh: true,
             },
             ..Default::default()
         };
@@ -3269,5 +3715,432 @@ mod tests {
         assert_eq!(next_ep.last_season, Some(2));
         assert_eq!(next_ep.last_episode_num, Some(5));
         assert!((next_ep.resume_position_sec - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn watchlist_add_and_remove_toggle_clears_planned_cleanly() {
+        let mut store = LibraryStore::default();
+
+        // 1. Add fresh movie to library -> Planned + in_stremio_library
+        let added = store
+            .set_in_stremio_library(
+                "tt15239678",
+                "movie",
+                "Dune: Part Two",
+                None,
+                None,
+                Some("2024".into()),
+                Some("8.5".into()),
+                true,
+            )
+            .expect("added");
+        assert!(added.in_stremio_library);
+        assert_eq!(added.status, Some(WatchStatus::Planned));
+
+        // Remove immediately -> clears Planned and removes empty record so is_in_library() flips false!
+        let removed = store
+            .set_in_stremio_library(
+                "tt15239678",
+                "movie",
+                "Dune: Part Two",
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect("removed snapshot");
+        assert!(!removed.in_stremio_library);
+        assert_eq!(removed.status, None);
+        assert!(store.get("tt15239678").is_none());
+
+        // 2. Planned + Favorite -> removing from library clears Planned but keeps Favorite record
+        store.set_in_stremio_library(
+            "tt0133093",
+            "movie",
+            "The Matrix",
+            None,
+            None,
+            None,
+            None,
+            true,
+        );
+        store.toggle_favorite("tt0133093", "movie", "The Matrix", None, None);
+        store.set_in_stremio_library(
+            "tt0133093",
+            "movie",
+            "The Matrix",
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        let kept_fav = store.get("tt0133093").expect("favorite entry retained");
+        assert!(!kept_fav.in_stremio_library);
+        assert_eq!(kept_fav.status, None);
+        assert!(kept_fav.favorite);
+
+        // 3. Planned with real resume progress (>= 1.0s) or watched episodes preserves Planned status
+        store.set_in_stremio_library(
+            "tt12637874",
+            "series",
+            "Fallout",
+            None,
+            None,
+            None,
+            None,
+            true,
+        );
+        store
+            .entries
+            .get_mut("tt12637874")
+            .unwrap()
+            .watched_episodes
+            .insert(episode_key(1, 1));
+        store.set_in_stremio_library(
+            "tt12637874",
+            "series",
+            "Fallout",
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        let with_eps = store.get("tt12637874").expect("entry with watched_episodes retained");
+        assert!(!with_eps.in_stremio_library);
+        assert_eq!(with_eps.status, Some(WatchStatus::Planned));
+    }
+
+    #[test]
+    fn backup_merge_preserves_newer_episode_resume_unions_watched_and_merges_history() {
+        use crate::api::stremio::parse_rfc3339_utc;
+
+        let t1 = parse_rfc3339_utc("2026-02-01T10:00:00Z").unwrap();
+        let t2 = parse_rfc3339_utc("2026-02-02T10:00:00Z").unwrap();
+        let t3 = parse_rfc3339_utc("2026-02-03T10:00:00Z").unwrap();
+
+        // Case A: local at S1E3 (45:00 / 50:00), incoming advances to S1E4 (05:00 / 46:40)
+        let mut local = LibraryStore::default();
+        local.update_playback_progress(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            None,
+            Some(1),
+            Some(3),
+            2700.0,
+            3000.0,
+        );
+        {
+            let e = local.entries.get_mut("tt11280740").unwrap();
+            e.watched_episodes.insert(episode_key(1, 1));
+            e.watched_episodes.insert(episode_key(1, 2));
+            e.updated_at = t1;
+            e.last_watched_at = Some(t1);
+        }
+
+        let mut incoming = LibraryStore::default();
+        incoming.update_playback_progress(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            None,
+            Some(1),
+            Some(4),
+            300.0,
+            2800.0,
+        );
+        {
+            let e = incoming.entries.get_mut("tt11280740").unwrap();
+            e.watched_episodes.insert(episode_key(1, 3));
+            e.updated_at = t2;
+            e.last_watched_at = Some(t2);
+        }
+
+        // Case B: local already ahead on S2E2 (04:00), incoming older backup on S2E1 (42:00)
+        local.update_playback_progress(
+            "tt12637874",
+            "series",
+            "Fallout",
+            None,
+            None,
+            Some(2),
+            Some(2),
+            240.0,
+            3200.0,
+        );
+        incoming.update_playback_progress(
+            "tt12637874",
+            "series",
+            "Fallout",
+            None,
+            None,
+            Some(2),
+            Some(1),
+            2520.0,
+            3100.0,
+        );
+
+        // Case C: same episode S1E5 -> should take .max() resume position
+        local.update_playback_progress(
+            "tt0903747",
+            "series",
+            "Breaking Bad",
+            None,
+            None,
+            Some(1),
+            Some(5),
+            600.0,
+            2900.0,
+        );
+        incoming.update_playback_progress(
+            "tt0903747",
+            "series",
+            "Breaking Bad",
+            None,
+            None,
+            Some(1),
+            Some(5),
+            1500.0,
+            2950.0,
+        );
+
+        // Seed colliding & distinct watch_history entries
+        local.clear_watch_history();
+        incoming.clear_watch_history();
+        local.record_watch_history_entry(WatchHistoryEntry {
+            id: "tt11280740".into(),
+            media_type: "series".into(),
+            title: "Severance".into(),
+            poster: None,
+            season: Some(1),
+            episode: Some(3),
+            episode_title: Some("In Perpetuity".into()),
+            position_sec: 1200.0,
+            duration_sec: 3000.0,
+            watched_at: t1,
+        });
+        incoming.record_watch_history_entry(WatchHistoryEntry {
+            id: "tt11280740".into(),
+            media_type: "series".into(),
+            title: "Severance".into(),
+            poster: None,
+            season: Some(1),
+            episode: Some(3),
+            episode_title: None,
+            position_sec: 2700.0,
+            duration_sec: 3000.0,
+            watched_at: t2,
+        });
+        incoming.record_watch_history_entry(WatchHistoryEntry {
+            id: "tt15239678".into(),
+            media_type: "movie".into(),
+            title: "Dune: Part Two".into(),
+            poster: None,
+            season: None,
+            episode: None,
+            episode_title: None,
+            position_sec: 4200.0,
+            duration_sec: 9960.0,
+            watched_at: t3,
+        });
+
+        local.merge_from_backup(incoming);
+
+        let sev = local.get("tt11280740").unwrap();
+        assert_eq!(sev.last_season, Some(1));
+        assert_eq!(sev.last_episode_num, Some(4));
+        assert!((sev.resume_position_sec - 300.0).abs() < 0.01);
+        assert!((sev.duration_sec - 2800.0).abs() < 0.01);
+        assert!(sev.watched_episodes.contains("S1E1"));
+        assert!(sev.watched_episodes.contains("S1E2"));
+        assert!(sev.watched_episodes.contains("S1E3"));
+
+        let fallout = local.get("tt12637874").unwrap();
+        assert_eq!(fallout.last_season, Some(2));
+        assert_eq!(fallout.last_episode_num, Some(2));
+        assert!((fallout.resume_position_sec - 240.0).abs() < 0.01);
+        assert!((fallout.duration_sec - 3200.0).abs() < 0.01);
+
+        let bb = local.get("tt0903747").unwrap();
+        assert!((bb.resume_position_sec - 1500.0).abs() < 0.01);
+        assert!((bb.duration_sec - 2950.0).abs() < 0.01);
+
+        // Merged watch_history is deduped, newest-first, and preserves episode_title!
+        assert_eq!(local.watch_history.len(), 2);
+        assert_eq!(local.watch_history[0].id, "tt15239678");
+        assert_eq!(local.watch_history[1].id, "tt11280740");
+        assert!((local.watch_history[1].position_sec - 2700.0).abs() < 0.01);
+        assert_eq!(
+            local.watch_history[1].episode_title.as_deref(),
+            Some("In Perpetuity")
+        );
+    }
+
+    #[test]
+    fn per_episode_whole_season_watched_toggle_auto_mark_and_legacy_fallback() {
+        let mut store = LibraryStore::default();
+
+        // 1. Auto-mark on >= 90% with duration > 30s
+        store.update_playback_progress(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            None,
+            Some(1),
+            Some(1),
+            2750.0,
+            3000.0,
+        );
+        assert!(store.is_episode_watched("tt11280740", 1, 1));
+        assert!(!store.is_episode_watched("tt11280740", 1, 2));
+
+        // Mid-episode (< 90%) does NOT auto-mark S1E2
+        store.update_playback_progress(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            None,
+            Some(1),
+            Some(2),
+            1200.0,
+            3000.0,
+        );
+        assert!(!store.is_episode_watched("tt11280740", 1, 2));
+
+        // Manual toggle S1E2 ON -> returns true, OFF -> returns false
+        assert!(store.toggle_episode_watched("tt11280740", "series", "Severance", None, 1, 2));
+        assert!(store.is_episode_watched("tt11280740", 1, 2));
+        assert!(!store.toggle_episode_watched("tt11280740", "series", "Severance", None, 1, 2));
+        assert!(!store.is_episode_watched("tt11280740", 1, 2));
+
+        // Whole-season mark watched & unwatched
+        let season1 = [1, 2, 3, 4];
+        assert!(!store.is_season_all_watched("tt11280740", 1, &season1));
+        assert!(!store.is_season_all_watched("tt11280740", 1, &[]));
+        store.set_season_watched("tt11280740", "series", "Severance", None, 1, &season1, true);
+        assert!(store.is_season_all_watched("tt11280740", 1, &season1));
+        for ep in season1 {
+            assert!(store.is_episode_watched("tt11280740", 1, ep));
+        }
+        store.set_season_watched("tt11280740", "series", "Severance", None, 1, &season1, false);
+        assert!(!store.is_season_all_watched("tt11280740", 1, &season1));
+
+        // 2. Legacy entry (watched_episodes empty) with (last_season=2, last_episode_num=3)
+        store.set_status(
+            "tt12637874",
+            "series",
+            "Fallout",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Watching),
+        );
+        {
+            let e = store.entries.get_mut("tt12637874").unwrap();
+            e.last_season = Some(2);
+            e.last_episode_num = Some(3);
+            e.resume_position_sec = 3.0; // 3-second accidental open!
+            e.duration_sec = 3000.0;
+        }
+        // Strictly earlier episodes watched via legacy fallback; 3s current ep NOT watched!
+        assert!(store.is_episode_watched("tt12637874", 1, 8));
+        assert!(store.is_episode_watched("tt12637874", 2, 1));
+        assert!(store.is_episode_watched("tt12637874", 2, 2));
+        assert!(!store.is_episode_watched("tt12637874", 2, 3));
+        assert!(!store.is_episode_watched("tt12637874", 2, 4));
+
+        // Toggling S2E2 off on legacy entry cleanly flips S2E2 false while preserving S2E1!
+        assert!(!store.toggle_episode_watched("tt12637874", "series", "Fallout", None, 2, 2));
+        assert!(!store.is_episode_watched("tt12637874", 2, 2));
+        assert!(store.is_episode_watched("tt12637874", 2, 1));
+    }
+
+    #[test]
+    fn watch_history_records_dedups_caps_at_200_and_persists_in_backup() {
+        let mut store = LibraryStore::default();
+
+        // < 15s playback is ignored for watch_history
+        store.update_playback_progress(
+            "tt0000001",
+            "movie",
+            "Too Short",
+            None,
+            None,
+            None,
+            None,
+            10.0,
+            3600.0,
+        );
+        assert!(store.watch_history.is_empty());
+
+        // >= 15s playback records chronological history
+        for i in 1..=210u32 {
+            let id = format!("tt{:07}", 1000 + i);
+            store.update_playback_progress(
+                &id,
+                "movie",
+                &format!("Movie {i}"),
+                None,
+                None,
+                None,
+                None,
+                120.0,
+                5400.0,
+            );
+        }
+        assert_eq!(store.watch_history.len(), MAX_WATCH_HISTORY);
+        assert_eq!(store.watch_history[0].id, "tt0001210");
+        assert_eq!(
+            store.counts().count_for_tab(LibraryFilterTab::History),
+            MAX_WATCH_HISTORY
+        );
+        assert_eq!(LibraryFilterTab::History.label_tr(), "Geçmiş");
+
+        // Re-watching an older entry moves it back to index 0 without duplicating
+        store.update_playback_progress(
+            "tt0001100",
+            "movie",
+            "Movie 100",
+            None,
+            None,
+            None,
+            None,
+            900.0,
+            5400.0,
+        );
+        assert_eq!(store.watch_history.len(), MAX_WATCH_HISTORY);
+        assert_eq!(store.watch_history[0].id, "tt0001100");
+        assert!((store.watch_history[0].position_sec - 900.0).abs() < 0.01);
+        assert_eq!(
+            store
+                .watch_history
+                .iter()
+                .filter(|h| h.id == "tt0001100")
+                .count(),
+            1
+        );
+
+        // Backup export + import preserves watch_history losslessly
+        let exported = export_backup_json(&AppConfig::default(), &store).expect("export");
+        let imported = import_backup_json(&exported).expect("import");
+        assert_eq!(imported.library.watch_history.len(), MAX_WATCH_HISTORY);
+        assert_eq!(imported.library.watch_history[0].id, "tt0001100");
+
+        // Remove single entry & clear all
+        store.remove_watch_history_entry("tt0001100", None, None);
+        assert_eq!(store.watch_history.len(), MAX_WATCH_HISTORY - 1);
+        assert!(!store.watch_history.iter().any(|h| h.id == "tt0001100"));
+
+        store.clear_watch_history();
+        assert!(store.watch_history.is_empty());
+        assert_eq!(store.counts().history, 0);
     }
 }

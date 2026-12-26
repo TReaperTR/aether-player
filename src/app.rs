@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,9 +10,10 @@ use chrono::Utc;
 use futures::StreamExt;
 use gpui::{
     div, image_cache, prelude::*, px, size, App, Application, Bounds, ClipboardItem, Context,
-    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NavigationDirection, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollHandle,
-    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    Entity, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, Point, Render, RenderImage, ScrollEvent,
+    ScrollHandle, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions,
 };
 
 use crate::api::discover::{
@@ -29,10 +30,11 @@ use crate::api::reviews::{
     REVIEWS_DEFAULT_LIMIT,
 };
 use crate::api::stremio::{
-    cached_stage1_search, extract_imdb_id, fetch_imdb_suggestions, filter_and_sort_metas,
-    metahub_background_url, metahub_poster_url, pick_random_recommendation,
-    reset_addon_circuit_breaker, search_cinemeta_fast, search_stage2_addons,
-    seed_global_catalog_cache, session_file_path, store_stage1_search, AddonHealthResult,
+    cached_stage1_search, curated_featured_addons, extract_imdb_id, fetch_imdb_suggestions,
+    filter_and_sort_metas, merge_addon_catalog_bundle, metahub_background_url, metahub_poster_url,
+    pick_random_recommendation, reset_addon_circuit_breaker, search_cinemeta_fast,
+    search_stage2_addons, seed_global_catalog_cache, session_file_path, store_stage1_search,
+    AddonCatalogBundle, AddonCatalogCategory, AddonCatalogTab, AddonHealthResult,
     AddonStreamFetchReport, CastMember, CatalogCache, CloudLibraryPutItem, DiscoverFilter,
     DiscoverSort, DiscoverYearRange, EpisodeInfo, HomeCatalogBundle, ImdbSuggestionResult,
     LinkPollStatus, MetaDetail, MetaSummary, RawAddonStream, SearchPersonHit, StremioClient,
@@ -41,9 +43,9 @@ use crate::api::stremio::{
 use crate::api::trailer::{best_trailer_watch_url, resolve_trailer_stream, ResolvedTrailer};
 use crate::core::ai_subtitles::{
     ai_subtitle_pooled_client, detect_ollama_models, discover_ffmpeg_path,
-    extract_embedded_subtitle_cues, is_text_subtitle_codec, pick_best_ollama_model,
-    resolve_active_backend_with_preset, test_ai_connection_with_preset,
-    translate_cues_with_ai_progressive_with_priority, AiSubtitleError, AiTranslationProgress,
+    extract_embedded_subtitle_cues, extract_embedded_subtitle_windows, is_text_subtitle_codec,
+    pick_best_ollama_model, resolve_active_backend_with_preset, test_ai_connection_with_preset,
+    translate_cues_with_resolved_backend, AiSubtitleError, AiTranslateHints, AiTranslationProgress,
     MediaSubtitleContext,
 };
 use crate::core::calendar::{
@@ -70,22 +72,35 @@ use crate::core::stream_ranker::{
     RankedStream, Resolution, StreamFilter, StreamFilterOptions, StreamRankResult,
 };
 use crate::core::subtitles::{
-    active_skip_segment, download_and_validate_subtitle_to_vtt, fetch_skip_segments,
-    is_fake_error_subtitle_url, normalize_lang, parse_subtitle_cues, rescore_subtitles_for_fps,
-    search_subtitles_with_context, MatchTier, SkipSegment, SkipSegmentKind, SubtitleCandidate,
-    SubtitleSearchOptions, ValidatedSubtitle, VideoMatchContext,
+    active_skip_segment, apply_affine_sync, check_duration_mismatch, compute_anchor_alignment,
+    compute_two_point_affine, cues_to_srt, cues_to_vtt, detect_fps_mismatch,
+    detect_subtitle_language_from_cues, download_and_validate_subtitle_to_vtt, fetch_skip_segments,
+    is_fake_error_subtitle_url, normalize_lang, parse_subtitle_cues,
+    rescale_cues_fps, rescore_subtitles_for_fps, save_manual_subtitle_vtt,
+    search_subtitles_with_context, subtitle_cache_dir, validate_and_convert_subtitle_bytes_manual,
+    AnchorSyncResult, MatchTier, SkipSegment, SkipSegmentKind, SubEpisodePref, SubPrefsStore,
+    SubtitleCandidate, SubtitleCue, SubtitleSearchOptions, ValidatedSubtitle, VideoMatchContext,
+    MAX_SUBTITLE_RAW_BYTES,
 };
 use crate::core::taste::{
-    compute_taste_profile, compute_watch_stats, LibraryWatchStats, TasteProfile,
+    compute_taste_profile_with_dismissed, compute_watch_stats, filter_out_dismissed,
+    LibraryWatchStats, TasteProfile,
 };
 use crate::core::translate::{
     get_cached_turkish, get_cached_turkish_map, is_likely_turkish,
     normalize_text_preserving_paragraphs, prewarm_turkish_batch, translate_batch_to_turkish,
 };
-use crate::core::updater::{check_latest_github_release, UpdateCheckOutcome};
+use crate::core::updater::{
+    apply_staged_update_and_spawn, can_self_update_in_place, check_latest_github_release,
+    download_and_stage_update, ReleaseInfo, UpdateCheckOutcome, UpdateProgress, APP_VERSION,
+};
 use crate::player::mpv_ffi::{
     build_screenshot_path, chapter_at_time, MpvPlaybackEvent, ScreenshotMode,
-    FAILOVER_MAX_CANDIDATES,
+    FAILOVER_MAX_CANDIDATES, SUB_DELAY_MAX_SECS,
+};
+use crate::player::video_host::{
+    begin_pip_window_drag, enter_pip_mode, exit_pip_mode, open_subtitle_file_dialog_async,
+    sanitize_srt_default_filename, save_srt_file_dialog_async, PipRestoreState,
 };
 use crate::player::{
     discover_libmpv_path, normalize_render_size, resolve_magnet_info_hash,
@@ -241,6 +256,7 @@ struct PreloadedStartupData {
     session: StremioSession,
     library: LibraryStore,
     catalog_cache: CatalogCache,
+    sub_prefs: SubPrefsStore,
     demo_showcase: bool,
 }
 
@@ -256,8 +272,10 @@ impl PreloadedStartupData {
                 version: 1,
                 entries: HashMap::new(),
                 collections: Vec::new(),
+                watch_history: Vec::new(),
             },
             catalog_cache: CatalogCache::load(),
+            sub_prefs: SubPrefsStore::default(),
             demo_showcase: true,
         }
     }
@@ -633,6 +651,102 @@ pub(crate) fn bounded_cache_insert<V>(
     }
 }
 
+/// Returns `true` when an embedded subtitle track title looks like a Forced / Signs & Songs track.
+pub(crate) fn is_forced_or_signs_title(title: Option<&str>) -> bool {
+    let low = title.unwrap_or("").to_ascii_lowercase();
+    low.contains("forced") || low.contains("signs") || low.contains("songs")
+}
+
+/// Returns `true` when a dropped file path carries a supported subtitle or archive extension.
+pub(crate) fn is_supported_subtitle_drop_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "srt" | "vtt" | "ass" | "ssa" | "sub" | "zip" | "gz"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Clamps open-ended `Credits` skip segments (and any segment extending beyond live duration)
+/// once `libmpv` reports a valid `duration > 30.0` seconds.
+pub(crate) fn clamp_open_ended_credits_segments(segments: &mut [SkipSegment], duration: f64) {
+    if !duration.is_finite() || duration <= 30.0 {
+        return;
+    }
+    for seg in segments.iter_mut() {
+        if seg.kind == SkipSegmentKind::Credits && seg.is_end_credits {
+            if duration > seg.start_sec + 1.0 {
+                seg.end_sec = duration;
+            }
+        } else if seg.end_sec > duration {
+            seg.end_sec = duration;
+        }
+    }
+}
+
+/// Returns `true` ONLY for segment kinds eligible for automatic skipping:
+/// `Intro` (when `auto_skip_intro`), `Recap` (when `auto_skip_recap`), NEVER `Credits` or `Preview`.
+pub(crate) fn should_auto_skip_segment(
+    kind: SkipSegmentKind,
+    auto_skip_intro: bool,
+    auto_skip_recap: bool,
+) -> bool {
+    match kind {
+        SkipSegmentKind::Intro => auto_skip_intro,
+        SkipSegmentKind::Recap => auto_skip_recap,
+        SkipSegmentKind::Credits | SkipSegmentKind::Preview => false,
+    }
+}
+
+/// Selects up to 5 subtitle cues centered around `target_time_sec` (in displayed cue timeline
+/// after applying `affine = (a, b)`), returning `(original_index, displayed_cue)` pairs.
+pub(crate) fn select_nearby_cues(
+    raw_cues: &[SubtitleCue],
+    target_time_sec: f64,
+    affine: (f64, f64),
+) -> Vec<(usize, SubtitleCue)> {
+    if raw_cues.is_empty() {
+        return Vec::new();
+    }
+    let (a, b) = affine;
+    let is_identity = (a - 1.0).abs() <= 1e-6 && b.abs() <= 1e-4;
+    let t = if target_time_sec.is_finite() {
+        target_time_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let map_cue = |c: &SubtitleCue| -> SubtitleCue {
+        if is_identity {
+            c.clone()
+        } else {
+            let safe_a = if a.is_finite() { a.clamp(0.85, 1.18) } else { 1.0 };
+            let safe_b = if b.is_finite() { b } else { 0.0 };
+            let start = (c.start_sec * safe_a + safe_b).max(0.0);
+            let end = (c.end_sec * safe_a + safe_b).max(start + 0.2);
+            SubtitleCue {
+                start_sec: start,
+                end_sec: end,
+                text: c.text.clone(),
+            }
+        }
+    };
+
+    let center = raw_cues
+        .iter()
+        .position(|c| map_cue(c).end_sec >= t)
+        .unwrap_or(raw_cues.len().saturating_sub(1));
+    let window_len = raw_cues.len().min(5);
+    let start = center
+        .saturating_sub(2)
+        .min(raw_cues.len().saturating_sub(window_len));
+    (start..(start + window_len))
+        .map(|idx| (idx, map_cue(&raw_cues[idx])))
+        .collect()
+}
+
 /// Finds the best embedded non-forced, non-external subtitle track matching `lang_code`
 /// (excluding any SIDs the user has rejected via `blacklisted_sids`).
 pub(crate) fn find_embedded_non_forced_sub_track<'a>(
@@ -648,14 +762,7 @@ pub(crate) fn find_embedded_non_forced_sub_track<'a>(
         if normalize_lang(tr.lang.as_deref().unwrap_or("")) != lang_code {
             continue;
         }
-        let title_low = tr
-            .title
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let looks_forced_title =
-            title_low.contains("forced") || title_low.contains("signs") || title_low.contains("songs");
-        if !looks_forced_title {
+        if !is_forced_or_signs_title(tr.title.as_deref()) {
             return Some(tr);
         }
         if fallback.is_none() {
@@ -667,7 +774,7 @@ pub(crate) fn find_embedded_non_forced_sub_track<'a>(
 
 /// Builds the ordered EN->TR AI fallback source list:
 /// 1. High-confidence Online non-forced EN (`match_score >= 85`, non-blacklisted)
-/// 2. Embedded MKV non-forced text EN tracks (when `ffmpeg_available`, non-blacklisted)
+/// 2. Embedded MKV non-forced text EN tracks (when `ffmpeg_available`, non-blacklisted, excluding Forced/Signs titles)
 /// 3. Remaining Online non-forced EN (`match_score < 85`, non-blacklisted)
 pub(crate) fn build_ordered_english_ai_sources(
     candidates: &[SubtitleCandidate],
@@ -710,7 +817,10 @@ pub(crate) fn build_ordered_english_ai_sources(
             let current_rel = rel_sub_idx;
             rel_sub_idx += 1;
 
-            if tr.forced || blacklisted_sids.contains(&tr.id) {
+            if tr.forced
+                || is_forced_or_signs_title(tr.title.as_deref())
+                || blacklisted_sids.contains(&tr.id)
+            {
                 continue;
             }
             if normalize_lang(tr.lang.as_deref().unwrap_or("")) == "en"
@@ -876,16 +986,26 @@ pub enum VideoZoomMode {
     Fit,
     Fill,
     Ultrawide21_9,
+    Aspect16_9,
+    Aspect4_3,
 }
 
 impl VideoZoomMode {
-    pub const ALL: &'static [VideoZoomMode] = &[Self::Fit, Self::Fill, Self::Ultrawide21_9];
+    pub const ALL: &'static [VideoZoomMode] = &[
+        Self::Fit,
+        Self::Fill,
+        Self::Ultrawide21_9,
+        Self::Aspect16_9,
+        Self::Aspect4_3,
+    ];
 
     pub fn label_tr(self) -> &'static str {
         match self {
             VideoZoomMode::Fit => "Sığdır",
             VideoZoomMode::Fill => "Doldur",
             VideoZoomMode::Ultrawide21_9 => "21:9",
+            VideoZoomMode::Aspect16_9 => "16:9",
+            VideoZoomMode::Aspect4_3 => "4:3",
         }
     }
 
@@ -893,7 +1013,9 @@ impl VideoZoomMode {
         match self {
             VideoZoomMode::Fit => VideoZoomMode::Fill,
             VideoZoomMode::Fill => VideoZoomMode::Ultrawide21_9,
-            VideoZoomMode::Ultrawide21_9 => VideoZoomMode::Fit,
+            VideoZoomMode::Ultrawide21_9 => VideoZoomMode::Aspect16_9,
+            VideoZoomMode::Aspect16_9 => VideoZoomMode::Aspect4_3,
+            VideoZoomMode::Aspect4_3 => VideoZoomMode::Fit,
         }
     }
 
@@ -902,6 +1024,34 @@ impl VideoZoomMode {
             VideoZoomMode::Fit => 0.0,
             VideoZoomMode::Fill => 1.0,
             VideoZoomMode::Ultrawide21_9 => 0.55,
+            VideoZoomMode::Aspect16_9 => 0.0,
+            VideoZoomMode::Aspect4_3 => 0.0,
+        }
+    }
+
+    pub fn aspect_override(self) -> &'static str {
+        match self {
+            VideoZoomMode::Aspect16_9 => "16:9",
+            VideoZoomMode::Aspect4_3 => "4:3",
+            VideoZoomMode::Fit | VideoZoomMode::Fill | VideoZoomMode::Ultrawide21_9 => "-1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SleepTimerMode {
+    #[default]
+    Off,
+    Minutes(u32),
+    EndOfEpisode,
+}
+
+impl SleepTimerMode {
+    pub fn label_tr(self) -> String {
+        match self {
+            Self::Off => "Kapalı".to_string(),
+            Self::Minutes(m) => format!("{m} dk"),
+            Self::EndOfEpisode => "Bölüm Sonu".to_string(),
         }
     }
 }
@@ -1071,7 +1221,8 @@ pub(crate) fn compute_window_title(
 
 /// Pure gate determining whether an `on_mpv_state_update` snapshot requires a GPUI redraw.
 /// Returns `false` during idle fullscreen D3D11 playback with HUD hidden and no overlay/state changes,
-/// dropping idle GPUI CPU/GPU wakeup load to ~0%.
+/// gating Up-Next and Sleep countdown updates to whole-second changes only and avoiding 6Hz wakeups
+/// solely for `sub_translating` (AI progress pushes call `cx.notify()` directly).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_notify_mpv_update(
     in_player_route: bool,
@@ -1080,10 +1231,10 @@ pub(crate) fn should_notify_mpv_update(
     any_overlay_open: bool,
     state_changed: bool,
     skip_segment_changed: bool,
-    in_up_next_window_now: bool,
+    countdown_whole_sec_changed: bool,
     up_next_window_changed: bool,
     osd_active_or_changed: bool,
-    sub_translating_or_changed: bool,
+    sub_translating_changed: bool,
 ) -> bool {
     if !in_player_route || !gpu_direct_active {
         return true;
@@ -1092,10 +1243,10 @@ pub(crate) fn should_notify_mpv_update(
         || any_overlay_open
         || state_changed
         || skip_segment_changed
-        || in_up_next_window_now
+        || countdown_whole_sec_changed
         || up_next_window_changed
         || osd_active_or_changed
-        || sub_translating_or_changed
+        || sub_translating_changed
 }
 
 /// Pure synchronization state for the unified Apple x Vidstack Cinema Player settings popover
@@ -1230,6 +1381,7 @@ pub enum ActiveInput {
     LoginEmail,
     LoginPassword,
     CustomAddonUrl,
+    AddonsCatalogSearch,
     LibrarySearch,
     AiApiKey,
     AiModel,
@@ -1248,6 +1400,10 @@ pub enum AiSubSource {
         rel_sub_idx: usize,
         label: String,
         codec: Option<String>,
+    },
+    LocalFile {
+        path: PathBuf,
+        label: String,
     },
 }
 
@@ -1271,6 +1427,7 @@ impl AiSubSource {
                     format!("Gömülü: {label}")
                 }
             }
+            Self::LocalFile { label, .. } => format!("Yerel: {label}"),
         }
     }
 
@@ -1287,6 +1444,7 @@ impl AiSubSource {
                 "embedded:sid={mpv_sid}:ff={:?}:rel={rel_sub_idx}:{}",
                 ff_index, label
             ),
+            Self::LocalFile { path, .. } => format!("local:{}", path.display()),
         }
     }
 }
@@ -1305,7 +1463,7 @@ pub fn has_turkish_subtitle_in(candidates: &[SubtitleCandidate], tracks: &[MpvTr
 
 /// Pure helper selecting the best English subtitle source for AI translation:
 /// 1. Highest-ranked online English subtitle candidate (`lang_code == "en"`).
-/// 2. Else if `ffmpeg_available`, first embedded non-external text English MPV track.
+/// 2. Else if `ffmpeg_available`, first embedded non-external non-forced text English MPV track.
 pub fn best_english_subtitle_source_in(
     candidates: &[SubtitleCandidate],
     tracks: &[MpvTrack],
@@ -1314,7 +1472,7 @@ pub fn best_english_subtitle_source_in(
     if let Some((index, candidate)) = candidates
         .iter()
         .enumerate()
-        .find(|(_, cand)| cand.lang_code == "en")
+        .find(|(_, cand)| cand.lang_code == "en" && !cand.is_forced)
     {
         return Some(AiSubSource::Online {
             index,
@@ -1333,6 +1491,10 @@ pub fn best_english_subtitle_source_in(
         }
         let current_rel = rel_sub_idx;
         rel_sub_idx += 1;
+
+        if tr.forced || is_forced_or_signs_title(tr.title.as_deref()) {
+            continue;
+        }
 
         if normalize_lang(tr.lang.as_deref().unwrap_or("")) == "en"
             && is_text_subtitle_codec(tr.codec.as_deref())
@@ -1432,6 +1594,7 @@ pub struct AetherApp {
     pub trailer_loading: bool,
     pub trailer_source_label: Option<String>,
     trailer_gen: u64,
+    trailer_gen_atomic: Arc<AtomicU64>,
 
     // Automatic Turkish Synopses & Episode Overviews Cache (bounded at 800 entries)
     pub tr_cache: HashMap<String, String>,
@@ -1477,6 +1640,7 @@ pub struct AetherApp {
     cached_continue_watching: Vec<LibraryEntry>,
     cached_stremio_shelf: Vec<LibraryEntry>,
     cached_completed_ids: HashSet<String>,
+    cached_in_library_ids: Arc<HashSet<String>>,
     cached_filtered_library_sig: Option<(
         u64,
         LibraryFilterTab,
@@ -1518,6 +1682,8 @@ pub struct AetherApp {
     config_save_lock: Arc<Mutex<()>>,
     session_save_gen: Arc<AtomicU64>,
     session_save_lock: Arc<Mutex<()>>,
+    sub_prefs_save_gen: Arc<AtomicU64>,
+    sub_prefs_save_lock: Arc<Mutex<()>>,
 
     // Live Lightweight Inline Hover Trailer Engine + Balanced Stillness-Dwell Hover Stage
     preview_trailer: PreviewTrailerPlayer,
@@ -1555,9 +1721,11 @@ pub struct AetherApp {
 
     pub mpv_state: MpvState,
     pub server_health: Option<crate::player::ServerHealth>,
+    server_health_checked_at: Option<Instant>,
     pub server_starting: bool,
     pub libmpv_available: bool,
     pub libmpv_path: Option<String>,
+    video_host_visible: bool,
 
     // Home, Discover Pro & Search Hub
     pub home_bundle: HomeCatalogBundle,
@@ -1653,6 +1821,18 @@ pub struct AetherApp {
     pub player_sources_open: bool,
     pub player_shortcuts_open: bool,
     pub always_on_top: bool,
+    pub pip_mode: bool,
+    pip_restore: Option<PipRestoreState>,
+    pub sleep_timer_mode: SleepTimerMode,
+    pub sleep_timer_deadline: Option<Instant>,
+    sleep_timer_gen: u64,
+    last_sleep_countdown_sec: Option<u64>,
+    temp_sub_gen: u64,
+    temp_sub_restore_hidden: bool,
+    pending_arrow_seek_delta: f64,
+    pending_arrow_seek_gen: u64,
+    pub up_next_countdown_started_at: Option<Instant>,
+    last_up_next_countdown_sec: Option<u64>,
     pub player_episodes_scroll: ScrollHandle,
     pub player_sources_scroll: ScrollHandle,
     pub video_zoom_mode: VideoZoomMode,
@@ -1678,6 +1858,24 @@ pub struct AetherApp {
     pending_autoplay_streams: bool,
     play_gen: u64,
     canvas_first_click_toggled_pause: bool,
+
+    pub sub_prefs: SubPrefsStore,
+    pub active_sub_raw_cues: Vec<SubtitleCue>,
+    pub active_sub_vtt_path: Option<PathBuf>,
+    pub active_sub_lang: Option<String>,
+    pub sub_sync_point_a: Option<(f64, f64)>,
+    pub sub_fps_mismatch_hint: Option<(f64, f64)>,
+    pub sub_duration_warning: Option<String>,
+    pub sub_anchor_sync_busy: bool,
+    pub sub_anchor_sync_result: Option<AnchorSyncResult>,
+    pub sub_managed_ext_sid: Option<i64>,
+    active_sub_affine: (f64, f64),
+    active_sub_fingerprint: String,
+    active_sub_is_manual: bool,
+    active_sub_manual_label: Option<String>,
+    sub_dual_secondary_sid: Option<i64>,
+    sub_single_tr_vtt_path: Option<PathBuf>,
+    sub_anchor_gen: u64,
 
     pub sub_candidates: Vec<SubtitleCandidate>,
     pub sub_loading: bool,
@@ -1721,6 +1919,14 @@ pub struct AetherApp {
     pub creating_collection: bool,
 
     // Addons & Settings
+    pub addons_tab: AddonCatalogTab,
+    pub addons_category: AddonCatalogCategory,
+    pub addons_catalog_search: String,
+    pub addons_catalog_bundle: AddonCatalogBundle,
+    pub addons_catalog_loading: bool,
+    pub addons_installing_urls: HashSet<String>,
+    pub starter_pack_installing: bool,
+    addons_catalog_gen: u64,
     pub settings_tab: SettingsTab,
     pub health_results: Vec<AddonHealthResult>,
     pub health_scanning: bool,
@@ -1766,27 +1972,36 @@ pub struct AetherApp {
     pub person_drawer_bio_expanded: bool,
     person_drawer_gen: u64,
 
-    // Local "Senin Zevkine Göre" Taste Engine
+    // Local "Senin Zevkine Göre" Taste Engine & Dismiss Undo
     pub taste_profile: Option<TasteProfile>,
     pub taste_recs: Vec<MetaSummary>,
     pub taste_recs_loading: bool,
     pub taste_recs_sig: Option<u64>,
+    pub last_dismissed_title: Option<(String, String)>,
     taste_gen: u64,
 
     // Single-Flight Next-Episode Background Stream Prefetcher (0 UI wakeups, 15m TTL)
     prefetched_next_episode: Option<PrefetchedEpisodeStreams>,
     prefetch_in_flight_key: Option<NextEpisodePrefetchKey>,
     prefetch_attempted_key: Option<NextEpisodePrefetchKey>,
+    next_ep_p2p_warmed_key: Option<NextEpisodePrefetchKey>,
     pending_prefetched_video_id: Option<String>,
     pending_prefetched_sub_candidates: Vec<SubtitleCandidate>,
     pending_prefetched_tr_vtt: Option<(SubtitleCandidate, ValidatedSubtitle)>,
     pending_prefetched_skip_segments: Option<Vec<SkipSegment>>,
     demo_chapters_override: Option<Vec<MpvChapter>>,
 
-    // Fresh-PC `libmpv-2.dll` Setup Guide & GitHub Releases Update Checker
+    // Fresh-PC `libmpv-2.dll` Setup Guide & 1-Click GitHub Auto-Updater
     pub libmpv_guide_open: bool,
     pub update_check_busy: bool,
     pub update_check_outcome: Option<UpdateCheckOutcome>,
+    pub update_available: Option<ReleaseInfo>,
+    pub update_notes_expanded: bool,
+    pub update_downloading: bool,
+    pub update_progress: Option<Arc<UpdateProgress>>,
+    pub update_cancel: Option<Arc<AtomicBool>>,
+    pub update_error: Option<String>,
+    update_download_gen: u64,
 
     // Quiet Apple OSD Toast
     pub toast_message: Option<String>,
@@ -1810,12 +2025,14 @@ impl AetherApp {
             session,
             mut library,
             catalog_cache,
+            sub_prefs,
             demo_showcase,
         } = preloaded.unwrap_or_else(|| PreloadedStartupData {
             config: None,
             session: StremioSession::load(),
             library: LibraryStore::load(),
             catalog_cache: CatalogCache::load(),
+            sub_prefs: SubPrefsStore::load(),
             demo_showcase: false,
         });
         let mut config = if demo_showcase {
@@ -1937,6 +2154,7 @@ impl AetherApp {
             trailer_loading: false,
             trailer_source_label: None,
             trailer_gen: 0,
+            trailer_gen_atomic: Arc::new(AtomicU64::new(0)),
             tr_cache: HashMap::new(),
             tr_cache_order: VecDeque::new(),
             tr_in_flight: HashSet::new(),
@@ -1974,6 +2192,7 @@ impl AetherApp {
             cached_continue_watching: Vec::new(),
             cached_stremio_shelf: Vec::new(),
             cached_completed_ids: HashSet::new(),
+            cached_in_library_ids: Arc::new(HashSet::new()),
             cached_filtered_library_sig: None,
             cached_filtered_library: Vec::new(),
             cached_filtered_library_summaries: Vec::new(),
@@ -2002,6 +2221,8 @@ impl AetherApp {
             config_save_lock: Arc::new(Mutex::new(())),
             session_save_gen: Arc::new(AtomicU64::new(0)),
             session_save_lock: Arc::new(Mutex::new(())),
+            sub_prefs_save_gen: Arc::new(AtomicU64::new(0)),
+            sub_prefs_save_lock: Arc::new(Mutex::new(())),
             preview_trailer,
             preview_trailer_state,
             active_preview_frame: None,
@@ -2035,9 +2256,11 @@ impl AetherApp {
             library,
             mpv_state,
             server_health: None,
+            server_health_checked_at: None,
             server_starting: false,
             libmpv_available,
             libmpv_path,
+            video_host_visible: false,
             home_bundle: cached_home,
             home_loading: !has_cached_home,
             home_error: None,
@@ -2124,6 +2347,18 @@ impl AetherApp {
             player_sources_open: false,
             player_shortcuts_open: false,
             always_on_top: false,
+            pip_mode: false,
+            pip_restore: None,
+            sleep_timer_mode: SleepTimerMode::Off,
+            sleep_timer_deadline: None,
+            sleep_timer_gen: 0,
+            last_sleep_countdown_sec: None,
+            temp_sub_gen: 0,
+            temp_sub_restore_hidden: false,
+            pending_arrow_seek_delta: 0.0,
+            pending_arrow_seek_gen: 0,
+            up_next_countdown_started_at: None,
+            last_up_next_countdown_sec: None,
             player_episodes_scroll: ScrollHandle::new(),
             player_sources_scroll: ScrollHandle::new(),
             video_zoom_mode: VideoZoomMode::Fit,
@@ -2147,6 +2382,23 @@ impl AetherApp {
             pending_autoplay_streams: false,
             play_gen: 0,
             canvas_first_click_toggled_pause: false,
+            sub_prefs,
+            active_sub_raw_cues: Vec::new(),
+            active_sub_vtt_path: None,
+            active_sub_lang: None,
+            sub_sync_point_a: None,
+            sub_fps_mismatch_hint: None,
+            sub_duration_warning: None,
+            sub_anchor_sync_busy: false,
+            sub_anchor_sync_result: None,
+            sub_managed_ext_sid: None,
+            active_sub_affine: (1.0, 0.0),
+            active_sub_fingerprint: String::new(),
+            active_sub_is_manual: false,
+            active_sub_manual_label: None,
+            sub_dual_secondary_sid: None,
+            sub_single_tr_vtt_path: None,
+            sub_anchor_gen: 0,
             sub_candidates: Vec::new(),
             sub_loading: false,
             sub_active_index: None,
@@ -2188,6 +2440,14 @@ impl AetherApp {
             },
             new_collection_input: String::new(),
             creating_collection: false,
+            addons_tab: AddonCatalogTab::default(),
+            addons_category: AddonCatalogCategory::default(),
+            addons_catalog_search: String::new(),
+            addons_catalog_bundle: merge_addon_catalog_bundle(Vec::new(), Vec::new(), None),
+            addons_catalog_loading: false,
+            addons_installing_urls: HashSet::new(),
+            starter_pack_installing: false,
+            addons_catalog_gen: 0,
             settings_tab: SettingsTab::Appearance,
             health_results: Vec::new(),
             health_scanning: false,
@@ -2230,10 +2490,12 @@ impl AetherApp {
             taste_recs: Vec::new(),
             taste_recs_loading: false,
             taste_recs_sig: None,
+            last_dismissed_title: None,
             taste_gen: 0,
             prefetched_next_episode: None,
             prefetch_in_flight_key: None,
             prefetch_attempted_key: None,
+            next_ep_p2p_warmed_key: None,
             pending_prefetched_video_id: None,
             pending_prefetched_sub_candidates: Vec::new(),
             pending_prefetched_tr_vtt: None,
@@ -2242,6 +2504,13 @@ impl AetherApp {
             libmpv_guide_open: false,
             update_check_busy: false,
             update_check_outcome: None,
+            update_available: None,
+            update_notes_expanded: false,
+            update_downloading: false,
+            update_progress: None,
+            update_cancel: None,
+            update_error: None,
+            update_download_gen: 0,
             toast_message: None,
             toast_is_error: false,
             toast_gen: 0,
@@ -2274,6 +2543,18 @@ impl AetherApp {
             app.sync_stremio_account(cx);
         } else if !app.library.entries_needing_enrichment(12).is_empty() {
             app.enrich_missing_library_metadata(cx);
+        }
+
+        // Post-update welcome toast when relaunched via 1-click self-updater
+        if !app.demo_showcase {
+            if crate::cli_updated_from_version().is_some() {
+                app.show_toast(
+                    format!("AetherPlayer v{APP_VERSION} sürümüne güncellendi!"),
+                    false,
+                    cx,
+                );
+            }
+            app.schedule_startup_update_check(cx);
         }
         app
     }
@@ -2346,6 +2627,14 @@ impl AetherApp {
             self.cached_continue_watching = self.library.continue_watching(12);
             self.cached_stremio_shelf = self.library.stremio_library_items(18);
             self.cached_completed_ids = self.library.completed_id_set();
+            self.cached_in_library_ids = Arc::new(
+                self.library
+                    .entries
+                    .values()
+                    .filter(|e| e.in_stremio_library || e.status.is_some())
+                    .map(|e| e.id.clone())
+                    .collect(),
+            );
             self.cached_library_version = self.library_version;
         }
 
@@ -2496,16 +2785,28 @@ impl AetherApp {
             }
             out
         };
-        self.cached_home_top_rated_mixed = interleave_metas_dedup(
-            &self.home_bundle.top_rated_movies,
-            &self.home_bundle.top_rated_series,
-            24,
-        );
-        self.cached_home_new_releases_mixed = interleave_metas_dedup(
-            &self.home_bundle.new_releases_movies,
-            &self.home_bundle.new_releases_series,
-            24,
-        );
+        self.cached_home_top_rated_mixed = filter_out_dismissed(
+            interleave_metas_dedup(
+                &self.home_bundle.top_rated_movies,
+                &self.home_bundle.top_rated_series,
+                32,
+            ),
+            &self.config.dismissed_ids,
+        )
+        .into_iter()
+        .take(24)
+        .collect();
+        self.cached_home_new_releases_mixed = filter_out_dismissed(
+            interleave_metas_dedup(
+                &self.home_bundle.new_releases_movies,
+                &self.home_bundle.new_releases_series,
+                32,
+            ),
+            &self.config.dismissed_ids,
+        )
+        .into_iter()
+        .take(24)
+        .collect();
         self.cached_home_version = self.home_data_version;
     }
 
@@ -2779,6 +3080,8 @@ impl AetherApp {
         }
         self.library_save_gen.fetch_add(1, Ordering::SeqCst);
         self.config_save_gen.fetch_add(1, Ordering::SeqCst);
+        self.session_save_gen.fetch_add(1, Ordering::SeqCst);
+        self.sub_prefs_save_gen.fetch_add(1, Ordering::SeqCst);
         {
             let _lib_guard = self.library_save_lock.lock();
             let _ = self.library.save();
@@ -2787,9 +3090,35 @@ impl AetherApp {
             let _cfg_guard = self.config_save_lock.lock();
             let _ = self.config.save();
         }
+        {
+            let _sess_guard = self.session_save_lock.lock();
+            let _ = self.session.save();
+        }
+        {
+            let _sub_guard = self.sub_prefs_save_lock.lock();
+            let _ = self.sub_prefs.save();
+        }
         if !self.library.entries.is_empty() {
             let _ = mirror_portable_backup(&self.config, &self.library);
         }
+    }
+
+    /// Coalesced non-blocking atomic disk write for `sub_prefs.json`.
+    fn persist_sub_prefs_async(&self) {
+        if self.demo_showcase {
+            return;
+        }
+        let gen = self.sub_prefs_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let snapshot = self.sub_prefs.clone();
+        let gen_arc = self.sub_prefs_save_gen.clone();
+        let lock = self.sub_prefs_save_lock.clone();
+        crate::tokio_handle().spawn_blocking(move || {
+            let _guard = lock.lock();
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let _ = snapshot.save();
+        });
     }
 
     /// Coalesced non-blocking atomic disk write for `config.json`.
@@ -3190,6 +3519,20 @@ impl AetherApp {
             .unwrap_or(false)
     }
 
+    fn sync_video_host_visible(&mut self, desired: bool) {
+        if self.video_host_visible != desired {
+            self.video_host_visible = desired;
+            self.mpv.set_video_host_visible(desired);
+        }
+    }
+
+    fn bump_trailer_gen(&mut self) -> u64 {
+        self.trailer_gen = self.trailer_gen.wrapping_add(1);
+        self.trailer_gen_atomic
+            .store(self.trailer_gen, Ordering::SeqCst);
+        self.trailer_gen
+    }
+
     fn on_mpv_playback_event(&mut self, ev: MpvPlaybackEvent, cx: &mut Context<Self>) {
         match ev {
             MpvPlaybackEvent::FailoverSwitching {
@@ -3247,10 +3590,19 @@ impl AetherApp {
                 }
             }
             MpvPlaybackEvent::FileLoaded { .. } => {
+                // P0 #4: Immediately pull live tracks/fps/duration from libmpv BEFORE auto-subtitle selection!
+                self.mpv_state = self.mpv.state();
+                if self.mpv_state.duration > 30.0 && !self.skip_segments.is_empty() {
+                    clamp_open_ended_credits_segments(
+                        &mut self.skip_segments,
+                        self.mpv_state.duration,
+                    );
+                }
                 if !self.playing_trailer && self.sub_pending_auto_apply && !self.sub_loading {
                     self.sub_pending_auto_apply = false;
                     self.run_auto_subtitle_selection(cx);
                 }
+                cx.notify();
             }
             _ => {}
         }
@@ -4841,8 +5193,8 @@ impl AetherApp {
             });
 
         self.open_dropdown = OpenDropdown::None;
-        self.trailer_gen = self.trailer_gen.wrapping_add(1);
-        let gen = self.trailer_gen;
+        let gen = self.bump_trailer_gen();
+        let trailer_gen_atomic = self.trailer_gen_atomic.clone();
         self.trailer_loading = false;
         self.now_playing_meta = Some(meta);
         self.now_playing_episode = None;
@@ -4854,6 +5206,7 @@ impl AetherApp {
         self.demo_chapters_override = None;
         self.hud_pinned_for_demo = false;
         self.up_next_dismissed = true;
+        self.up_next_countdown_started_at = None;
         self.last_auto_skip_id = None;
         self.skip_segments.clear();
         self.sub_candidates.clear();
@@ -4871,15 +5224,27 @@ impl AetherApp {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let play_res = crate::tokio_handle()
                 .spawn_blocking(move || -> anyhow::Result<()> {
+                    if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                        return Ok(());
+                    }
                     mpv.play_url_with_headers(&stream_url, Some(&trailer_title), &headers)?;
+                    if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                        return Ok(());
+                    }
                     let _ = mpv.apply_shader_profile(ShaderProfile::Off);
                     if resume_pos > 1.5 {
                         for _ in 0..24 {
+                            if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                                return Ok(());
+                            }
                             std::thread::sleep(Duration::from_millis(90));
+                            if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                                return Ok(());
+                            }
                             let st = mpv.state();
                             if st.duration > 1.0 && !st.idle {
                                 let target = resume_pos.min((st.duration - 2.0).max(0.0));
-                                if target > 1.0 {
+                                if target > 1.0 && trailer_gen_atomic.load(Ordering::SeqCst) == gen {
                                     let _ = mpv.seek_absolute(target);
                                 }
                                 break;
@@ -4960,16 +5325,54 @@ impl AetherApp {
         }
     }
 
-    fn is_in_up_next_window(&self, time_pos: f64, duration: f64) -> bool {
+    pub fn is_in_up_next_window(&self, time_pos: f64, duration: f64) -> bool {
         if self.playing_trailer
             || self.up_next_dismissed
             || duration <= 60.0
             || self.next_episode_info().is_none()
+            || self.sleep_timer_mode == SleepTimerMode::EndOfEpisode
         {
             return false;
         }
+        let in_end_credits = active_skip_segment(&self.skip_segments, time_pos)
+            .map(|seg| seg.is_end_credits)
+            .unwrap_or(false);
+        if in_end_credits {
+            return true;
+        }
         let remaining = duration - time_pos.max(0.0);
-        remaining > 0.0 && remaining <= 45.0
+        remaining > 0.0 && remaining <= 20.0
+    }
+
+    pub fn up_next_countdown_remaining_secs(&self) -> Option<u64> {
+        if !self.config.auto_play_next_episode
+            || self.sleep_timer_mode == SleepTimerMode::EndOfEpisode
+            || self.up_next_dismissed
+        {
+            return None;
+        }
+        let started = self.up_next_countdown_started_at?;
+        let elapsed = started.elapsed().as_secs();
+        let rem = 10u64.saturating_sub(elapsed);
+        let ep_rem = (self.mpv_state.duration - self.mpv_state.time_pos.max(0.0))
+            .max(0.0)
+            .ceil() as u64;
+        Some(rem.min(ep_rem))
+    }
+
+    fn trigger_sleep_timer_expiry(&mut self, reason_msg: &str, cx: &mut Context<Self>) {
+        self.sleep_timer_mode = SleepTimerMode::Off;
+        self.sleep_timer_deadline = None;
+        self.last_sleep_countdown_sec = None;
+        self.sleep_timer_gen = self.sleep_timer_gen.wrapping_add(1);
+        self.up_next_dismissed = true;
+        self.up_next_countdown_started_at = None;
+        if !self.mpv_state.paused {
+            let _ = self.mpv.set_paused(true);
+            self.mpv_state.paused = true;
+            self.mpv_state.playing = false;
+        }
+        self.show_feedback(reason_msg, false, cx);
     }
 
     fn on_mpv_state_update(&mut self, snapshot: MpvState, cx: &mut Context<Self>) {
@@ -4992,6 +5395,8 @@ impl AetherApp {
         let was_sub_vis = self.mpv_state.sub_visibility;
         let was_width = self.mpv_state.width;
         let was_height = self.mpv_state.height;
+        let was_duration = self.mpv_state.duration;
+        let was_video_fps = self.mpv_state.video_fps;
         let was_shader = self.mpv_state.shader_profile;
         let was_media_title = self.mpv_state.media_title.clone();
         let was_night_mode = self.mpv_state.night_mode_audio;
@@ -5006,6 +5411,7 @@ impl AetherApp {
         let was_osd_some = self.player_osd.is_some();
         let was_xray_open = self.xray_open;
         let was_sub_translating = self.sub_translating;
+        let was_sleep_mode = self.sleep_timer_mode;
 
         let preserved_demo_chapter = if self.demo_chapters_override.is_some() {
             self.mpv_state.current_chapter
@@ -5020,6 +5426,31 @@ impl AetherApp {
                     self.mpv_state.current_chapter = preserved_demo_chapter;
                 }
             }
+        }
+
+        // Clamp open-ended Credits segments once live duration > 30s is known
+        if self.mpv_state.duration > 30.0
+            && !self.skip_segments.is_empty()
+            && (was_duration <= 30.0 || (was_duration - self.mpv_state.duration).abs() > 1.0)
+        {
+            clamp_open_ended_credits_segments(&mut self.skip_segments, self.mpv_state.duration);
+        }
+
+        // Refresh subtitle FPS / duration diagnostics once live duration or video_fps arrives
+        if !self.active_sub_raw_cues.is_empty()
+            && ((was_duration <= 300.0 && self.mpv_state.duration > 300.0)
+                || (was_video_fps <= 1.0 && self.mpv_state.video_fps > 1.0))
+        {
+            let last_end = self
+                .active_sub_raw_cues
+                .last()
+                .map(|c| c.end_sec)
+                .unwrap_or(0.0);
+            let sub_fps_milli = self
+                .sub_active_index
+                .and_then(|idx| self.sub_candidates.get(idx))
+                .and_then(|c| c.fps_milli());
+            self.update_sub_diagnostics(sub_fps_milli, last_end);
         }
 
         // Sync active failover stream metadata & blacklist failed candidates (NO duplicate OSD while Connecting Strip is active!)
@@ -5100,6 +5531,19 @@ impl AetherApp {
             }
         }
 
+        // Sleep Timer (Minutes) expiry check
+        if matches!(self.sleep_timer_mode, SleepTimerMode::Minutes(_)) {
+            if let Some(deadline) = self.sleep_timer_deadline {
+                if Instant::now() >= deadline {
+                    self.trigger_sleep_timer_expiry(
+                        "Uyku zamanlayıcısı doldu — oynatma duraklatıldı",
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+
         // Track playback progress into LibraryStore every 10s ONLY after first_frame_ready & resume seek!
         let reached_new_eof = !was_eof && self.mpv_state.eof_reached;
         if !self.demo_showcase
@@ -5139,8 +5583,18 @@ impl AetherApp {
             }
         }
 
-        // True EOF Up-Next auto-advance for series episodes
+        // End-of-Episode Sleep Timer suppresses Up-Next auto-play cleanly
+        if reached_new_eof && self.sleep_timer_mode == SleepTimerMode::EndOfEpisode {
+            self.trigger_sleep_timer_expiry(
+                "Bölüm sonu — uyku zamanlayıcısı oynatmayı duraklattı",
+                cx,
+            );
+            return;
+        }
+
+        // True EOF Up-Next auto-advance for series episodes (honors config.auto_play_next_episode)
         if reached_new_eof
+            && self.config.auto_play_next_episode
             && !self.up_next_dismissed
             && !self.playing_trailer
             && self.next_episode_info().is_some()
@@ -5193,14 +5647,15 @@ impl AetherApp {
             }
         }
 
-        // Optional Auto-Skip Intro
-        if !self.playing_trailer
-            && self.config.skip_intro_enabled
-            && self.config.auto_skip_intro
-            && self.mpv_state.playing
-        {
+        // Optional Auto-Skip Intro (and Recap if config.auto_skip_recap); NEVER auto-skips Credits/Preview!
+        if !self.playing_trailer && self.config.skip_intro_enabled && self.mpv_state.playing {
             if let Some(seg) = active_skip_segment(&self.skip_segments, self.mpv_state.time_pos) {
-                if self.last_auto_skip_id.as_deref() != Some(seg.id.as_str()) {
+                if should_auto_skip_segment(
+                    seg.kind,
+                    self.config.auto_skip_intro,
+                    self.config.auto_skip_recap,
+                ) && self.last_auto_skip_id.as_deref() != Some(seg.id.as_str())
+                {
                     let target = seg.end_sec;
                     let label = seg.kind.label_tr().to_string();
                     self.last_auto_skip_id = Some(seg.id.clone());
@@ -5210,13 +5665,48 @@ impl AetherApp {
             }
         }
 
-        // Silent single-flight Next-Episode stream prefetcher (0 UI wakeups, 15-min TTL)
+        // Silent single-flight Next-Episode stream prefetcher + <=60s P2P torrent pre-warmup
         self.maybe_prefetch_next_episode_streams(cx);
+        self.maybe_warm_next_episode_p2p();
 
         let now_skip_id = active_skip_segment(&self.skip_segments, self.mpv_state.time_pos)
             .map(|s| s.id.clone());
         let now_up_next_window =
             self.is_in_up_next_window(self.mpv_state.time_pos, self.mpv_state.duration);
+
+        // Manage 10-second Up-Next auto-countdown when entering Up-Next window
+        if now_up_next_window && self.config.auto_play_next_episode && !self.mpv_state.paused {
+            if self.up_next_countdown_started_at.is_none() {
+                self.up_next_countdown_started_at = Some(Instant::now());
+            }
+            if self.up_next_countdown_remaining_secs() == Some(0) {
+                self.play_next_episode(cx);
+                return;
+            }
+        } else if !now_up_next_window || !self.config.auto_play_next_episode {
+            self.up_next_countdown_started_at = None;
+        }
+
+        let up_next_sec_now = if now_up_next_window {
+            self.up_next_countdown_remaining_secs().or_else(|| {
+                Some(
+                    (self.mpv_state.duration - self.mpv_state.time_pos.max(0.0))
+                        .max(0.0)
+                        .ceil() as u64,
+                )
+            })
+        } else {
+            None
+        };
+        let up_next_sec_changed = up_next_sec_now != self.last_up_next_countdown_sec;
+        self.last_up_next_countdown_sec = up_next_sec_now;
+
+        let sleep_countdown_now = self
+            .sleep_timer_remaining_secs()
+            .filter(|&s| s <= 15);
+        let sleep_sec_changed = sleep_countdown_now != self.last_sleep_countdown_sec;
+        self.last_sleep_countdown_sec = sleep_countdown_now;
+
         let now_hud_visible = self.is_hud_effectively_visible();
 
         let state_changed = was_paused != self.mpv_state.paused
@@ -5244,7 +5734,8 @@ impl AetherApp {
             || (was_audio_delay - self.mpv_state.audio_delay).abs() > 0.001
             || was_chapters_len != self.mpv_state.chapters.len()
             || was_current_chapter != self.mpv_state.current_chapter
-            || was_xray_open != self.xray_open;
+            || was_xray_open != self.xray_open
+            || was_sleep_mode != self.sleep_timer_mode;
 
         let should_notify = should_notify_mpv_update(
             matches!(self.route, Route::Player),
@@ -5259,10 +5750,10 @@ impl AetherApp {
                 || self.libmpv_guide_open,
             state_changed,
             was_skip_id != now_skip_id,
-            now_up_next_window,
+            up_next_sec_changed || sleep_sec_changed,
             was_up_next_window != now_up_next_window,
             was_osd_some || self.player_osd.is_some(),
-            was_sub_translating || self.sub_translating,
+            was_sub_translating != self.sub_translating,
         );
 
         if should_notify {
@@ -5327,6 +5818,7 @@ impl AetherApp {
                 .await;
             if let Ok(health) = res {
                 let _ = this.update(cx, |app, cx| {
+                    app.server_health_checked_at = Some(Instant::now());
                     app.server_health = Some(health);
                     cx.notify();
                 });
@@ -5381,6 +5873,7 @@ impl AetherApp {
                             .server_version
                             .clone()
                             .unwrap_or_else(|| "?".to_string());
+                        app.server_health_checked_at = Some(Instant::now());
                         app.server_health = Some(health);
                         if show_feedback {
                             app.show_toast(format!("Akış sunucusu çevrimiçi (v{ver})"), false, cx);
@@ -5390,6 +5883,7 @@ impl AetherApp {
                     }
                     Ok(Err(err)) => {
                         let msg = err.to_string();
+                        app.server_health_checked_at = Some(Instant::now());
                         app.server_health = Some(ServerHealth {
                             online: false,
                             base_url,
@@ -5461,8 +5955,14 @@ impl AetherApp {
 
     fn cancel_pending_playback_and_subtitle_tasks(&mut self) {
         self.play_gen = self.play_gen.wrapping_add(1);
-        self.trailer_gen = self.trailer_gen.wrapping_add(1);
+        self.bump_trailer_gen();
         self.sub_search_gen = self.sub_search_gen.wrapping_add(1);
+        self.sub_anchor_gen = self.sub_anchor_gen.wrapping_add(1);
+        self.sub_anchor_sync_busy = false;
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
+        self.pending_arrow_seek_gen = self.pending_arrow_seek_gen.wrapping_add(1);
+        self.pending_arrow_seek_delta = 0.0;
         self.pending_autoplay_streams = false;
         self.detail_play_preparing = false;
         self.player_recovery_open = false;
@@ -5518,8 +6018,13 @@ impl AetherApp {
             if matches!(route, Route::Library) {
                 self.prewarm_library_turkish(cx);
             }
-            if matches!(route, Route::Addons) && self.health_results.is_empty() {
-                self.refresh_server_health(cx);
+            if matches!(route, Route::Addons) {
+                if self.health_results.is_empty() {
+                    self.refresh_server_health(cx);
+                }
+                if self.addons_catalog_bundle.fetched_at.is_none() && !self.addons_catalog_loading {
+                    self.refresh_addon_catalog(false, cx);
+                }
             }
             if matches!(route, Route::Settings) {
                 self.refresh_local_ai_status_async(cx);
@@ -6236,7 +6741,9 @@ impl AetherApp {
     }
 
     pub fn refresh_taste_recommendations(&mut self, cx: &mut Context<Self>) {
-        let Some(profile) = compute_taste_profile(&self.library) else {
+        let Some(profile) =
+            compute_taste_profile_with_dismissed(&self.library, &self.config.dismissed_ids)
+        else {
             let had_any = self.taste_profile.is_some()
                 || !self.taste_recs.is_empty()
                 || self.taste_recs_loading
@@ -6280,7 +6787,7 @@ impl AetherApp {
                         preferred_era,
                         &media_type,
                         &watched_ids,
-                        20,
+                        24,
                     )
                     .await
                 })
@@ -6292,8 +6799,9 @@ impl AetherApp {
                 }
                 app.taste_recs_loading = false;
                 if let Ok(Ok(recs)) = res {
-                    let prewarm = recs.clone();
-                    app.taste_recs = recs;
+                    let filtered = filter_out_dismissed(recs, &app.config.dismissed_ids);
+                    let prewarm = filtered.clone();
+                    app.taste_recs = filtered;
                     app.prewarm_turkish_for_summaries(&prewarm, 14, cx);
                 }
                 cx.notify();
@@ -6356,11 +6864,45 @@ impl AetherApp {
         self.show_toast("Uygulama klasörü açılıyor...", false, cx);
     }
 
+    fn schedule_startup_update_check(&self, cx: &mut Context<Self>) {
+        if self.demo_showcase
+            || !self.config.auto_check_updates
+            || std::env::args().any(|a| a == "--smoke-test")
+        {
+            return;
+        }
+        let http = ai_subtitle_pooled_client().clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let outcome = crate::tokio_handle()
+                .spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    check_latest_github_release(&http).await
+                })
+                .await
+                .unwrap_or(UpdateCheckOutcome::Unavailable);
+
+            let _ = this.update(cx, |app, cx| {
+                if let UpdateCheckOutcome::UpdateAvailable(info) = outcome {
+                    app.update_check_outcome =
+                        Some(UpdateCheckOutcome::UpdateAvailable(info.clone()));
+                    let dismissed = app.config.dismissed_update_version.as_deref()
+                        == Some(info.version.as_str());
+                    if !dismissed {
+                        app.update_available = Some(info);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn check_for_app_updates(&mut self, cx: &mut Context<Self>) {
         if self.update_check_busy {
             return;
         }
         self.update_check_busy = true;
+        self.update_error = None;
         cx.notify();
 
         let http = ai_subtitle_pooled_client().clone();
@@ -6370,11 +6912,169 @@ impl AetherApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.update_check_busy = false;
-                app.update_check_outcome = Some(res.unwrap_or(UpdateCheckOutcome::Unavailable));
+                let outcome = res.unwrap_or(UpdateCheckOutcome::Unavailable);
+                if let UpdateCheckOutcome::UpdateAvailable(ref info) = outcome {
+                    app.update_available = Some(info.clone());
+                    if app.config.dismissed_update_version.as_deref()
+                        == Some(info.version.as_str())
+                    {
+                        app.config.dismissed_update_version = None;
+                        app.persist_config_async();
+                    }
+                }
+                app.update_check_outcome = Some(outcome);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn start_in_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(info) = self.update_available.clone().or_else(|| {
+            match &self.update_check_outcome {
+                Some(UpdateCheckOutcome::UpdateAvailable(r)) => Some(r.clone()),
+                _ => None,
+            }
+        }) else {
+            self.show_toast("Yüklenecek yeni sürüm bulunamadı", true, cx);
+            return;
+        };
+
+        let target_exe = match can_self_update_in_place() {
+            Ok(p) => p,
+            Err(reason) => {
+                self.update_error = Some(reason.clone());
+                self.show_toast(reason, true, cx);
+                return;
+            }
+        };
+
+        if let Some(prev) = self.update_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.update_download_gen = self.update_download_gen.wrapping_add(1);
+        let gen = self.update_download_gen;
+        let progress = Arc::new(UpdateProgress::new(info.zip_asset_size.unwrap_or(0)));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        self.update_downloading = true;
+        self.update_error = None;
+        self.update_progress = Some(progress.clone());
+        self.update_cancel = Some(cancel.clone());
+        cx.notify();
+
+        // Live UI progress ticker while downloading & verifying SHA-256
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            loop {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    })
+                    .await;
+                let keep_ticking = this
+                    .update(cx, |app, cx| {
+                        if app.update_download_gen == gen && app.update_downloading {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_ticking {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let cancel_check = cancel.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    download_and_stage_update(&info, &target_exe, progress, cancel).await
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.update_download_gen != gen {
+                    return;
+                }
+                match res {
+                    Ok(Ok(staged)) => {
+                        // Full clean shutdown BEFORE atomic Win32 MoveFileExW binary swap & relaunch
+                        app.flush_user_data_sync();
+                        if let Some(ai_cancel) = app.local_ai_install_cancel.take() {
+                            ai_cancel.store(true, Ordering::Relaxed);
+                        }
+                        stop_builtin_local_ai();
+                        app.mpv.close_window();
+                        shutdown_managed_streaming_server();
+
+                        match apply_staged_update_and_spawn(&staged) {
+                            Ok(()) => {
+                                std::process::exit(0);
+                            }
+                            Err(err) => {
+                                app.update_downloading = false;
+                                app.update_cancel = None;
+                                let msg = format!("Güncelleme uygulanamadı: {err}");
+                                app.update_error = Some(msg.clone());
+                                app.show_toast(msg, true, cx);
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        app.update_downloading = false;
+                        app.update_cancel = None;
+                        if cancel_check.load(Ordering::Relaxed) {
+                            app.update_error = None;
+                            app.show_toast("Güncelleme iptal edildi", false, cx);
+                        } else {
+                            let msg = format!("Güncelleme indirilemedi: {err}");
+                            app.update_error = Some(msg.clone());
+                            app.show_toast(msg, true, cx);
+                        }
+                    }
+                    Err(err) => {
+                        app.update_downloading = false;
+                        app.update_cancel = None;
+                        let msg = format!("Güncelleme görevi hatası: {err}");
+                        app.update_error = Some(msg.clone());
+                        app.show_toast(msg, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_in_app_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.update_download_gen = self.update_download_gen.wrapping_add(1);
+        self.update_downloading = false;
+        self.update_progress = None;
+        self.update_error = None;
+        self.show_toast("Güncelleme iptal edildi", false, cx);
+    }
+
+    pub fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(info) = self.update_available.take() {
+            self.config.dismissed_update_version = Some(info.version);
+            self.persist_config_async();
+        }
+        self.update_notes_expanded = false;
+        cx.notify();
+    }
+
+    pub fn toggle_update_notes(&mut self, cx: &mut Context<Self>) {
+        self.update_notes_expanded = !self.update_notes_expanded;
+        cx.notify();
     }
 
     pub fn open_release_download_url(&mut self, url: String, cx: &mut Context<Self>) {
@@ -6502,6 +7202,122 @@ impl AetherApp {
             format!("{} — Kütüphanemden çıkarıldı", meta.name)
         };
         self.show_toast(msg, false, cx);
+    }
+
+    pub fn toggle_item_in_library(&mut self, item: &MetaSummary, cx: &mut Context<Self>) {
+        self.toggle_summary_in_library(item, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn toggle_episode_watched(
+        &mut self,
+        id: &str,
+        media_type: &str,
+        title: &str,
+        poster: Option<String>,
+        season: u32,
+        episode: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let watched = self
+            .library
+            .toggle_episode_watched(id, media_type, title, poster, season, episode);
+        self.persist_library_async();
+        self.refresh_calendar_schedule(false, cx);
+        self.refresh_taste_recommendations(cx);
+        let msg = if watched {
+            format!("S{season} E{episode} izlendi olarak işaretlendi")
+        } else {
+            format!("S{season} E{episode} izlenmedi olarak işaretlendi")
+        };
+        self.show_toast(msg, false, cx);
+    }
+
+    pub fn toggle_season_watched(&mut self, season: u32, cx: &mut Context<Self>) {
+        let Some(meta) = self
+            .detail_meta
+            .clone()
+            .or_else(|| self.now_playing_meta.clone())
+        else {
+            return;
+        };
+        let episodes: Vec<u32> = meta
+            .episodes
+            .iter()
+            .filter(|e| e.season == season)
+            .map(|e| e.episode)
+            .collect();
+        if episodes.is_empty() {
+            return;
+        }
+        let all_watched = self
+            .library
+            .is_season_all_watched(&meta.id, season, &episodes);
+        let next_watched = !all_watched;
+        self.library.set_season_watched(
+            &meta.id,
+            &meta.media_type,
+            &meta.name,
+            meta.poster.clone(),
+            season,
+            &episodes,
+            next_watched,
+        );
+        self.persist_library_async();
+        self.refresh_calendar_schedule(false, cx);
+        self.refresh_taste_recommendations(cx);
+        let msg = if next_watched {
+            format!("Sezon {season} tamamı izlendi")
+        } else {
+            format!("Sezon {season} izlendi işaretleri kaldırıldı")
+        };
+        self.show_toast(msg, false, cx);
+    }
+
+    pub fn dismiss_recommendation(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
+        if !self.config.dismiss_title(id) {
+            return;
+        }
+        self.last_dismissed_title = Some((id.to_string(), title.to_string()));
+        self.persist_config_async();
+        self.taste_recs =
+            filter_out_dismissed(std::mem::take(&mut self.taste_recs), &self.config.dismissed_ids);
+        self.home_data_version = self.home_data_version.wrapping_add(1);
+        self.rebuild_home_caches();
+        self.taste_recs_sig = None;
+        self.refresh_taste_recommendations(cx);
+        self.show_toast(format!("{title} önerilerden gizlendi"), false, cx);
+    }
+
+    pub fn undo_last_dismiss(&mut self, cx: &mut Context<Self>) {
+        let Some((id, title)) = self.last_dismissed_title.take() else {
+            return;
+        };
+        self.config.undismiss_title(&id);
+        self.persist_config_async();
+        self.home_data_version = self.home_data_version.wrapping_add(1);
+        self.rebuild_home_caches();
+        self.taste_recs_sig = None;
+        self.refresh_taste_recommendations(cx);
+        self.show_toast(format!("{title} tekrar önerilere eklendi"), false, cx);
+    }
+
+    pub fn remove_watch_history_item(
+        &mut self,
+        id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.remove_watch_history_entry(id, season, episode);
+        self.persist_library_async();
+        self.show_toast("İzleme geçmişi kaydı silindi", false, cx);
+    }
+
+    pub fn clear_watch_history(&mut self, cx: &mut Context<Self>) {
+        self.library.clear_watch_history();
+        self.persist_library_async();
+        self.show_toast("İzleme geçmişi temizlendi", false, cx);
     }
 
     pub fn open_library_tab(&mut self, tab: LibraryFilterTab, cx: &mut Context<Self>) {
@@ -8057,7 +8873,63 @@ impl AetherApp {
         self.prefetched_next_episode = None;
         self.prefetch_in_flight_key = None;
         self.prefetch_attempted_key = None;
+        self.next_ep_p2p_warmed_key = None;
         self.stream_ram_cache.clear();
+    }
+
+    /// Triggers non-blocking P2P torrent tracker registration for the prefetched next episode
+    /// once `<= 60s` remain in the current episode so episode transition starts at full swarm speed.
+    fn maybe_warm_next_episode_p2p(&mut self) {
+        if self.playing_trailer
+            || !self.mpv_state.playing
+            || !self.mpv_state.duration.is_finite()
+            || self.mpv_state.duration < 120.0
+        {
+            return;
+        }
+        let remaining = self.mpv_state.duration - self.mpv_state.time_pos.max(0.0);
+        if remaining > 60.0 || remaining <= 0.0 {
+            return;
+        }
+        let Some(ref cached) = self.prefetched_next_episode else {
+            return;
+        };
+        if self.next_ep_p2p_warmed_key.as_ref() == Some(&cached.key) {
+            return;
+        }
+        let bridge = self.streaming_bridge.clone();
+        let top_p2p = cached
+            .rank
+            .best
+            .iter()
+            .chain(cached.rank.ranked.iter())
+            .find_map(|cand| {
+                let resolved = bridge.resolve_addon_stream(&cand.stream).ok()?;
+                if !resolved.requires_server {
+                    return None;
+                }
+                let hash = resolved.info_hash?;
+                let mut sources = cand.stream.sources.clone();
+                if let Some(raw_url) = cand.stream.url.as_deref() {
+                    if raw_url
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("magnet:?")
+                    {
+                        if let Ok((_, magnet_trackers)) = resolve_magnet_info_hash(raw_url) {
+                            sources.extend(magnet_trackers);
+                        }
+                    }
+                }
+                Some((hash, sources))
+            });
+
+        self.next_ep_p2p_warmed_key = Some(cached.key.clone());
+        if let Some((hash, sources)) = top_p2p {
+            crate::tokio_handle().spawn(async move {
+                let _ = bridge.warm_register_torrent_async(&hash, &sources).await;
+            });
+        }
     }
 
     fn build_rank_context_for(
@@ -9224,6 +10096,233 @@ impl AetherApp {
         }
     }
 
+    pub fn toggle_pip_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pip_mode {
+            self.exit_pip_mode_if_active(Some(window), cx);
+            return;
+        }
+        if !matches!(self.route, Route::Player) && !self.has_active_playback_session() {
+            self.show_toast("Mini oynatıcı yalnızca video oynatırken açılır", false, cx);
+            return;
+        }
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.close_all_player_popovers();
+        let hwnd = self
+            .gpui_hwnd
+            .or_else(crate::player::discover_gpui_hwnd_on_current_thread);
+        if let Some(h) = hwnd {
+            self.gpui_hwnd = Some(h);
+            if let Some(restore) = enter_pip_mode(h, self.always_on_top) {
+                self.pip_restore = Some(restore);
+                self.pip_mode = true;
+                self.always_on_top = true;
+                self.show_player_osd("Mini Oynatıcı (PiP)", cx);
+                return;
+            }
+        }
+        self.show_toast("Mini oynatıcı penceresi başlatılamadı", true, cx);
+    }
+
+    pub fn exit_pip_mode_if_active(
+        &mut self,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pip_mode {
+            return;
+        }
+        let restore = self.pip_restore.take();
+        self.pip_mode = false;
+        if let (Some(hwnd), Some(ref state)) = (self.gpui_hwnd, &restore) {
+            exit_pip_mode(hwnd, state);
+            self.always_on_top = state.was_always_on_top;
+        }
+        if matches!(self.route, Route::Player) {
+            self.wake_player_hud(cx);
+            self.show_player_osd("Normal Pencere", cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn start_pip_window_drag(&self) {
+        if self.pip_mode {
+            if let Some(hwnd) = self.gpui_hwnd {
+                begin_pip_window_drag(hwnd);
+            }
+        }
+    }
+
+    pub fn set_sleep_timer(&mut self, mode: SleepTimerMode, cx: &mut Context<Self>) {
+        self.sleep_timer_gen = self.sleep_timer_gen.wrapping_add(1);
+        let gen = self.sleep_timer_gen;
+        self.last_sleep_countdown_sec = None;
+        match mode {
+            SleepTimerMode::Off => {
+                self.sleep_timer_mode = SleepTimerMode::Off;
+                self.sleep_timer_deadline = None;
+                self.show_feedback("Uyku zamanlayıcısı kapatıldı", false, cx);
+            }
+            SleepTimerMode::EndOfEpisode => {
+                self.sleep_timer_mode = SleepTimerMode::EndOfEpisode;
+                self.sleep_timer_deadline = None;
+                self.up_next_countdown_started_at = None;
+                self.show_feedback("Uyku zamanlayıcısı: Bölüm sonunda duraklat", false, cx);
+            }
+            SleepTimerMode::Minutes(mins) => {
+                let clamped = mins.clamp(1, 360);
+                let total_secs = u64::from(clamped) * 60;
+                self.sleep_timer_mode = SleepTimerMode::Minutes(clamped);
+                self.sleep_timer_deadline = Some(Instant::now() + Duration::from_secs(total_secs));
+                self.show_feedback(format!("Uyku zamanlayıcısı: {clamped} dk"), false, cx);
+                self.spawn_sleep_timer_deadline_wakeup(gen, total_secs, cx);
+            }
+        }
+    }
+
+    pub fn extend_sleep_timer_15m(&mut self, cx: &mut Context<Self>) {
+        self.sleep_timer_gen = self.sleep_timer_gen.wrapping_add(1);
+        let gen = self.sleep_timer_gen;
+        let now = Instant::now();
+        let base = self
+            .sleep_timer_deadline
+            .filter(|&dl| dl > now)
+            .unwrap_or(now);
+        let next_deadline = base + Duration::from_secs(15 * 60);
+        let rem_secs = next_deadline.saturating_duration_since(now).as_secs();
+        let rem_mins = ((rem_secs + 59) / 60).max(1) as u32;
+        self.sleep_timer_mode = SleepTimerMode::Minutes(rem_mins);
+        self.sleep_timer_deadline = Some(next_deadline);
+        self.last_sleep_countdown_sec = None;
+        self.show_feedback("Uyku zamanlayıcısı +15 dk uzatıldı", false, cx);
+        self.spawn_sleep_timer_deadline_wakeup(gen, rem_secs, cx);
+    }
+
+    fn spawn_sleep_timer_deadline_wakeup(
+        &self,
+        gen: u64,
+        total_secs: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            if total_secs > 15 {
+                let wait_until_pill = total_secs - 15;
+                let _ = crate::tokio_handle()
+                    .spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(wait_until_pill)).await;
+                    })
+                    .await;
+                let still_active = this
+                    .update(cx, |app, cx| {
+                        if app.sleep_timer_gen == gen {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    return;
+                }
+            }
+            let final_wait = total_secs.min(15);
+            for _ in 0..=final_wait {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    })
+                    .await;
+                let done = this
+                    .update(cx, |app, cx| {
+                        if app.sleep_timer_gen != gen {
+                            return true;
+                        }
+                        if let Some(dl) = app.sleep_timer_deadline {
+                            if Instant::now() >= dl {
+                                app.trigger_sleep_timer_expiry(
+                                    "Uyku zamanlayıcısı doldu — oynatma duraklatıldı",
+                                    cx,
+                                );
+                                return true;
+                            }
+                            cx.notify();
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn sleep_timer_remaining_secs(&self) -> Option<u64> {
+        match self.sleep_timer_mode {
+            SleepTimerMode::Off => None,
+            SleepTimerMode::Minutes(_) => self
+                .sleep_timer_deadline
+                .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs()),
+            SleepTimerMode::EndOfEpisode => {
+                if self.mpv_state.duration > 30.0 {
+                    Some(
+                        (self.mpv_state.duration - self.mpv_state.time_pos.max(0.0))
+                            .max(0.0)
+                            .ceil() as u64,
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Apple TV+ "Ne Dedi?" (`R` key): rewinds 10 seconds and, if subtitles are currently
+    /// hidden while a subtitle track exists, temporarily turns them on for 15 seconds.
+    pub fn what_did_they_say(&mut self, cx: &mut Context<Self>) {
+        let _ = self.mpv.seek_relative(-10.0);
+        self.wake_player_hud(cx);
+        let has_sub_track = self.mpv_state.active_sid.is_some()
+            || self
+                .mpv_state
+                .tracks
+                .iter()
+                .any(|t| t.track_type == "sub");
+        if !self.mpv_state.sub_visibility && has_sub_track {
+            let _ = self.mpv.set_sub_visibility(true);
+            self.mpv_state.sub_visibility = true;
+            self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+            self.temp_sub_restore_hidden = true;
+            let gen = self.temp_sub_gen;
+            self.show_player_osd("Ne Dedi? -10 sn · Altyazı 15 sn açık", cx);
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _ = crate::tokio_handle()
+                    .spawn(async {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.temp_sub_gen == gen && app.temp_sub_restore_hidden {
+                        app.temp_sub_restore_hidden = false;
+                        let _ = app.mpv.set_sub_visibility(false);
+                        app.mpv_state.sub_visibility = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.show_player_osd("Ne Dedi? -10 sn", cx);
+        }
+    }
+
     // ========================================================================
     // FULL-WINDOW CINEMA PLAYER ROUTE, HUD AUTO-HIDE, DRAG-SEEK & POPOVERS
     // ========================================================================
@@ -9242,6 +10341,7 @@ impl AetherApp {
         self.active_input = ActiveInput::None;
         self.input_select_all = false;
         self.up_next_dismissed = false;
+        self.up_next_countdown_started_at = None;
         self.hud_visible = true;
         self.wake_player_hud(cx);
         if self.mpv.is_gpu_direct_surface() {
@@ -9251,7 +10351,7 @@ impl AetherApp {
                     self.window_bg_transparent = true;
                 }
             }
-            self.mpv.set_video_host_visible(true);
+            self.sync_video_host_visible(true);
         }
         if let Some(w) = window_opt {
             w.focus(&self.focus_handle, cx);
@@ -9302,6 +10402,7 @@ impl AetherApp {
         self.pending_resume_pos = None;
 
         let mut window_opt = window;
+        self.exit_pip_mode_if_active(window_opt.as_deref_mut(), cx);
         if let Some(w) = window_opt.as_deref() {
             if w.is_fullscreen() {
                 w.toggle_fullscreen();
@@ -9318,8 +10419,9 @@ impl AetherApp {
         self.playing_trailer = false;
         self.trailer_source_label = None;
         self.player_osd = None;
+        self.up_next_countdown_started_at = None;
         self.pause_xray_gen = self.pause_xray_gen.wrapping_add(1);
-        self.mpv.set_video_host_visible(false);
+        self.sync_video_host_visible(false);
         if let Some(w) = window_opt.as_deref_mut() {
             if self.window_bg_transparent {
                 w.set_background_appearance(WindowBackgroundAppearance::Opaque);
@@ -9663,6 +10765,9 @@ impl AetherApp {
     }
 
     pub fn toggle_cinema_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pip_mode {
+            self.exit_pip_mode_if_active(Some(window), cx);
+        }
         let will_be_fs = !window.is_fullscreen();
         window.toggle_fullscreen();
         self.wake_player_hud(cx);
@@ -9678,7 +10783,12 @@ impl AetherApp {
 
     pub fn set_video_zoom_mode(&mut self, mode: VideoZoomMode, cx: &mut Context<Self>) {
         self.video_zoom_mode = mode;
-        let _ = self.mpv.set_panscan(mode.panscan());
+        let panscan = mode.panscan();
+        let aspect = mode.aspect_override();
+        let _ = self.mpv.set_panscan(panscan);
+        let _ = self.mpv.set_video_aspect_override(aspect);
+        self.mpv_state.panscan = panscan;
+        self.mpv_state.video_aspect_override = aspect.to_string();
         self.wake_player_hud(cx);
         self.show_player_osd(format!("Oran · {}", mode.label_tr()), cx);
     }
@@ -9792,10 +10902,12 @@ impl AetherApp {
                 if let Some(ratio) = Self::ratio_from_bounds(&self.seekbar_bounds, ev.position.x) {
                     self.seek_preview_ratio = Some(ratio);
                     if self.mpv_state.duration > 0.0
-                        && self.last_drag_seek_dispatch.elapsed() >= Duration::from_millis(80)
+                        && self.last_drag_seek_dispatch.elapsed() >= Duration::from_millis(120)
                     {
                         self.last_drag_seek_dispatch = Instant::now();
-                        let _ = self.mpv.seek_absolute(ratio * self.mpv_state.duration);
+                        let _ = self
+                            .mpv
+                            .seek_absolute_keyframes(ratio * self.mpv_state.duration);
                     }
                     cx.notify();
                 }
@@ -9977,6 +11089,18 @@ impl AetherApp {
             },
         ];
         self.sub_active_index = Some(0);
+        self.active_sub_raw_cues = vec![
+            SubtitleCue {
+                start_sec: 44.0,
+                end_sec: 47.5,
+                text: "War. War never changes.".to_string(),
+            },
+            SubtitleCue {
+                start_sec: 48.0,
+                end_sec: 52.0,
+                text: "Okay dokey. Let's see what's out there.".to_string(),
+            },
+        ];
         self.sub_status_msg =
             Some("Türkçe altyazı yok · 3 İngilizce kaynak AI çeviriye hazır".to_string());
     }
@@ -10132,7 +11256,7 @@ impl AetherApp {
         if self.mpv.is_gpu_direct_surface() {
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             self.window_bg_transparent = true;
-            self.mpv.set_video_host_visible(true);
+            self.sync_video_host_visible(true);
         } else {
             let vp = window.viewport_size();
             let sf = window.scale_factor();
@@ -10585,8 +11709,8 @@ impl AetherApp {
             );
             return;
         }
-        self.trailer_gen = self.trailer_gen.wrapping_add(1);
-        let gen = self.trailer_gen;
+        let gen = self.bump_trailer_gen();
+        let trailer_gen_atomic = self.trailer_gen_atomic.clone();
         self.trailer_loading = true;
         if !self.demo_showcase {
             self.show_toast(format!("{} — Fragman hazırlanıyor...", meta.name), false, cx);
@@ -10675,18 +11799,32 @@ impl AetherApp {
 
                     let play_res = crate::tokio_handle()
                         .spawn_blocking(move || -> anyhow::Result<()> {
+                            if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                                return Ok(());
+                            }
                             mpv.play_url_with_headers(&stream_url, Some(&trailer_title), &headers)?;
+                            if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                                return Ok(());
+                            }
                             let _ = mpv.apply_shader_profile(ShaderProfile::Off);
                             if is_demo_showcase {
                                 if !mpv.state().muted {
-                                    let _ = mpv.toggle_mute();
+                                    let _ = mpv.set_muted(true);
                                 }
                                 if showcase_seek_sec > 0.5 {
                                     for _ in 0..60 {
+                                        if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                                            return Ok(());
+                                        }
                                         std::thread::sleep(Duration::from_millis(100));
+                                        if trailer_gen_atomic.load(Ordering::SeqCst) != gen {
+                                            return Ok(());
+                                        }
                                         let st = mpv.state();
                                         if !st.idle && st.duration > showcase_seek_sec {
-                                            let _ = mpv.seek_absolute(showcase_seek_sec);
+                                            if trailer_gen_atomic.load(Ordering::SeqCst) == gen {
+                                                let _ = mpv.seek_absolute(showcase_seek_sec);
+                                            }
                                             std::thread::sleep(Duration::from_millis(250));
                                             break;
                                         }
@@ -10763,6 +11901,8 @@ impl AetherApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // P1 #4: Immediately invalidate any in-flight trailer seek loop before starting feature playback!
+        self.bump_trailer_gen();
         let Some(meta) = self.now_playing_meta.clone() else {
             self.exit_player_to_previous(window, true, cx);
             return;
@@ -10962,6 +12102,7 @@ impl AetherApp {
         }
 
         self.play_gen = self.play_gen.wrapping_add(1);
+        self.bump_trailer_gen();
         let gen = self.play_gen;
 
         let needs_server = prepared_candidates
@@ -10972,6 +12113,11 @@ impl AetherApp {
             .as_ref()
             .map(|h| h.online)
             .unwrap_or(false);
+        let server_recently_verified = server_known_online
+            && self
+                .server_health_checked_at
+                .map(|t| t.elapsed() < Duration::from_secs(30))
+                .unwrap_or(false);
 
         if needs_server && !server_known_online {
             self.server_starting = true;
@@ -11012,10 +12158,11 @@ impl AetherApp {
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             // 1. Auto-start / auto-heal local streaming server and warm-register trackers on Tokio.
+            //    Skip localhost RTT probe completely when server was confirmed online < 30s ago!
             let mut server_online = true;
             let mut server_start_err: Option<String> = None;
 
-            if needs_server {
+            if needs_server && !server_recently_verified {
                 let bridge_start = bridge.clone();
                 let start_res = crate::tokio_handle()
                     .spawn(async move { bridge_start.ensure_server_running_async().await })
@@ -11026,6 +12173,7 @@ impl AetherApp {
                         server_online = health.online;
                         let _ = this.update(cx, |app, cx| {
                             app.server_starting = false;
+                            app.server_health_checked_at = Some(Instant::now());
                             app.server_health = Some(health);
                             cx.notify();
                         });
@@ -11037,6 +12185,7 @@ impl AetherApp {
                         let base_url = bridge.base_url().to_string();
                         let _ = this.update(cx, |app, cx| {
                             app.server_starting = false;
+                            app.server_health_checked_at = Some(Instant::now());
                             app.server_health = Some(ServerHealth {
                                 online: false,
                                 base_url,
@@ -11148,23 +12297,22 @@ impl AetherApp {
                 }
             });
 
-            // 2. Always launch via `start_with_resolved_failover` (even for 1 candidate!) so
-            //    the Wave 1 stall watchdog ALWAYS runs and flips `failover.exhausted = true` on timeout.
+            // 2. Apply subtitle style, night-mode audio & content-aware shader UNCONDITIONALLY
+            //    BEFORE `loadfile` (fixes P1 #7 stuck shader when `auto_shader` is disabled and
+            //    avoids post-load shader pipeline recompilation stalls!), then launch failover.
             let launch_res = crate::tokio_handle()
                 .spawn_blocking(move || -> anyhow::Result<()> {
+                    let _ = mpv.apply_sub_style(sub_style);
+                    let _ = mpv.set_sub_scale(sub_scale);
+                    let _ = mpv.set_sub_pos(sub_pos);
+                    let _ = mpv.set_night_mode_audio(night_mode_audio);
+                    let _ = mpv.apply_shader_profile(recommended_shader);
+
                     mpv.start_with_resolved_failover(
                         resolved_list,
                         Some(&playback_title),
                         0,
                     )?;
-
-                    let _ = mpv.apply_sub_style(sub_style);
-                    let _ = mpv.set_sub_scale(sub_scale);
-                    let _ = mpv.set_sub_pos(sub_pos);
-                    let _ = mpv.set_night_mode_audio(night_mode_audio);
-                    if auto_shader {
-                        let _ = mpv.apply_shader_profile(recommended_shader);
-                    }
                     Ok(())
                 })
                 .await;
@@ -11227,10 +12375,13 @@ impl AetherApp {
                         .await
                 })
                 .await;
-            if let Ok(segs) = res {
+            if let Ok(mut segs) = res {
                 let _ = this.update(cx, |app, cx| {
                     if app.play_gen != expected_play_gen {
                         return;
+                    }
+                    if app.mpv_state.duration > 30.0 {
+                        clamp_open_ended_credits_segments(&mut segs, app.mpv_state.duration);
                     }
                     app.skip_segments = segs;
                     cx.notify();
@@ -11275,6 +12426,40 @@ impl AetherApp {
         }
     }
 
+    /// Coalesces rapid `Left`/`Right` arrow key repeats over a `120ms` window so holding an
+    /// arrow key accumulates a single clean `seek_relative` command with instant OSD preview.
+    pub fn mpv_seek_rel_coalesced(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.pending_arrow_seek_delta += delta;
+        let total = self.pending_arrow_seek_delta;
+        self.pending_arrow_seek_gen = self.pending_arrow_seek_gen.wrapping_add(1);
+        let gen = self.pending_arrow_seek_gen;
+        if matches!(self.route, Route::Player) {
+            self.wake_player_hud(cx);
+            let sign = if total >= 0.0 { "+" } else { "" };
+            self.show_player_osd(format!("{sign}{:.0} sn", total), cx);
+        }
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let _ = crate::tokio_handle()
+                .spawn(async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.pending_arrow_seek_gen != gen {
+                    return;
+                }
+                let seek_delta = std::mem::take(&mut app.pending_arrow_seek_delta);
+                if seek_delta.abs() > 0.01 {
+                    if let Err(err) = app.mpv.seek_relative(seek_delta) {
+                        app.show_toast(format!("Sarım uygulanamadı: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn mpv_seek_abs(&mut self, secs: f64, cx: &mut Context<Self>) {
         if let Err(err) = self.mpv.seek_absolute(secs) {
             self.show_toast(format!("Konuma gidilemedi: {err}"), true, cx);
@@ -11284,7 +12469,7 @@ impl AetherApp {
     pub fn mpv_set_volume(&mut self, volume: f64, cx: &mut Context<Self>) {
         let clamped = volume.clamp(0.0, 200.0);
         if self.mpv_state.muted && clamped > 0.0 {
-            let _ = self.mpv.toggle_mute();
+            let _ = self.mpv.set_muted(false);
             self.mpv_state.muted = false;
         }
         let _ = self.mpv.set_volume(clamped);
@@ -11559,6 +12744,9 @@ impl AetherApp {
     }
 
     pub fn mpv_toggle_sub_visibility(&mut self, cx: &mut Context<Self>) {
+        // Cancel any active "Ne Dedi?" temporary auto-hide timer when user toggles visibility manually
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
         let next = match self.mpv.toggle_sub_visibility() {
             Ok(vis) => vis,
             Err(_) => !self.mpv_state.sub_visibility,
@@ -11600,10 +12788,19 @@ impl AetherApp {
 
     pub fn mpv_stop(&mut self, cx: &mut Context<Self>) {
         self.reset_ai_subtitle_state();
+        self.pending_arrow_seek_gen = self.pending_arrow_seek_gen.wrapping_add(1);
+        self.pending_arrow_seek_delta = 0.0;
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
+        self.up_next_countdown_started_at = None;
         self.mpv.cancel_failover();
         let _ = self.mpv.stop();
         self.mpv.clear_frame();
-        self.mpv.set_video_host_visible(false);
+        self.mpv_state.active_url = None;
+        self.mpv_state.first_frame_ready = false;
+        self.mpv_state.idle = true;
+        self.mpv_state.playing = false;
+        self.sync_video_host_visible(false);
         self.active_failover_streams.clear();
         self.last_failover_osd_idx = None;
         self.evict_active_video_frame(None, cx);
@@ -11623,6 +12820,10 @@ impl AetherApp {
     pub fn trigger_skip_active_segment(&mut self, cx: &mut Context<Self>) {
         let (effective_pos, _) = effective_cinema_timeline(self);
         if let Some(seg) = active_skip_segment(&self.skip_segments, effective_pos).cloned() {
+            if seg.kind == SkipSegmentKind::Credits && self.next_episode_info().is_some() {
+                self.play_next_episode(cx);
+                return;
+            }
             let target = if self.demo_player_mode.is_some() && self.mpv_state.duration < 30.0 {
                 (self.mpv_state.duration * 0.75).max(0.0)
             } else {
@@ -11634,33 +12835,149 @@ impl AetherApp {
     }
 
     // ========================================================================
-    // 3-TAB APPLE SUBTITLE STUDIO & PROGRESSIVE LLM AI TRANSLATION PIPELINE
+    // 3-TAB APPLE SUBTITLE STUDIO, MANUAL IMPORT, SYNC ENGINE & AI TRANSLATION
     // ========================================================================
+
+    pub fn current_sub_episode_key(&self) -> Option<String> {
+        let meta = self
+            .now_playing_meta
+            .as_ref()
+            .or(self.detail_meta.as_ref())?;
+        let ep = self
+            .now_playing_episode
+            .as_ref()
+            .map(|e| (e.season, e.episode))
+            .or(self.selected_episode);
+        match ep {
+            Some((s, e)) => Some(format!("{}:{s}:{e}", meta.id)),
+            None => Some(meta.id.clone()),
+        }
+    }
+
+    fn set_managed_ext_sid(&mut self, sid: Option<i64>) {
+        self.sub_managed_ext_sid = sid;
+        self.sub_online_mpv_sid = sid;
+        self.ai_sub_mpv_sid = sid;
+    }
+
+    fn remove_managed_ext_subtitle_track(&mut self) {
+        if let Some(sid) = self.sub_managed_ext_sid.take() {
+            let _ = self.mpv.remove_subtitle_track(sid);
+        }
+        self.sub_online_mpv_sid = None;
+        self.ai_sub_mpv_sid = None;
+        if let Some(sec_sid) = self.sub_dual_secondary_sid.take() {
+            let _ = self.mpv.set_secondary_sub(None);
+            let _ = self.mpv.remove_subtitle_track(sec_sid);
+        }
+    }
+
+    fn update_sub_diagnostics(&mut self, sub_fps_milli: Option<u32>, last_cue_end_sec: f64) {
+        self.sub_fps_mismatch_hint = detect_fps_mismatch(
+            sub_fps_milli,
+            self.mpv_state.video_fps,
+            last_cue_end_sec,
+            self.mpv_state.duration,
+        );
+        self.sub_duration_warning =
+            check_duration_mismatch(last_cue_end_sec, self.mpv_state.duration);
+    }
+
+    fn persist_current_sub_pref(&mut self) {
+        if self.demo_showcase || self.playing_trailer {
+            return;
+        }
+        let Some(ep_key) = self.current_sub_episode_key() else {
+            return;
+        };
+        let existing = self.sub_prefs.get(&ep_key).cloned().unwrap_or_default();
+        let (manual_vtt_path, manual_label) = if self.active_sub_is_manual {
+            (
+                self.active_sub_vtt_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .or(existing.manual_vtt_path),
+                self.active_sub_manual_label
+                    .clone()
+                    .or(existing.manual_label),
+            )
+        } else {
+            (existing.manual_vtt_path, existing.manual_label)
+        };
+        let fingerprint = if !self.active_sub_fingerprint.is_empty() {
+            self.active_sub_fingerprint.clone()
+        } else {
+            existing.sub_fingerprint
+        };
+        self.sub_prefs.upsert(
+            ep_key,
+            SubEpisodePref {
+                sub_fingerprint: fingerprint,
+                sub_delay: self.mpv_state.sub_delay,
+                affine_a: self.active_sub_affine.0,
+                affine_b: self.active_sub_affine.1,
+                manual_vtt_path,
+                manual_label,
+                updated_at: 0,
+            },
+        );
+        self.persist_sub_prefs_async();
+    }
 
     fn reset_episode_subtitle_state(&mut self) {
         self.sub_search_gen = self.sub_search_gen.wrapping_add(1);
+        self.sub_anchor_gen = self.sub_anchor_gen.wrapping_add(1);
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
+        self.remove_managed_ext_subtitle_track();
         self.sub_candidates.clear();
         self.sub_loading = false;
         self.sub_active_index = None;
         self.sub_status_msg = None;
-        self.sub_online_mpv_sid = None;
         self.sub_blacklisted_urls.clear();
         self.sub_blacklisted_sids.clear();
         self.sub_pending_auto_apply = false;
         self.sub_active_online_url = None;
         self.sub_active_source_label = None;
+        self.active_sub_raw_cues.clear();
+        self.active_sub_vtt_path = None;
+        self.active_sub_lang = None;
+        self.sub_sync_point_a = None;
+        self.sub_fps_mismatch_hint = None;
+        self.sub_duration_warning = None;
+        self.sub_anchor_sync_busy = false;
+        self.sub_anchor_sync_result = None;
+        self.active_sub_affine = (1.0, 0.0);
+        self.active_sub_fingerprint.clear();
+        self.active_sub_is_manual = false;
+        self.active_sub_manual_label = None;
+        self.sub_single_tr_vtt_path = None;
         self.reset_ai_subtitle_state();
     }
 
     fn reset_subtitle_state_for_stream_switch(&mut self, cx: &mut Context<Self>) {
         self.sub_search_gen = self.sub_search_gen.wrapping_add(1);
-        self.sub_online_mpv_sid = None;
+        self.sub_anchor_gen = self.sub_anchor_gen.wrapping_add(1);
+        self.remove_managed_ext_subtitle_track();
         self.sub_active_index = None;
         self.sub_active_online_url = None;
         self.sub_active_source_label = None;
         self.sub_blacklisted_sids.clear();
         self.sub_pending_auto_apply = false;
         self.pending_prefetched_tr_vtt = None;
+        self.active_sub_raw_cues.clear();
+        self.active_sub_vtt_path = None;
+        self.active_sub_lang = None;
+        self.sub_sync_point_a = None;
+        self.sub_fps_mismatch_hint = None;
+        self.sub_duration_warning = None;
+        self.sub_anchor_sync_busy = false;
+        self.sub_anchor_sync_result = None;
+        self.active_sub_affine = (1.0, 0.0);
+        self.active_sub_fingerprint.clear();
+        self.active_sub_is_manual = false;
+        self.active_sub_manual_label = None;
+        self.sub_single_tr_vtt_path = None;
         self.reset_ai_subtitle_state();
         if self.config.auto_load_sub && !self.playing_trailer && self.now_playing_meta.is_some() {
             self.search_subtitles_internal(true, false, cx);
@@ -11745,9 +13062,12 @@ impl AetherApp {
     }
 
     /// Returns `Some(AiSubSource::Embedded { .. })` when `track` is an embedded non-external
-    /// English text subtitle track extractable by FFmpeg, computing its exact 0-based `rel_sub_idx`.
+    /// non-forced English text subtitle track extractable by FFmpeg, computing its exact 0-based `rel_sub_idx`.
     pub fn embedded_english_sub_source(&self, track: &MpvTrack) -> Option<AiSubSource> {
         if !self.ffmpeg_available || track.external || track.track_type != "sub" {
+            return None;
+        }
+        if track.forced || is_forced_or_signs_title(track.title.as_deref()) {
             return None;
         }
         if normalize_lang(track.lang.as_deref().unwrap_or("")) != "en" {
@@ -11780,6 +13100,659 @@ impl AetherApp {
             rel_sub_idx += 1;
         }
         None
+    }
+
+    /// Opens the native zero-CMD Win32 subtitle file picker (`GetOpenFileNameW`) off-thread
+    /// and imports the chosen subtitle into the active playback session.
+    pub fn open_manual_subtitle_picker(&mut self, cx: &mut Context<Self>) {
+        let owner_hwnd = self
+            .gpui_hwnd
+            .or_else(crate::player::discover_gpui_hwnd_on_current_thread)
+            .unwrap_or(0);
+        let Some(rx) = open_subtitle_file_dialog_async(owner_hwnd) else {
+            self.show_feedback("Dosya seçici zaten açık", false, cx);
+            return;
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            if let Ok(Some(path)) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.import_manual_subtitle_path(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Handles external file drag-and-drop onto `#aether-app-root`, importing the first
+    /// supported subtitle/archive file when playing.
+    pub fn handle_external_paths_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        if !matches!(self.route, Route::Player) && !self.has_active_playback_session() {
+            return;
+        }
+        if let Some(sub_path) = paths.iter().find(|p| is_supported_subtitle_drop_path(p)) {
+            self.import_manual_subtitle_path(sub_path.clone(), cx);
+        } else {
+            self.show_toast(
+                "Desteklenen altyazı biçimleri: .srt, .vtt, .ass, .ssa, .sub, .zip, .gz",
+                true,
+                cx,
+            );
+        }
+    }
+
+    /// Imports a local subtitle file (`.srt/.vtt/.ass/.ssa/.sub/.zip/.gz`, <= 16 MiB) off-thread,
+    /// saves a persistent WebVTT copy, attaches it cleanly into `libmpv`, and persists it as
+    /// Priority 0 in `sub_prefs.json`.
+    pub fn import_manual_subtitle_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.sub_search_gen = self.sub_search_gen.wrapping_add(1);
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
+        self.reset_ai_subtitle_state();
+
+        let expected_play_gen = self.play_gen;
+        let expected_sub_gen = self.sub_search_gen;
+        let ep_key = self
+            .current_sub_episode_key()
+            .unwrap_or_else(|| format!("manual:{}", path.display()));
+        let video_fps = (self.mpv_state.video_fps > 1.0).then_some(self.mpv_state.video_fps);
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("altyazi.srt")
+            .to_string();
+        let mpv = self.mpv.clone();
+        let existing_sid = self.sub_managed_ext_sid;
+
+        self.sub_status_msg = Some(format!("Yerel altyazı yükleniyor ({filename})..."));
+        cx.notify();
+
+        let filename_bg = filename.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(move || -> anyhow::Result<(
+                    PathBuf,
+                    Vec<SubtitleCue>,
+                    &'static str,
+                    usize,
+                    bool,
+                    Option<i64>,
+                )> {
+                    let meta = std::fs::metadata(&path)
+                        .map_err(|e| anyhow::anyhow!("Altyazı dosyası okunamadı: {e}"))?;
+                    if meta.len() > MAX_SUBTITLE_RAW_BYTES as u64 {
+                        anyhow::bail!("Altyazı dosyası 16 MB sınırını aşıyor.");
+                    }
+                    let raw_bytes = std::fs::read(&path)
+                        .map_err(|e| anyhow::anyhow!("Altyazı dosyası okunamadı: {e}"))?;
+                    let (vtt_content, cues, cue_count, _span, looks_forced) =
+                        validate_and_convert_subtitle_bytes_manual(&raw_bytes, video_fps)?;
+                    let saved_vtt = save_manual_subtitle_vtt(&ep_key, &vtt_content)?;
+                    let lang_code = detect_subtitle_language_from_cues(&cues);
+                    let path_str = saved_vtt.to_string_lossy().to_string();
+                    let track_title = format!("Yerel · {filename_bg}");
+                    let new_sid = if mpv.state().window_open {
+                        let sid = mpv.add_or_reload_subtitle(
+                            &path_str,
+                            existing_sid,
+                            true,
+                            Some(&track_title),
+                            Some(lang_code),
+                        )?;
+                        let _ = mpv.set_sub_delay(0.0);
+                        sid
+                    } else {
+                        existing_sid
+                    };
+                    Ok((saved_vtt, cues, lang_code, cue_count, looks_forced, new_sid))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.play_gen != expected_play_gen || app.sub_search_gen != expected_sub_gen {
+                    return;
+                }
+                match res {
+                    Ok(Ok((saved_vtt, cues, lang_code, cue_count, looks_forced, new_sid))) => {
+                        let last_end = cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+                        app.set_managed_ext_sid(new_sid);
+                        app.mpv_state.sub_delay = 0.0;
+                        app.mpv_state.sub_visibility = true;
+                        app.active_sub_raw_cues = cues;
+                        app.active_sub_vtt_path = Some(saved_vtt.clone());
+                        app.active_sub_lang = Some(lang_code.to_string());
+                        app.active_sub_affine = (1.0, 0.0);
+                        app.active_sub_is_manual = true;
+                        app.active_sub_manual_label = Some(filename.clone());
+                        app.active_sub_fingerprint = format!("manual:{}", saved_vtt.display());
+                        app.sub_single_tr_vtt_path = if lang_code == "tr" {
+                            Some(saved_vtt.clone())
+                        } else {
+                            None
+                        };
+                        app.sub_active_index = None;
+                        app.sub_active_online_url = None;
+                        app.sub_sync_point_a = None;
+                        app.sub_anchor_sync_result = None;
+                        app.sub_active_source_label = Some(format!("Yerel · {filename}"));
+                        app.sub_status_msg = Some(if looks_forced {
+                            format!("Yerel altyazı yüklendi · {filename} ({cue_count} satır · kısa/forced)")
+                        } else {
+                            format!("Yerel altyazı yüklendi · {filename} ({cue_count} satır)")
+                        });
+                        app.update_sub_diagnostics(None, last_end);
+                        app.persist_current_sub_pref();
+                        app.show_feedback(format!("Yerel altyazı yüklendi · {filename}"), false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        app.sub_status_msg = Some(format!("Yerel altyazı yüklenemedi: {err}"));
+                        app.show_toast(format!("Altyazı içe aktarma hatası: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("Altyazı içe aktarma görevi hatası: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clears the saved Priority-0 manual subtitle preference for the active episode and
+    /// re-runs automatic subtitle selection when playing.
+    pub fn clear_manual_subtitle_pref(&mut self, cx: &mut Context<Self>) {
+        if let Some(ep_key) = self.current_sub_episode_key() {
+            if self.sub_prefs.clear_manual(&ep_key) {
+                self.persist_sub_prefs_async();
+            }
+        }
+        self.active_sub_is_manual = false;
+        self.active_sub_manual_label = None;
+        self.remove_managed_ext_subtitle_track();
+        self.active_sub_raw_cues.clear();
+        self.active_sub_vtt_path = None;
+        self.active_sub_lang = None;
+        self.active_sub_affine = (1.0, 0.0);
+        self.active_sub_fingerprint.clear();
+        self.sub_sync_point_a = None;
+        self.sub_fps_mismatch_hint = None;
+        self.sub_duration_warning = None;
+        self.sub_anchor_sync_result = None;
+        self.sub_active_source_label = None;
+        self.sub_status_msg = Some("Yerel altyazı tercihi kaldırıldı".to_string());
+        self.show_feedback("Yerel altyazı tercihi temizlendi", false, cx);
+
+        if self.has_active_playback_session() && self.config.auto_load_sub && !self.playing_trailer
+        {
+            if self.sub_candidates.is_empty() {
+                self.search_and_auto_match_subtitles(true, cx);
+            } else {
+                self.run_auto_subtitle_selection(cx);
+            }
+        }
+    }
+
+    /// 1-click AI EN->TR translation directly from the currently loaded local/manual subtitle file.
+    pub fn translate_active_manual_subtitle_with_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_sub_vtt_path.clone() else {
+            self.show_toast("Çevrilecek yerel altyazı dosyası bulunamadı", true, cx);
+            return;
+        };
+        let label = self
+            .active_sub_manual_label
+            .clone()
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Yerel Dosya".to_string());
+        self.start_ai_translate_source(AiSubSource::LocalFile { path, label }, self.config.dual_sub, cx);
+    }
+
+    /// Opens the native zero-CMD Win32 Save File dialog and exports the active subtitle
+    /// (with current affine transform & `sub-delay` baked in) as clean UTF-8 `.srt` off-thread.
+    pub fn export_active_subtitle_as_srt(&mut self, cx: &mut Context<Self>) {
+        let cues_snapshot = self.active_sub_raw_cues.clone();
+        let fallback_vtt = self.active_sub_vtt_path.clone();
+        if cues_snapshot.is_empty() && fallback_vtt.is_none() {
+            self.show_toast("Dışa aktarılacak harici/AI altyazı bulunamadı", true, cx);
+            return;
+        }
+        let affine = self.active_sub_affine;
+        let delay = self.mpv_state.sub_delay;
+        let lang_suffix = self.active_sub_lang.as_deref().unwrap_or("tr");
+        let raw_default = if let Some(meta) = self.now_playing_meta.as_ref() {
+            if let Some(ep) = self.now_playing_episode.as_ref() {
+                format!("{}_S{:02}E{:02}_{lang_suffix}.srt", meta.name, ep.season, ep.episode)
+            } else {
+                format!("{}_{lang_suffix}.srt", meta.name)
+            }
+        } else {
+            format!("aether_subtitle_{lang_suffix}.srt")
+        };
+        let default_name = sanitize_srt_default_filename(&raw_default);
+        let owner_hwnd = self
+            .gpui_hwnd
+            .or_else(crate::player::discover_gpui_hwnd_on_current_thread)
+            .unwrap_or(0);
+        let Some(rx) = save_srt_file_dialog_async(owner_hwnd, &default_name) else {
+            self.show_feedback("Kayıt penceresi zaten açık", false, cx);
+            return;
+        };
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let Ok(Some(dest_path)) = rx.await else {
+                return;
+            };
+            let write_res = crate::tokio_handle()
+                .spawn_blocking(move || -> anyhow::Result<String> {
+                    let base_cues = if !cues_snapshot.is_empty() {
+                        cues_snapshot
+                    } else if let Some(vtt_path) = fallback_vtt {
+                        let txt = std::fs::read_to_string(&vtt_path)?;
+                        parse_subtitle_cues(&txt)
+                    } else {
+                        Vec::new()
+                    };
+                    if base_cues.is_empty() {
+                        anyhow::bail!("Dışa aktarılacak zamanlı altyazı satırı bulunamadı.");
+                    }
+                    let effective = apply_affine_sync(&base_cues, affine.0, affine.1 + delay);
+                    let srt = cues_to_srt(&effective);
+                    if let Some(parent) = dest_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let mut file = std::fs::File::create(&dest_path)?;
+                    std::io::Write::write_all(&mut file, srt.as_bytes())?;
+                    file.sync_all()?;
+                    Ok(dest_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("altyazi.srt")
+                        .to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match write_res {
+                Ok(Ok(fname)) => {
+                    app.show_feedback(format!("Altyazı dışa aktarıldı · {fname}"), false, cx);
+                }
+                Ok(Err(err)) => {
+                    app.show_toast(format!("SRT dışa aktarma hatası: {err}"), true, cx);
+                }
+                Err(err) => {
+                    app.show_toast(format!("SRT dışa aktarma görevi hatası: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reload_transformed_cues_in_place(
+        &mut self,
+        transformed: Vec<SubtitleCue>,
+        new_affine: (f64, f64),
+        reset_delay: bool,
+        feedback_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ep_key = self
+            .current_sub_episode_key()
+            .unwrap_or_else(|| "active".to_string());
+        let vtt_content = cues_to_vtt(&transformed);
+        let mpv = self.mpv.clone();
+        let existing_sid = self.sub_managed_ext_sid;
+        let track_title = self
+            .sub_active_source_label
+            .clone()
+            .unwrap_or_else(|| "Senkronlu Altyazı".to_string());
+        let lang_iso = self
+            .active_sub_lang
+            .clone()
+            .unwrap_or_else(|| "tr".to_string());
+        let expected_play_gen = self.play_gen;
+
+        self.active_sub_affine = new_affine;
+        if reset_delay {
+            self.mpv_state.sub_delay = 0.0;
+        }
+        self.persist_current_sub_pref();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(move || -> anyhow::Result<Option<i64>> {
+                    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    for &b in ep_key.as_bytes() {
+                        hash ^= u64::from(b);
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    let sync_vtt = subtitle_cache_dir().join(format!("sync_{hash:016x}.vtt"));
+                    let tmp_vtt = subtitle_cache_dir()
+                        .join(format!("sync_{hash:016x}.{}.tmp", std::process::id()));
+                    {
+                        let mut f = std::fs::File::create(&tmp_vtt)?;
+                        std::io::Write::write_all(&mut f, vtt_content.as_bytes())?;
+                        f.sync_all()?;
+                    }
+                    if std::fs::rename(&tmp_vtt, &sync_vtt).is_err() {
+                        let _ = std::fs::copy(&tmp_vtt, &sync_vtt);
+                        let _ = std::fs::remove_file(&tmp_vtt);
+                    }
+                    let path_str = sync_vtt.to_string_lossy().to_string();
+                    let new_sid = if mpv.state().window_open {
+                        let sid = mpv.add_or_reload_subtitle(
+                            &path_str,
+                            existing_sid,
+                            true,
+                            Some(&track_title),
+                            Some(&lang_iso),
+                        )?;
+                        if reset_delay {
+                            let _ = mpv.set_sub_delay(0.0);
+                        }
+                        sid
+                    } else {
+                        existing_sid
+                    };
+                    Ok(new_sid)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.play_gen != expected_play_gen {
+                    return;
+                }
+                match res {
+                    Ok(Ok(new_sid)) => {
+                        if new_sid.is_some() {
+                            app.set_managed_ext_sid(new_sid);
+                        }
+                        app.show_feedback(feedback_msg, false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(format!("Altyazı yeniden yüklenemedi: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("Senkron görevi hatası: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Rescales immutable `active_sub_raw_cues` from `from_fps` to `to_fps`, reloads `.vtt`
+    /// in-place, resets `sub-delay` to `0.0`, and persists the affine ratio to `sub_prefs.json`.
+    pub fn apply_sub_fps_convert(&mut self, from_fps: f64, to_fps: f64, cx: &mut Context<Self>) {
+        if self.active_sub_raw_cues.is_empty() {
+            self.show_toast(
+                "FPS dönüşümü için önce harici, AI veya yerel altyazı yükleyin",
+                true,
+                cx,
+            );
+            return;
+        }
+        if !from_fps.is_finite() || !to_fps.is_finite() || from_fps <= 1.0 || to_fps <= 1.0 {
+            self.show_toast("Geçersiz FPS değeri", true, cx);
+            return;
+        }
+        let transformed = rescale_cues_fps(&self.active_sub_raw_cues, from_fps, to_fps);
+        let ratio = (from_fps / to_fps).clamp(0.85, 1.18);
+        self.sub_fps_mismatch_hint = None;
+        self.sub_sync_point_a = None;
+        self.reload_transformed_cues_in_place(
+            transformed,
+            (ratio, 0.0),
+            true,
+            format!("FPS dönüştürüldü · {from_fps:.3} -> {to_fps:.3}"),
+            cx,
+        );
+    }
+
+    /// 1-click "Bu satır şimdi söyleniyor" visual cue snap (`sub_delay = time_pos - cue_start`).
+    pub fn snap_sub_to_cue_now(&mut self, cue_start_sec: f64, cx: &mut Context<Self>) {
+        let delay = (self.mpv_state.time_pos - cue_start_sec)
+            .clamp(-SUB_DELAY_MAX_SECS, SUB_DELAY_MAX_SECS);
+        let _ = self.mpv.set_sub_delay(delay);
+        self.mpv_state.sub_delay = delay;
+        self.persist_current_sub_pref();
+        self.show_feedback(format!("Satıra senkronlandı · {:+.2} sn", delay), false, cx);
+    }
+
+    /// Marks 2-point affine sync anchor A `(cue_start_sec, current_video_time_pos)`.
+    pub fn mark_sub_sync_point_a(&mut self, cue_start_sec: f64, cx: &mut Context<Self>) {
+        let t_vid = self.mpv_state.time_pos.max(0.0);
+        self.sub_sync_point_a = Some((cue_start_sec.max(0.0), t_vid));
+        self.show_feedback(
+            format!("Nokta A işaretlendi ({:.1} sn -> {:.1} sn)", cue_start_sec, t_vid),
+            false,
+            cx,
+        );
+    }
+
+    /// Completes 2-point affine sync using anchor A + anchor B `(cue_start_sec, time_pos)`,
+    /// recomputing affine `(a, b)` cleanly on immutable `active_sub_raw_cues` and persisting it.
+    pub fn apply_sub_sync_point_b(&mut self, cue_start_sec: f64, cx: &mut Context<Self>) {
+        let Some((t_sub1, t_vid1)) = self.sub_sync_point_a else {
+            self.show_toast("Önce Nokta A işaretleyin", true, cx);
+            return;
+        };
+        if self.active_sub_raw_cues.is_empty() {
+            self.show_toast(
+                "2-Nokta senkron için önce harici, AI veya yerel altyazı yükleyin",
+                true,
+                cx,
+            );
+            return;
+        }
+        let t_vid2 = self.mpv_state.time_pos.max(0.0);
+        let t_sub2 = cue_start_sec.max(0.0);
+        match compute_two_point_affine(t_sub1, t_vid1, t_sub2, t_vid2) {
+            Ok((a2, b2)) => {
+                // Compose cleanly with any existing affine transform so raw_cues stays immutable
+                let (a1, b1) = self.active_sub_affine;
+                let a_total = (a2 * a1).clamp(0.85, 1.18);
+                let b_total = a2 * b1 + b2;
+                let transformed = apply_affine_sync(&self.active_sub_raw_cues, a_total, b_total);
+                self.sub_sync_point_a = None;
+                self.sub_fps_mismatch_hint = None;
+                self.reload_transformed_cues_in_place(
+                    transformed,
+                    (a_total, b_total),
+                    true,
+                    format!(
+                        "2-Nokta senkron uygulandı ({:.4}x, {:+.2} sn)",
+                        a_total, b_total
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(format!("2-Nokta senkron hesaplanamadı: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn clear_sub_sync_points(&mut self, cx: &mut Context<Self>) {
+        self.sub_sync_point_a = None;
+        cx.notify();
+    }
+
+    /// Resets delay (`0.0s`), 2-point markers, anchor results, and affine transform back to raw cues.
+    pub fn reset_sub_sync_all(&mut self, cx: &mut Context<Self>) {
+        self.sub_sync_point_a = None;
+        self.sub_anchor_sync_result = None;
+        let _ = self.mpv.set_sub_delay(0.0);
+        self.mpv_state.sub_delay = 0.0;
+        let had_affine = (self.active_sub_affine.0 - 1.0).abs() > 1e-5
+            || self.active_sub_affine.1.abs() > 1e-3;
+        self.active_sub_affine = (1.0, 0.0);
+        self.persist_current_sub_pref();
+
+        if had_affine && !self.active_sub_raw_cues.is_empty() {
+            let raw_clone = self.active_sub_raw_cues.clone();
+            self.reload_transformed_cues_in_place(
+                raw_clone,
+                (1.0, 0.0),
+                true,
+                "Tüm altyazı senkron ayarları sıfırlandı".to_string(),
+                cx,
+            );
+        } else {
+            self.show_feedback("Tüm altyazı senkron ayarları sıfırlandı", false, cx);
+        }
+    }
+
+    /// Runs pure-Rust speech-anchor cross-correlation against an embedded MKV/MP4 text subtitle
+    /// track (extracted in dual windows via FFmpeg) to compute automatic offset + FPS drift.
+    pub fn run_embedded_anchor_auto_sync(&mut self, cx: &mut Context<Self>) {
+        if self.sub_anchor_sync_busy {
+            return;
+        }
+        if self.active_sub_raw_cues.is_empty() {
+            self.show_toast(
+                "Otomatik hizalama için önce harici, AI veya yerel altyazı yükleyin",
+                true,
+                cx,
+            );
+            return;
+        }
+        if !self.ffmpeg_available {
+            self.show_toast("Otomatik hizalama için FFmpeg gerekli", true, cx);
+            return;
+        }
+        let Some(media_url) = self
+            .mpv
+            .state()
+            .active_url
+            .or_else(|| self.mpv_state.active_url.clone())
+        else {
+            self.show_toast("Aktif medya adresi bulunamadı", true, cx);
+            return;
+        };
+
+        // Pick best embedded non-forced text subtitle track as timing anchor (prefer EN, else any text track)
+        let mut rel_sub_idx = 0usize;
+        let mut chosen_rel: Option<usize> = None;
+        let mut fallback_rel: Option<usize> = None;
+        for tr in &self.mpv_state.tracks {
+            if tr.track_type != "sub" || tr.external {
+                continue;
+            }
+            let cur_rel = rel_sub_idx;
+            rel_sub_idx += 1;
+            if tr.forced
+                || is_forced_or_signs_title(tr.title.as_deref())
+                || !is_text_subtitle_codec(tr.codec.as_deref())
+            {
+                continue;
+            }
+            if normalize_lang(tr.lang.as_deref().unwrap_or("")) == "en" {
+                chosen_rel = Some(cur_rel);
+                break;
+            }
+            if fallback_rel.is_none() {
+                fallback_rel = Some(cur_rel);
+            }
+        }
+        let Some(stream_idx) = chosen_rel.or(fallback_rel) else {
+            self.show_toast(
+                "Videoda referans alınabilecek gömülü metin altyazı parçası yok",
+                true,
+                cx,
+            );
+            return;
+        };
+
+        self.sub_anchor_gen = self.sub_anchor_gen.wrapping_add(1);
+        let gen = self.sub_anchor_gen;
+        let expected_play_gen = self.play_gen;
+        self.sub_anchor_sync_busy = true;
+        self.sub_anchor_sync_result = None;
+        let target_cues = self.active_sub_raw_cues.clone();
+        let duration_sec = self.mpv_state.duration;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    let ref_cues =
+                        extract_embedded_subtitle_windows(&media_url, stream_idx, duration_sec)
+                            .await?;
+                    let alignment = compute_anchor_alignment(&ref_cues, &target_cues);
+                    Ok::<Option<AnchorSyncResult>, AiSubtitleError>(alignment)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.play_gen != expected_play_gen || app.sub_anchor_gen != gen {
+                    return;
+                }
+                app.sub_anchor_sync_busy = false;
+                match res {
+                    Ok(Ok(Some(alignment))) => {
+                        let conf = alignment.confidence_pct;
+                        let off = alignment.offset_b;
+                        app.sub_anchor_sync_result = Some(alignment);
+                        app.show_feedback(
+                            format!("Otomatik hizalama hazır (%{conf} güven · {off:+.2} sn)"),
+                            false,
+                            cx,
+                        );
+                    }
+                    Ok(Ok(None)) => {
+                        app.sub_anchor_sync_result = None;
+                        app.show_toast(
+                            "Gömülü referans parçasıyla güvenilir eşleşme bulunamadı",
+                            true,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(err.user_message_tr(), true, cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("Hizalama görevi hatası: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Applies the computed `sub_anchor_sync_result` onto immutable `active_sub_raw_cues`,
+    /// reloads `.vtt`, resets `sub-delay = 0.0`, and persists the affine sync.
+    pub fn apply_anchor_sync_result(&mut self, cx: &mut Context<Self>) {
+        let Some(res) = self.sub_anchor_sync_result.clone() else {
+            return;
+        };
+        if self.active_sub_raw_cues.is_empty() {
+            return;
+        }
+        let transformed = apply_affine_sync(&self.active_sub_raw_cues, res.affine_a, res.offset_b);
+        self.sub_fps_mismatch_hint = None;
+        self.sub_sync_point_a = None;
+        self.reload_transformed_cues_in_place(
+            transformed,
+            (res.affine_a, res.offset_b),
+            true,
+            format!(
+                "Otomatik senkron uygulandı (%{}, {:+.2} sn)",
+                res.confidence_pct, res.offset_b
+            ),
+            cx,
+        );
+    }
+
+    /// Returns up to 5 cues around the active playback cursor (`time_pos - sub_delay`)
+    /// for the visual cue-snap & 2-point affine sync studio.
+    pub fn nearby_active_sub_cues(&self) -> Vec<(usize, SubtitleCue)> {
+        let target_t = (self.mpv_state.time_pos - self.mpv_state.sub_delay).max(0.0);
+        select_nearby_cues(&self.active_sub_raw_cues, target_t, self.active_sub_affine)
     }
 
     fn clean_demo_local_ai_status(preset: LocalAiModelPreset) -> LocalAiInstallStatus {
@@ -12176,6 +14149,134 @@ impl AetherApp {
     }
 
     fn run_auto_subtitle_selection(&mut self, cx: &mut Context<Self>) {
+        // Priority 0: Restore user's persisted manual subtitle + saved delay/affine if present!
+        if let Some(ep_key) = self.current_sub_episode_key() {
+            if let Some(pref) = self.sub_prefs.get(&ep_key).cloned() {
+                if let Some(manual_path_str) = pref.manual_vtt_path.clone() {
+                    let manual_path = PathBuf::from(&manual_path_str);
+                    if manual_path.is_file() {
+                        let expected_play_gen = self.play_gen;
+                        let expected_sub_gen = self.sub_search_gen;
+                        let mpv = self.mpv.clone();
+                        let existing_sid = self.sub_managed_ext_sid;
+                        let label = pref
+                            .manual_label
+                            .clone()
+                            .or_else(|| {
+                                manual_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "Yerel Dosya".to_string());
+                        let affine_a = pref.affine_a;
+                        let affine_b = pref.affine_b;
+                        let saved_delay = pref.sub_delay;
+                        let ep_key_clone = ep_key.clone();
+
+                        let label_bg = label.clone();
+                        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                            let res = crate::tokio_handle()
+                                .spawn_blocking(move || -> anyhow::Result<(
+                                    Vec<SubtitleCue>,
+                                    &'static str,
+                                    Option<i64>,
+                                )> {
+                                    let txt = std::fs::read_to_string(&manual_path)?;
+                                    let raw_cues = parse_subtitle_cues(&txt);
+                                    if raw_cues.is_empty() {
+                                        anyhow::bail!("Kayıtlı yerel altyazı boş.");
+                                    }
+                                    let lang_code = detect_subtitle_language_from_cues(&raw_cues);
+                                    let has_affine = (affine_a - 1.0).abs() > 1e-5
+                                        || affine_b.abs() > 1e-3;
+                                    let load_path = if has_affine {
+                                        let transformed =
+                                            apply_affine_sync(&raw_cues, affine_a, affine_b);
+                                        let vtt = cues_to_vtt(&transformed);
+                                        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                        for &b in ep_key_clone.as_bytes() {
+                                            h ^= u64::from(b);
+                                            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                                        }
+                                        let dst = subtitle_cache_dir()
+                                            .join(format!("sync_{h:016x}.vtt"));
+                                        let _ = std::fs::write(&dst, vtt.as_bytes());
+                                        dst
+                                    } else {
+                                        manual_path.clone()
+                                    };
+                                    let path_str = load_path.to_string_lossy().to_string();
+                                    let track_title = format!("Yerel · {label_bg}");
+                                    let new_sid = if mpv.state().window_open {
+                                        let sid = mpv.add_or_reload_subtitle(
+                                            &path_str,
+                                            existing_sid,
+                                            true,
+                                            Some(&track_title),
+                                            Some(lang_code),
+                                        )?;
+                                        if saved_delay.abs() > 0.001 {
+                                            let _ = mpv.set_sub_delay(saved_delay);
+                                        }
+                                        sid
+                                    } else {
+                                        existing_sid
+                                    };
+                                    Ok((raw_cues, lang_code, new_sid))
+                                })
+                                .await;
+
+                            let _ = this.update(cx, |app, cx| {
+                                if app.play_gen != expected_play_gen
+                                    || app.sub_search_gen != expected_sub_gen
+                                {
+                                    return;
+                                }
+                                if let Ok(Ok((raw_cues, lang_code, new_sid))) = res {
+                                    let last_end =
+                                        raw_cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+                                    app.set_managed_ext_sid(new_sid);
+                                    app.mpv_state.sub_delay = saved_delay;
+                                    app.mpv_state.sub_visibility = true;
+                                    app.active_sub_raw_cues = raw_cues;
+                                    app.active_sub_vtt_path = Some(PathBuf::from(&manual_path_str));
+                                    app.active_sub_lang = Some(lang_code.to_string());
+                                    app.active_sub_affine = (affine_a, affine_b);
+                                    app.active_sub_is_manual = true;
+                                    app.active_sub_manual_label = Some(label.clone());
+                                    app.active_sub_fingerprint =
+                                        format!("manual:{manual_path_str}");
+                                    app.sub_active_index = None;
+                                    app.sub_active_online_url = None;
+                                    app.sub_active_source_label = Some(format!("Yerel · {label}"));
+                                    app.sub_status_msg =
+                                        Some(format!("Kayıtlı yerel altyazı yüklendi · {label}"));
+                                    app.update_sub_diagnostics(None, last_end);
+                                    app.show_feedback(
+                                        format!("Yerel altyazı geri yüklendi · {label}"),
+                                        false,
+                                        cx,
+                                    );
+                                } else {
+                                    match app.config.preferred_lang {
+                                        PreferredLang::Tr => {
+                                            app.run_turkish_auto_selection_chain(false, cx)
+                                        }
+                                        PreferredLang::En => {
+                                            app.run_english_auto_selection_chain(cx)
+                                        }
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                        return;
+                    }
+                }
+            }
+        }
+
         // Rescore candidates with live container/video FPS once FILE_LOADED / first_frame_ready has populated video_fps
         if self.mpv_state.video_fps > 1.0 && !self.sub_candidates.is_empty() {
             if let Some((vctx, _)) = self.current_video_match_context() {
@@ -12240,28 +14341,43 @@ impl AetherApp {
                     let expected_play_gen = self.play_gen;
                     let expected_sub_gen = self.sub_search_gen;
                     let mpv = self.mpv.clone();
-                    let existing_sid = self.sub_online_mpv_sid;
-                    let path_str = validated.vtt_path.to_string_lossy().to_string();
+                    let existing_sid = self.sub_managed_ext_sid;
+                    let vtt_path_buf = validated.vtt_path.clone();
+                    let last_end_sec = validated.last_cue_end_sec;
+                    let path_str = vtt_path_buf.to_string_lossy().to_string();
                     let track_title = format!("Türkçe · {}", cand.source);
                     let cand_idx = self
                         .sub_candidates
                         .iter()
                         .position(|c| c.url == cand.url);
+                    let saved_delay = self
+                        .current_sub_episode_key()
+                        .and_then(|k| self.sub_prefs.get(&k))
+                        .map(|p| p.sub_delay)
+                        .unwrap_or(0.0);
 
                     cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                         let sid_res = crate::tokio_handle()
-                            .spawn_blocking(move || {
-                                if mpv.state().window_open {
-                                    mpv.add_or_reload_subtitle(
+                            .spawn_blocking(move || -> anyhow::Result<(Option<i64>, Vec<SubtitleCue>)> {
+                                let raw_cues = std::fs::read_to_string(&vtt_path_buf)
+                                    .map(|s| parse_subtitle_cues(&s))
+                                    .unwrap_or_default();
+                                let new_sid = if mpv.state().window_open {
+                                    let sid = mpv.add_or_reload_subtitle(
                                         &path_str,
                                         existing_sid,
                                         true,
                                         Some(&track_title),
                                         Some("tr"),
-                                    )
+                                    )?;
+                                    if saved_delay.abs() > 0.001 {
+                                        let _ = mpv.set_sub_delay(saved_delay);
+                                    }
+                                    sid
                                 } else {
-                                    Ok(existing_sid)
-                                }
+                                    existing_sid
+                                };
+                                Ok((new_sid, raw_cues))
                             })
                             .await;
                         let _ = this.update(cx, |app, cx| {
@@ -12270,10 +14386,18 @@ impl AetherApp {
                             {
                                 return;
                             }
-                            if let Ok(Ok(new_sid)) = sid_res {
+                            if let Ok(Ok((new_sid, raw_cues))) = sid_res {
                                 if new_sid.is_some() {
-                                    app.sub_online_mpv_sid = new_sid;
+                                    app.set_managed_ext_sid(new_sid);
                                 }
+                                app.mpv_state.sub_delay = saved_delay;
+                                app.active_sub_raw_cues = raw_cues;
+                                app.active_sub_vtt_path = Some(validated.vtt_path.clone());
+                                app.active_sub_lang = Some("tr".to_string());
+                                app.active_sub_affine = (1.0, 0.0);
+                                app.active_sub_is_manual = false;
+                                app.active_sub_fingerprint = format!("online:{}", cand.url);
+                                app.sub_single_tr_vtt_path = Some(validated.vtt_path.clone());
                                 app.sub_active_index = cand_idx;
                                 app.sub_active_online_url = Some(cand.url.clone());
                                 app.sub_active_source_label = Some(format!(
@@ -12284,6 +14408,7 @@ impl AetherApp {
                                     "Aktif: TR · {} ({}%)",
                                     cand.source, cand.match_score
                                 ));
+                                app.update_sub_diagnostics(cand.fps_milli(), last_end_sec);
                                 app.show_feedback("Altyazı hazır · TR", false, cx);
                             } else {
                                 app.run_turkish_auto_selection_chain(false, cx);
@@ -12422,7 +14547,11 @@ impl AetherApp {
         let expected_sub_gen = self.sub_search_gen;
         let http = self.client.http().clone();
         let mpv = self.mpv.clone();
-        let existing_online_sid = self.sub_online_mpv_sid;
+        let existing_online_sid = self.sub_managed_ext_sid;
+        let saved_pref = self
+            .current_sub_episode_key()
+            .and_then(|k| self.sub_prefs.get(&k))
+            .cloned();
 
         self.sub_status_msg = Some("Altyazı doğrulanıyor ve yükleniyor...".to_string());
         cx.notify();
@@ -12446,7 +14575,9 @@ impl AetherApp {
                                     rejected_urls.push(cand.url.clone());
                                     continue;
                                 }
-                                let path_str = validated.vtt_path.to_string_lossy().to_string();
+                                let vtt_path = validated.vtt_path.clone();
+                                let last_end_sec = validated.last_cue_end_sec;
+                                let path_str = vtt_path.to_string_lossy().to_string();
                                 let track_title = format!(
                                     "{} · {}",
                                     cand.lang_code.to_uppercase(),
@@ -12454,24 +14585,50 @@ impl AetherApp {
                                 );
                                 let lang_iso = cand.lang_code.clone();
                                 let mpv_attach = mpv.clone();
-                                let attach_res = tokio::task::spawn_blocking(move || {
-                                    if mpv_attach.state().window_open {
-                                        mpv_attach.add_or_reload_subtitle(
+                                let restore_delay = saved_pref
+                                    .as_ref()
+                                    .filter(|p| {
+                                        p.sub_fingerprint == format!("online:{}", cand.url)
+                                    })
+                                    .map(|p| p.sub_delay)
+                                    .unwrap_or(0.0);
+                                let attach_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Option<i64>, Vec<SubtitleCue>)> {
+                                    let raw_cues = std::fs::read_to_string(&vtt_path)
+                                        .map(|s| parse_subtitle_cues(&s))
+                                        .unwrap_or_default();
+                                    let sid = if mpv_attach.state().window_open {
+                                        let s = mpv_attach.add_or_reload_subtitle(
                                             &path_str,
                                             existing_online_sid,
                                             true,
                                             Some(&track_title),
                                             Some(&lang_iso),
-                                        )
+                                        )?;
+                                        if restore_delay.abs() > 0.001 {
+                                            let _ = mpv_attach.set_sub_delay(restore_delay);
+                                        }
+                                        s
                                     } else {
-                                        Ok(existing_online_sid)
-                                    }
+                                        existing_online_sid
+                                    };
+                                    Ok((sid, raw_cues))
                                 })
                                 .await;
 
                                 match attach_res {
-                                    Ok(Ok(new_sid)) => {
-                                        return (Some((idx, cand, new_sid)), rejected_urls);
+                                    Ok(Ok((new_sid, raw_cues))) => {
+                                        return (
+                                            Some((
+                                                idx,
+                                                cand,
+                                                new_sid,
+                                                validated.vtt_path,
+                                                raw_cues,
+                                                last_end_sec,
+                                                restore_delay,
+                                            )),
+                                            rejected_urls,
+                                        );
                                     }
                                     _ => {
                                         rejected_urls.push(cand.url.clone());
@@ -12500,9 +14657,21 @@ impl AetherApp {
                     app.sub_blacklisted_urls.insert(bad_url);
                 }
 
-                if let Some((idx, cand, new_sid)) = attached {
+                if let Some((idx, cand, new_sid, vtt_path, raw_cues, last_end_sec, restore_delay)) =
+                    attached
+                {
                     if new_sid.is_some() {
-                        app.sub_online_mpv_sid = new_sid;
+                        app.set_managed_ext_sid(new_sid);
+                    }
+                    app.mpv_state.sub_delay = restore_delay;
+                    app.active_sub_raw_cues = raw_cues;
+                    app.active_sub_vtt_path = Some(vtt_path.clone());
+                    app.active_sub_lang = Some(cand.lang_code.clone());
+                    app.active_sub_affine = (1.0, 0.0);
+                    app.active_sub_is_manual = false;
+                    app.active_sub_fingerprint = format!("online:{}", cand.url);
+                    if cand.lang_code == "tr" {
+                        app.sub_single_tr_vtt_path = Some(vtt_path);
                     }
                     app.sub_active_index = Some(idx);
                     app.sub_active_online_url = Some(cand.url.clone());
@@ -12518,6 +14687,7 @@ impl AetherApp {
                         cand.source,
                         cand.match_score
                     ));
+                    app.update_sub_diagnostics(cand.fps_milli(), last_end_sec);
                     app.show_feedback(
                         format!("Altyazı yüklendi · {}", cand.lang_code.to_uppercase()),
                         false,
@@ -12550,6 +14720,10 @@ impl AetherApp {
         let Some(cand) = self.sub_candidates.get(idx).cloned() else {
             return;
         };
+        // P1 #6: Cancel any in-flight AI translation when user manually picks an online candidate!
+        self.reset_ai_subtitle_state();
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
         self.sub_search_gen = self.sub_search_gen.wrapping_add(1);
         let expected_play_gen = self.play_gen;
         let expected_sub_gen = self.sub_search_gen;
@@ -12563,7 +14737,7 @@ impl AetherApp {
 
         let http = self.client.http().clone();
         let mpv = self.mpv.clone();
-        let existing_online_sid = self.sub_online_mpv_sid;
+        let existing_online_sid = self.sub_managed_ext_sid;
         let referer = cand.referer();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -12576,25 +14750,42 @@ impl AetherApp {
                         false,
                     )
                     .await?;
-                    let path_str = validated.vtt_path.to_string_lossy().to_string();
+                    let vtt_path = validated.vtt_path.clone();
+                    let last_end_sec = validated.last_cue_end_sec;
+                    let path_str = vtt_path.to_string_lossy().to_string();
                     let track_title =
                         format!("{} · {}", cand.lang_code.to_uppercase(), cand.source);
                     let lang_iso = cand.lang_code.clone();
-                    let new_sid = tokio::task::spawn_blocking(move || {
-                        if mpv.state().window_open {
-                            mpv.add_or_reload_subtitle(
-                                &path_str,
-                                existing_online_sid,
-                                true,
-                                Some(&track_title),
-                                Some(&lang_iso),
-                            )
-                        } else {
-                            Ok(existing_online_sid)
-                        }
-                    })
+                    let (new_sid, raw_cues) = tokio::task::spawn_blocking(
+                        move || -> anyhow::Result<(Option<i64>, Vec<SubtitleCue>)> {
+                            let cues = std::fs::read_to_string(&vtt_path)
+                                .map(|s| parse_subtitle_cues(&s))
+                                .unwrap_or_default();
+                            let sid = if mpv.state().window_open {
+                                mpv.add_or_reload_subtitle(
+                                    &path_str,
+                                    existing_online_sid,
+                                    true,
+                                    Some(&track_title),
+                                    Some(&lang_iso),
+                                )?
+                            } else {
+                                existing_online_sid
+                            };
+                            Ok((sid, cues))
+                        },
+                    )
                     .await??;
-                    Ok::<(Option<i64>, SubtitleCandidate), anyhow::Error>((new_sid, cand))
+                    Ok::<
+                        (
+                            Option<i64>,
+                            SubtitleCandidate,
+                            PathBuf,
+                            Vec<SubtitleCue>,
+                            f64,
+                        ),
+                        anyhow::Error,
+                    >((new_sid, cand, validated.vtt_path, raw_cues, last_end_sec))
                 })
                 .await;
 
@@ -12603,10 +14794,23 @@ impl AetherApp {
                     return;
                 }
                 match res {
-                    Ok(Ok((new_sid, cand))) => {
+                    Ok(Ok((new_sid, cand, vtt_path, raw_cues, last_end_sec))) => {
+                        // P2 #18: Remove from blacklist once manual selection succeeds!
+                        app.sub_blacklisted_urls.remove(&cand.url);
                         if new_sid.is_some() {
-                            app.sub_online_mpv_sid = new_sid;
+                            app.set_managed_ext_sid(new_sid);
                         }
+                        app.active_sub_raw_cues = raw_cues;
+                        app.active_sub_vtt_path = Some(vtt_path.clone());
+                        app.active_sub_lang = Some(cand.lang_code.clone());
+                        app.active_sub_affine = (1.0, 0.0);
+                        app.active_sub_is_manual = false;
+                        app.active_sub_fingerprint = format!("online:{}", cand.url);
+                        if cand.lang_code == "tr" {
+                            app.sub_single_tr_vtt_path = Some(vtt_path);
+                        }
+                        app.sub_sync_point_a = None;
+                        app.sub_anchor_sync_result = None;
                         app.sub_active_index = Some(idx);
                         app.sub_active_online_url = Some(cand.url.clone());
                         app.sub_active_source_label = Some(format!(
@@ -12621,6 +14825,7 @@ impl AetherApp {
                             cand.source,
                             cand.match_score
                         ));
+                        app.update_sub_diagnostics(cand.fps_milli(), last_end_sec);
                         app.show_feedback(
                             format!("Altyazı yüklendi · {}", cand.lang_code.to_uppercase()),
                             false,
@@ -12724,7 +14929,15 @@ impl AetherApp {
 
         let mut ai_cfg = self.config.ai_sub.clone();
         ai_cfg.sanitize();
+        let ai_hints = AiTranslateHints {
+            title: meta_opt.map(|m| m.name.clone()),
+            cast_names: meta_opt
+                .map(|m| m.cast.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default(),
+            strip_sdh: ai_cfg.strip_sdh,
+        };
         let local_preset = self.config.ai_sub_local_preset;
+        let video_fps = (self.mpv_state.video_fps > 1.0).then_some(self.mpv_state.video_fps);
         let mpv = self.mpv.clone();
         let active_stream_url = self
             .mpv
@@ -12742,9 +14955,9 @@ impl AetherApp {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AiTranslationProgress>();
         let worker_handle = crate::tokio_handle().spawn(async move {
-            // 1. Resolve & verify AI backend up front so NotConfigured fails immediately
-            //    before downloading or extracting cues.
-            let _backend = resolve_active_backend_with_preset(&ai_cfg, local_preset, &http)
+            // 1. P1 #11: Resolve & verify AI backend ONCE and pass resolved backend directly
+            //    to `translate_cues_with_resolved_backend` (zero double localhost probes!).
+            let backend = resolve_active_backend_with_preset(&ai_cfg, local_preset, &http)
                 .await
                 .map_err(|e| (e, Vec::new(), Vec::new()))?;
             if cancel.load(Ordering::Relaxed) {
@@ -12754,8 +14967,7 @@ impl AetherApp {
             // 2. Ordered EN fallback chain: try each source until one validates cleanly
             let mut failed_urls: Vec<String> = Vec::new();
             let mut failed_sids: Vec<i64> = Vec::new();
-            let mut resolved_cues: Option<(Vec<crate::core::subtitles::SubtitleCue>, String, String)> =
-                None;
+            let mut resolved_cues: Option<(Vec<SubtitleCue>, String, String)> = None;
             let mut last_err: Option<AiSubtitleError> = None;
 
             for src in fallback_sources {
@@ -12843,6 +15055,37 @@ impl AetherApp {
                             }
                         }
                     }
+                    AiSubSource::LocalFile { path, .. } => {
+                        let read_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<SubtitleCue>> {
+                            let raw = std::fs::read(&path)?;
+                            if raw.len() > MAX_SUBTITLE_RAW_BYTES {
+                                anyhow::bail!("Yerel altyazı dosyası 16 MB sınırını aşıyor.");
+                            }
+                            let (_, cues, _, _, _) =
+                                validate_and_convert_subtitle_bytes_manual(&raw, video_fps)?;
+                            Ok(cues)
+                        })
+                        .await;
+                        match read_res {
+                            Ok(Ok(cues)) if !cues.is_empty() => {
+                                resolved_cues = Some((cues, base_key, src_label));
+                                break;
+                            }
+                            Ok(Ok(_)) => {
+                                last_err = Some(AiSubtitleError::EmptySubtitles);
+                            }
+                            Ok(Err(e)) => {
+                                last_err = Some(AiSubtitleError::Parse(format!(
+                                    "Yerel altyazı okunamadı: {e}"
+                                )));
+                            }
+                            Err(e) => {
+                                last_err = Some(AiSubtitleError::Parse(format!(
+                                    "Yerel altyazı görevi hatası: {e}"
+                                )));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -12858,14 +15101,15 @@ impl AetherApp {
                 return Err((AiSubtitleError::Cancelled, failed_urls, failed_sids));
             }
 
-            // 3. Progressive priority-cursor parallel batch translation with live mpsc updates
-            match translate_cues_with_ai_progressive_with_priority(
+            // 3. Progressive priority-cursor parallel batch translation with pre-resolved backend & hints
+            match translate_cues_with_resolved_backend(
                 &http,
+                backend,
                 &ai_cfg,
-                local_preset,
                 job_id,
                 &cues_en,
                 &media_ctx,
+                &ai_hints,
                 &effective_source_key,
                 dual,
                 priority_sec,
@@ -12876,7 +15120,26 @@ impl AetherApp {
             )
             .await
             {
-                Ok(final_prog) => Ok((final_prog, winning_label, failed_urls, failed_sids)),
+                Ok(final_prog) => {
+                    let active_path = if dual {
+                        final_prog
+                            .dual_vtt_path
+                            .clone()
+                            .unwrap_or_else(|| final_prog.vtt_path.clone())
+                    } else {
+                        final_prog.vtt_path.clone()
+                    };
+                    let final_cues = std::fs::read_to_string(&active_path)
+                        .map(|s| parse_subtitle_cues(&s))
+                        .unwrap_or_default();
+                    Ok((
+                        final_prog,
+                        winning_label,
+                        final_cues,
+                        failed_urls,
+                        failed_sids,
+                    ))
+                }
                 Err(err) => Err((err, failed_urls, failed_sids)),
             }
         });
@@ -12893,7 +15156,7 @@ impl AetherApp {
                     .update(cx, |app, _| {
                         (
                             app.play_gen == expected_play_gen && app.ai_sub_job_id == job_id,
-                            app.ai_sub_mpv_sid,
+                            app.sub_managed_ext_sid,
                         )
                     })
                     .unwrap_or((false, None));
@@ -12934,9 +15197,10 @@ impl AetherApp {
                         return;
                     }
                     if let Some(sid) = reload_sid {
-                        app.ai_sub_mpv_sid = Some(sid);
+                        app.set_managed_ext_sid(Some(sid));
                     }
                     app.ai_sub_progress = Some(prog.clone());
+                    app.sub_single_tr_vtt_path = Some(prog.vtt_path.clone());
                     app.sub_active_source_label = Some(format!("AI Çeviri · {}", prog.model));
                     app.sub_status_msg = Some(if prog.from_cache {
                         "AI Türkçe altyazı önbellekten yüklendi".to_string()
@@ -12965,13 +15229,29 @@ impl AetherApp {
                 app.refresh_local_ai_status_async(cx);
 
                 match worker_res {
-                    Ok(Ok((final_prog, winning_label, failed_urls, failed_sids))) => {
+                    Ok(Ok((final_prog, winning_label, final_cues, failed_urls, failed_sids))) => {
                         for u in failed_urls {
                             app.sub_blacklisted_urls.insert(u);
                         }
                         for s in failed_sids {
                             app.sub_blacklisted_sids.insert(s);
                         }
+                        let active_path = if dual {
+                            final_prog
+                                .dual_vtt_path
+                                .clone()
+                                .unwrap_or_else(|| final_prog.vtt_path.clone())
+                        } else {
+                            final_prog.vtt_path.clone()
+                        };
+                        let last_end = final_cues.last().map(|c| c.end_sec).unwrap_or(0.0);
+                        app.active_sub_raw_cues = final_cues;
+                        app.active_sub_vtt_path = Some(active_path);
+                        app.active_sub_lang = Some("tr".to_string());
+                        app.active_sub_affine = (1.0, 0.0);
+                        app.active_sub_is_manual = false;
+                        app.active_sub_fingerprint = format!("ai:{}", final_prog.model);
+                        app.sub_single_tr_vtt_path = Some(final_prog.vtt_path.clone());
                         app.ai_sub_source_label = Some(winning_label);
                         app.ai_sub_progress = Some(final_prog.clone());
                         app.ai_sub_error = None;
@@ -12986,6 +15266,7 @@ impl AetherApp {
                                 final_prog.total_cues, final_prog.model
                             )
                         });
+                        app.update_sub_diagnostics(None, last_end);
                         let mode_lbl = if dual {
                             "AI Çift Altyazı (TR+EN)"
                         } else {
@@ -13053,6 +15334,12 @@ impl AetherApp {
         self.sub_translating = false;
         self.ai_sub_error = None;
         self.ai_sub_needs_setup = false;
+        if let Some(ai_sid) = self.ai_sub_mpv_sid.take() {
+            if self.sub_managed_ext_sid == Some(ai_sid) && self.sub_active_online_url.is_none() && !self.active_sub_is_manual {
+                let _ = self.mpv.remove_subtitle_track(ai_sid);
+                self.set_managed_ext_sid(None);
+            }
+        }
         self.sub_status_msg = Some("AI çeviri iptal edildi".to_string());
         self.show_feedback("AI çeviri iptal edildi", false, cx);
     }
@@ -13197,19 +15484,161 @@ impl AetherApp {
         let next = !self.config.dual_sub;
         self.config.dual_sub = next;
         self.persist_config_async();
-        // Only spawn AI dual translation or touch libmpv tracks during an active playback session!
+
         if self.has_active_playback_session() {
-            if next {
-                let sources = self.ordered_english_ai_sources();
-                if !sources.is_empty() {
-                    self.start_ai_translate_fallback_chain(sources, true, cx);
-                    return;
-                } else if let Some(src) = self.best_english_subtitle_source() {
-                    self.start_ai_translate_source(src, true, cx);
+            if !next {
+                // P1 #8 OFF: remove secondary-sid AND switch away from *_dual.vtt to clean single TR .vtt!
+                let _ = self.mpv.set_secondary_sub(None);
+                if let Some(sec_sid) = self.sub_dual_secondary_sid.take() {
+                    let _ = self.mpv.remove_subtitle_track(sec_sid);
+                }
+                let currently_dual_vtt = self
+                    .active_sub_vtt_path
+                    .as_ref()
+                    .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                    .map(|n| n.ends_with("_dual.vtt"))
+                    .unwrap_or(false);
+                if currently_dual_vtt {
+                    if let Some(single_path) = self.sub_single_tr_vtt_path.clone() {
+                        if single_path.is_file() {
+                            let mpv = self.mpv.clone();
+                            let existing_sid = self.sub_managed_ext_sid;
+                            let expected_play_gen = self.play_gen;
+                            let path_str = single_path.to_string_lossy().to_string();
+                            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                                let res = crate::tokio_handle()
+                                    .spawn_blocking(move || -> anyhow::Result<(Option<i64>, Vec<SubtitleCue>)> {
+                                        let cues = std::fs::read_to_string(&single_path)
+                                            .map(|s| parse_subtitle_cues(&s))
+                                            .unwrap_or_default();
+                                        let sid = mpv.add_or_reload_subtitle(
+                                            &path_str,
+                                            existing_sid,
+                                            true,
+                                            Some("Türkçe (AI)"),
+                                            Some("tr"),
+                                        )?;
+                                        Ok((sid, cues))
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.play_gen != expected_play_gen {
+                                        return;
+                                    }
+                                    if let Ok(Ok((new_sid, cues))) = res {
+                                        if new_sid.is_some() {
+                                            app.set_managed_ext_sid(new_sid);
+                                        }
+                                        app.active_sub_raw_cues = cues;
+                                        app.active_sub_vtt_path =
+                                            app.sub_single_tr_vtt_path.clone();
+                                    }
+                                    app.show_feedback("Çift Altyazı kapatıldı", false, cx);
+                                });
+                            })
+                            .detach();
+                            return;
+                        }
+                    }
+                }
+                self.show_feedback("Çift Altyazı kapatıldı", false, cx);
+                return;
+            }
+
+            // P1 #8 ON: If TR is already active, attach an EN track via secondary-sid without launching AI!
+            let tr_already_active = self.active_sub_lang.as_deref() == Some("tr")
+                || self
+                    .mpv_state
+                    .active_sid
+                    .and_then(|sid| {
+                        self.mpv_state
+                            .tracks
+                            .iter()
+                            .find(|t| t.track_type == "sub" && t.id == sid)
+                    })
+                    .map(|t| normalize_lang(t.lang.as_deref().unwrap_or("")) == "tr")
+                    .unwrap_or(false);
+
+            if tr_already_active {
+                // 1. Embedded non-forced EN track directly via `secondary-sid`
+                if let Some(en_tr) = find_embedded_non_forced_sub_track(
+                    &self.mpv_state.tracks,
+                    "en",
+                    &self.sub_blacklisted_sids,
+                )
+                .cloned()
+                {
+                    let _ = self.mpv.set_secondary_sub(Some(en_tr.id));
+                    self.sub_dual_secondary_sid = None;
+                    self.show_feedback("Çift Altyazı (TR + Gömülü EN) etkinleştirildi", false, cx);
                     return;
                 }
-            } else {
-                let _ = self.mpv.set_secondary_sub(None);
+                // 2. Online non-forced EN candidate via `mpv.add_secondary_subtitle`
+                if let Some(en_cand) = self
+                    .sub_candidates
+                    .iter()
+                    .find(|c| {
+                        c.lang_code == "en"
+                            && !c.is_forced
+                            && !is_fake_error_subtitle_url(&c.url)
+                            && !self.sub_blacklisted_urls.contains(&c.url)
+                    })
+                    .cloned()
+                {
+                    let http = self.client.http().clone();
+                    let mpv = self.mpv.clone();
+                    let expected_play_gen = self.play_gen;
+                    let referer = en_cand.referer();
+                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let res = crate::tokio_handle()
+                            .spawn(async move {
+                                let validated = download_and_validate_subtitle_to_vtt(
+                                    &http,
+                                    &en_cand.url,
+                                    referer.as_deref(),
+                                    false,
+                                )
+                                .await?;
+                                let path_str = validated.vtt_path.to_string_lossy().to_string();
+                                let sec_sid = tokio::task::spawn_blocking(move || {
+                                    mpv.add_secondary_subtitle(&path_str)
+                                })
+                                .await??;
+                                Ok::<Option<i64>, anyhow::Error>(sec_sid)
+                            })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.play_gen != expected_play_gen || !app.config.dual_sub {
+                                return;
+                            }
+                            match res {
+                                Ok(Ok(sec_sid)) => {
+                                    app.sub_dual_secondary_sid = sec_sid;
+                                    app.show_feedback(
+                                        "Çift Altyazı (TR + EN) etkinleştirildi",
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                _ => {
+                                    app.show_toast("İkincil EN altyazı eklenemedi", true, cx);
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+            }
+
+            // TR is missing (or no separate EN track attached): generate AI dual TR+EN
+            let sources = self.ordered_english_ai_sources();
+            if !sources.is_empty() {
+                self.start_ai_translate_fallback_chain(sources, true, cx);
+                return;
+            } else if let Some(src) = self.best_english_subtitle_source() {
+                self.start_ai_translate_source(src, true, cx);
+                return;
             }
         }
         self.show_toast(
@@ -13224,23 +15653,73 @@ impl AetherApp {
     }
 
     pub fn mpv_select_sub_track(&mut self, sid: Option<i64>, cx: &mut Context<Self>) {
+        // P1 #6: Cancel in-flight AI translation & temp-sub auto-hide when user picks a track manually
+        self.reset_ai_subtitle_state();
+        self.temp_sub_gen = self.temp_sub_gen.wrapping_add(1);
+        self.temp_sub_restore_hidden = false;
         let _ = self.mpv.select_subtitle(sid);
         self.mpv_state.active_sid = sid;
-        cx.notify();
+        self.sub_active_index = None;
+        self.sub_active_online_url = None;
+        match sid {
+            None => {
+                self.sub_active_source_label = None;
+                self.sub_status_msg = Some("Altyazı kapatıldı".to_string());
+                self.show_feedback("Altyazı kapalı", false, cx);
+            }
+            Some(id) => {
+                if self.sub_managed_ext_sid != Some(id) {
+                    self.active_sub_raw_cues.clear();
+                    self.active_sub_vtt_path = None;
+                    self.sub_fps_mismatch_hint = None;
+                    self.sub_duration_warning = None;
+                    self.sub_sync_point_a = None;
+                    self.sub_anchor_sync_result = None;
+                    self.active_sub_is_manual = false;
+                }
+                let tr_opt = self
+                    .mpv_state
+                    .tracks
+                    .iter()
+                    .find(|t| t.track_type == "sub" && t.id == id)
+                    .cloned();
+                if let Some(tr) = tr_opt {
+                    let track_name = tr
+                        .title
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| tr.lang.as_deref().map(str::to_uppercase))
+                        .unwrap_or_else(|| format!("Parça #{id}"));
+                    let lang_norm = normalize_lang(tr.lang.as_deref().unwrap_or(""));
+                    self.active_sub_lang = Some(lang_norm);
+                    self.active_sub_fingerprint = format!("embedded:{id}");
+                    let prefix = if tr.external { "Harici" } else { "Gömülü MKV" };
+                    self.sub_active_source_label = Some(format!("{prefix} · {track_name}"));
+                    self.sub_status_msg = Some(format!("Aktif: {prefix} ({track_name})"));
+                    self.show_feedback(format!("Altyazı · {track_name}"), false, cx);
+                } else {
+                    self.sub_active_source_label = Some(format!("Parça #{id}"));
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub fn mpv_adjust_sub_delay(&mut self, delta: f64, cx: &mut Context<Self>) {
         if let Ok(val) = self.mpv.adjust_sub_delay(delta) {
             self.mpv_state.sub_delay = val;
         } else {
-            self.mpv_state.sub_delay = (self.mpv_state.sub_delay + delta).clamp(-30.0, 30.0);
+            self.mpv_state.sub_delay =
+                (self.mpv_state.sub_delay + delta).clamp(-SUB_DELAY_MAX_SECS, SUB_DELAY_MAX_SECS);
         }
+        self.persist_current_sub_pref();
         self.show_feedback(format!("Gecikme {:+.2} sn", self.mpv_state.sub_delay), false, cx);
     }
 
     pub fn mpv_reset_sub_delay(&mut self, cx: &mut Context<Self>) {
         let _ = self.mpv.set_sub_delay(0.0);
         self.mpv_state.sub_delay = 0.0;
+        self.persist_current_sub_pref();
         self.show_feedback("Gecikme 0.00 sn", false, cx);
     }
 
@@ -13449,7 +15928,11 @@ impl AetherApp {
             let _ = this.update(cx, |app, cx| {
                 app.login_busy = false;
                 match res {
-                    Ok(Ok((session, cloud_items))) => {
+                    Ok(Ok((mut session, cloud_items))) => {
+                        let prev_addons = std::mem::take(&mut app.session.addons);
+                        let remote_addons = std::mem::take(&mut session.addons);
+                        session.addons = prev_addons;
+                        session.merge_synced_addons(remote_addons);
                         let addon_count = session.addons.len();
                         let stats = app.library.merge_cloud_items(&cloud_items);
                         app.persist_library_async();
@@ -13563,8 +16046,8 @@ impl AetherApp {
                                 ));
                             }
                         }
-                        let count = addons.len();
-                        app.session.addons = addons;
+                        app.session.merge_synced_addons(addons);
+                        let count = app.session.addons.len();
                         if let Some((email, user_id, username)) = profile_opt {
                             if app.session.email.trim().is_empty() && !email.trim().is_empty() {
                                 app.session.email = email;
@@ -13708,7 +16191,11 @@ impl AetherApp {
                             app.link_polling = false;
                             app.link_code = None;
                             match fin_res {
-                                Ok(Ok((session, cloud))) => {
+                                Ok(Ok((mut session, cloud))) => {
+                                    let prev_addons = std::mem::take(&mut app.session.addons);
+                                    let remote_addons = std::mem::take(&mut session.addons);
+                                    session.addons = prev_addons;
+                                    session.merge_synced_addons(remote_addons);
                                     let addon_count = session.addons.len();
                                     let stats = app.library.merge_cloud_items(&cloud);
                                     app.persist_library_async();
@@ -14002,6 +16489,219 @@ impl AetherApp {
         self.show_toast("Hesaptan çıkıldı · Misafir Modu aktif", false, cx);
     }
 
+    fn upsert_addon_dedup_id_and_url(&mut self, addon: crate::api::stremio::InstalledAddon) {
+        let new_id = addon.id.trim().to_ascii_lowercase();
+        let new_url = addon.transport_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !new_id.is_empty() {
+            // Upgrade cleanly without duplicates (e.g. Torrentio Lite -> Torrentio sharing manifest id)
+            self.session.addons.retain(|existing| {
+                let ex_url = existing
+                    .transport_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if ex_url == new_url {
+                    return true;
+                }
+                !existing.id.trim().eq_ignore_ascii_case(&new_id)
+            });
+        }
+        self.session.add_or_update_addon(addon);
+    }
+
+    pub fn set_addons_tab(&mut self, tab: AddonCatalogTab, cx: &mut Context<Self>) {
+        self.addons_tab = tab;
+        self.addons_scroll.reset();
+        if tab != AddonCatalogTab::Installed
+            && self.addons_catalog_bundle.fetched_at.is_none()
+            && !self.addons_catalog_loading
+        {
+            self.refresh_addon_catalog(false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn set_addons_category(&mut self, category: AddonCatalogCategory, cx: &mut Context<Self>) {
+        self.addons_category = category;
+        self.addons_scroll.reset();
+        cx.notify();
+    }
+
+    pub fn refresh_addon_catalog(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.addons_catalog_loading && !force_refresh {
+            return;
+        }
+        self.addons_catalog_gen = self.addons_catalog_gen.wrapping_add(1);
+        let gen = self.addons_catalog_gen;
+        self.addons_catalog_loading = true;
+        cx.notify();
+
+        let client = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move { client.fetch_addon_catalog_bundle(force_refresh).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.addons_catalog_gen != gen {
+                    return;
+                }
+                app.addons_catalog_loading = false;
+                if let Ok(Ok(bundle)) = res {
+                    app.addons_catalog_bundle = bundle;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_catalog_addon(&mut self, transport_url: String, cx: &mut Context<Self>) {
+        let trimmed = transport_url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if !self.addons_installing_urls.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move { client.fetch_addon_manifest(&trimmed).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.addons_installing_urls.remove(&key);
+                match res {
+                    Ok(Ok(addon)) => {
+                        let name = addon.name.clone();
+                        app.upsert_addon_dedup_id_and_url(addon);
+                        app.persist_session_async();
+                        app.invalidate_next_episode_prefetch();
+                        app.show_toast(format!("Eklenti kuruldu: {name}"), false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(format!("Eklenti kurulamadı: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("Kurulum görevi hatası: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn uninstall_addon_by_url(&mut self, transport_url: String, cx: &mut Context<Self>) {
+        let target_norm = transport_url
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let matched_exact = self
+            .session
+            .addons
+            .iter()
+            .find(|a| {
+                a.transport_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+                    == target_norm
+            })
+            .map(|a| a.transport_url.clone())
+            .unwrap_or(transport_url);
+        self.remove_addon(matched_exact, cx);
+    }
+
+    pub fn open_addon_configure_page(&mut self, configure_url: String, cx: &mut Context<Self>) {
+        if !is_safe_browser_url(&configure_url) {
+            self.show_toast("Geçersiz eklenti yapılandırma bağlantısı", true, cx);
+            return;
+        }
+        open_url_in_browser(&configure_url);
+        self.show_toast(
+            "Eklenti yapılandırma sayfası tarayıcıda açılıyor...",
+            false,
+            cx,
+        );
+    }
+
+    /// Installs all 8 verified zero-config Starter Pack addons in parallel, upgrading any
+    /// `Torrentio Lite` entry to full `Torrentio` cleanly with zero duplicates.
+    pub fn install_starter_addon_pack(&mut self, cx: &mut Context<Self>) {
+        if self.starter_pack_installing {
+            return;
+        }
+        let starter_entries: Vec<crate::api::stremio::AddonCatalogEntry> = curated_featured_addons()
+            .into_iter()
+            .filter(|e| e.starter_pack)
+            .collect();
+        if starter_entries.is_empty() {
+            return;
+        }
+        let total = starter_entries.len();
+        self.starter_pack_installing = true;
+        for entry in &starter_entries {
+            self.addons_installing_urls
+                .insert(entry.transport_url.trim().to_ascii_lowercase());
+        }
+        self.show_toast(
+            format!("Başlangıç Paketi kuruluyor ({total} eklenti)..."),
+            false,
+            cx,
+        );
+
+        let client = self.client.clone();
+        let urls_to_clear: Vec<String> = starter_entries
+            .iter()
+            .map(|e| e.transport_url.trim().to_ascii_lowercase())
+            .collect();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let fetched = crate::tokio_handle()
+                .spawn(async move {
+                    let futs = starter_entries.into_iter().map(|entry| {
+                        let c = client.clone();
+                        async move { c.fetch_addon_manifest(&entry.transport_url).await.ok() }
+                    });
+                    futures::future::join_all(futs).await
+                })
+                .await
+                .unwrap_or_default();
+
+            let _ = this.update(cx, |app, cx| {
+                app.starter_pack_installing = false;
+                for k in urls_to_clear {
+                    app.addons_installing_urls.remove(&k);
+                }
+                let mut ok_count = 0usize;
+                for addon_opt in fetched {
+                    if let Some(addon) = addon_opt {
+                        app.upsert_addon_dedup_id_and_url(addon);
+                        ok_count += 1;
+                    }
+                }
+                if ok_count > 0 {
+                    app.persist_session_async();
+                    app.invalidate_next_episode_prefetch();
+                    app.show_toast(
+                        format!("Başlangıç Paketi kuruldu ({ok_count}/{total} eklenti)"),
+                        false,
+                        cx,
+                    );
+                } else {
+                    app.show_toast(
+                        "Başlangıç Paketi eklentilerine erişilemedi",
+                        true,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn install_custom_addon(&mut self, cx: &mut Context<Self>) {
         let raw_url = self.custom_addon_url.trim().to_string();
         if raw_url.is_empty() || self.addon_install_busy {
@@ -14173,8 +16873,16 @@ impl AetherApp {
         let prev_profile = self.config.stream_profile;
         let prev_lang = self.config.preferred_lang;
         let prev_debrid = self.config.has_debrid;
+        let prev_server_url = self.config.streaming_server_url.clone();
         f(&mut self.config);
         self.config.sanitize();
+        // P2 #11: Rebuild StreamingBridge immediately whenever streaming_server_url changes!
+        if self.config.streaming_server_url != prev_server_url {
+            self.streaming_bridge =
+                StreamingBridge::with_base_url(&self.config.streaming_server_url);
+            self.server_health = None;
+            self.server_health_checked_at = None;
+        }
         let stream_prefs_changed = self.config.stream_profile != prev_profile
             || self.config.preferred_lang != prev_lang
             || self.config.has_debrid != prev_debrid;
@@ -14298,6 +17006,7 @@ impl AetherApp {
                 Ok(Ok((path, backup))) => {
                     let prev_api_key = app.config.ai_sub.api_key.clone();
                     let prev_sync = app.config.last_stremio_sync;
+                    let prev_server_url = app.config.streaming_server_url.clone();
                     app.config = backup.config;
                     if app.config.ai_sub.api_key.trim().is_empty() && !prev_api_key.trim().is_empty()
                     {
@@ -14308,6 +17017,12 @@ impl AetherApp {
                         (a, b) => a.or(b),
                     };
                     app.config.sanitize();
+                    if app.config.streaming_server_url != prev_server_url {
+                        app.streaming_bridge =
+                            StreamingBridge::with_base_url(&app.config.streaming_server_url);
+                        app.server_health = None;
+                        app.server_health_checked_at = None;
+                    }
                     app.persist_config_async();
 
                     let merged = app.library.merge_from_backup(backup.library);
@@ -14436,6 +17151,7 @@ impl AetherApp {
             ActiveInput::LoginEmail => self.login_email.clear(),
             ActiveInput::LoginPassword => self.login_password.clear(),
             ActiveInput::CustomAddonUrl => self.custom_addon_url.clear(),
+            ActiveInput::AddonsCatalogSearch => self.addons_catalog_search.clear(),
             ActiveInput::LibrarySearch => self.library_filter.query.clear(),
             ActiveInput::AiApiKey => {
                 self.config.ai_sub.api_key.clear();
@@ -14613,6 +17329,10 @@ impl AetherApp {
                 }
                 ActiveInput::LoginPassword => self.submit_stremio_login(cx),
                 ActiveInput::CustomAddonUrl => self.install_custom_addon(cx),
+                ActiveInput::AddonsCatalogSearch => {
+                    self.active_input = ActiveInput::None;
+                    cx.notify();
+                }
                 ActiveInput::LibrarySearch => {
                     self.active_input = ActiveInput::None;
                     cx.notify();
@@ -14771,7 +17491,9 @@ impl AetherApp {
             } else if self.player_recovery_open && self.has_active_player_video() {
                 self.close_player_recovery_overlay(cx);
             } else if matches!(self.route, Route::Player) {
-                if window.is_fullscreen() {
+                if self.pip_mode {
+                    self.exit_pip_mode_if_active(Some(window), cx);
+                } else if window.is_fullscreen() {
                     window.toggle_fullscreen();
                     self.wake_player_hud(cx);
                     self.show_player_osd("Pencere Modu", cx);
@@ -14984,10 +17706,10 @@ impl AetherApp {
 
             match lower_key.as_str() {
                 "space" => self.mpv_toggle_pause(cx),
-                "left" if ks.modifiers.shift && in_player => self.mpv_seek_rel(-30.0, cx),
-                "right" if ks.modifiers.shift && in_player => self.mpv_seek_rel(30.0, cx),
-                "left" => self.mpv_seek_rel(-10.0, cx),
-                "right" => self.mpv_seek_rel(10.0, cx),
+                "left" if ks.modifiers.shift && in_player => self.mpv_seek_rel_coalesced(-30.0, cx),
+                "right" if ks.modifiers.shift && in_player => self.mpv_seek_rel_coalesced(30.0, cx),
+                "left" => self.mpv_seek_rel_coalesced(-10.0, cx),
+                "right" => self.mpv_seek_rel_coalesced(10.0, cx),
                 "up" if in_player => {
                     self.wake_player_hud(cx);
                     self.mpv_adjust_volume(10.0, cx);
@@ -14998,6 +17720,17 @@ impl AetherApp {
                 }
                 "f" if in_player => {
                     self.toggle_cinema_fullscreen(window, cx);
+                }
+                "p" if ks.modifiers.shift && in_player => {
+                    if self.prev_episode_info().is_some() {
+                        self.play_prev_episode(cx);
+                    }
+                }
+                "p" if !ks.modifiers.shift && in_player => {
+                    self.toggle_pip_mode(window, cx);
+                }
+                "r" if !ks.modifiers.shift && in_player => {
+                    self.what_did_they_say(cx);
                 }
                 "m" if in_player => {
                     self.mpv_toggle_mute(cx);
@@ -15084,6 +17817,7 @@ impl AetherApp {
             ActiveInput::LoginEmail => &self.login_email,
             ActiveInput::LoginPassword => &self.login_password,
             ActiveInput::CustomAddonUrl => &self.custom_addon_url,
+            ActiveInput::AddonsCatalogSearch => &self.addons_catalog_search,
             ActiveInput::LibrarySearch => &self.library_filter.query,
             ActiveInput::AiApiKey => &self.config.ai_sub.api_key,
             ActiveInput::AiModel => &self.config.ai_sub.model,
@@ -15101,6 +17835,7 @@ impl AetherApp {
             ActiveInput::LoginEmail => &mut self.login_email,
             ActiveInput::LoginPassword => &mut self.login_password,
             ActiveInput::CustomAddonUrl => &mut self.custom_addon_url,
+            ActiveInput::AddonsCatalogSearch => &mut self.addons_catalog_search,
             ActiveInput::LibrarySearch => &mut self.library_filter.query,
             ActiveInput::AiApiKey => &mut self.config.ai_sub.api_key,
             ActiveInput::AiModel => &mut self.config.ai_sub.model,
@@ -15209,7 +17944,12 @@ impl Render for AetherApp {
                     window.set_background_appearance(WindowBackgroundAppearance::Transparent);
                     self.window_bg_transparent = true;
                 }
-                self.mpv.set_video_host_visible(true);
+                // Zero-spam transition-only visibility + fixes P2 #8 `mpv_stop()` black HWND bug!
+                let desired_host_visible = self.has_active_playback_session()
+                    || self.mpv_state.failover.active
+                    || self.trailer_loading
+                    || self.detail_play_preparing;
+                self.sync_video_host_visible(desired_host_visible);
             } else {
                 // SW fallback: dynamically sync embedded vo=libmpv render target resolution
                 let vp = window.viewport_size();
@@ -15240,6 +17980,9 @@ impl Render for AetherApp {
                     .id("aether-app-root")
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::handle_key_down))
+                    .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.handle_external_paths_drop(paths.paths(), cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Navigate(NavigationDirection::Back),
                         cx.listener(|this, _, window, cx| {
@@ -15266,12 +18009,13 @@ impl Render for AetherApp {
         if self.window_bg_transparent {
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
             self.window_bg_transparent = false;
-            self.mpv.set_video_host_visible(false);
         }
+        self.sync_video_host_visible(false);
 
         // Refresh O(1) memoized Home/Discover/Search/Detail/Library caches only when dirty
         // & advance active 120fps smooth scrolls + 160ms Hover Stage fade-in
         self.ensure_view_caches();
+        crate::ui::sync_poster_card_library_ids(self.cached_in_library_ids.clone());
         let scrolls_active = self.step_smooth_scrolls(window);
         let fade_active = self.step_hover_stage_fade();
         if scrolls_active || fade_active {
@@ -15307,6 +18051,9 @@ impl Render for AetherApp {
                 .id("aether-app-root")
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::handle_key_down))
+                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.handle_external_paths_drop(paths.paths(), cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Navigate(NavigationDirection::Back),
                     cx.listener(|this, _, _, cx| {
@@ -15577,14 +18324,38 @@ fn render_libmpv_guide_modal(
     )
 }
 
-/// Writes a JSON file atomically via a sibling `.json.tmp` and rename so crashes never truncate data.
+/// Writes a JSON file atomically via a unique PID+nanos sibling `.tmp`, `sync_all()`, and rename
+/// so crashes or concurrent saves never truncate user data (P2 #12).
 fn write_atomic_json(path: &Path, write_fn: impl FnOnce(&Path) -> anyhow::Result<()>) {
-    let tmp = path.with_extension("json.tmp");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!(
+        "{base_name}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
     if write_fn(&tmp).is_ok() {
+        if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&tmp) {
+            let _ = file.sync_all();
+        }
         if std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::copy(&tmp, path);
             let _ = std::fs::remove_file(&tmp);
         }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -15788,15 +18559,18 @@ pub fn launch(app: Application) {
                 let session_h = std::thread::spawn(StremioSession::load);
                 let library_h = std::thread::spawn(LibraryStore::load);
                 let catalog_h = std::thread::spawn(CatalogCache::load);
+                let sub_prefs_h = std::thread::spawn(SubPrefsStore::load);
 
                 let session = session_h.join().unwrap_or_else(|_| StremioSession::load());
                 let library = library_h.join().unwrap_or_else(|_| LibraryStore::load());
                 let catalog_cache = catalog_h.join().unwrap_or_else(|_| CatalogCache::load());
+                let sub_prefs = sub_prefs_h.join().unwrap_or_else(|_| SubPrefsStore::load());
                 PreloadedStartupData {
                     config: None,
                     session,
                     library,
                     catalog_cache,
+                    sub_prefs,
                     demo_showcase: false,
                 }
             };
@@ -16052,8 +18826,17 @@ pub fn launch(app: Application) {
 
 impl Drop for AetherApp {
     fn drop(&mut self) {
+        if self.pip_mode {
+            if let (Some(hwnd), Some(restore)) = (self.gpui_hwnd, self.pip_restore.take()) {
+                exit_pip_mode(hwnd, &restore);
+            }
+            self.pip_mode = false;
+        }
         self.flush_user_data_sync();
         if let Some(cancel) = self.local_ai_install_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.update_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         stop_builtin_local_ai();
@@ -16461,7 +19244,9 @@ mod tests {
             &[
                 VideoZoomMode::Fit,
                 VideoZoomMode::Fill,
-                VideoZoomMode::Ultrawide21_9
+                VideoZoomMode::Ultrawide21_9,
+                VideoZoomMode::Aspect16_9,
+                VideoZoomMode::Aspect4_3,
             ]
         );
 
@@ -16879,6 +19664,7 @@ mod tests {
             version: 1,
             entries: HashMap::new(),
             collections: Vec::new(),
+            watch_history: Vec::new(),
         };
         assert_eq!(
             compute_speculative_video_id("movie", "tt15239678", None, &lib),
@@ -16975,6 +19761,7 @@ mod tests {
             version: 1,
             entries: HashMap::new(),
             collections: Vec::new(),
+            watch_history: Vec::new(),
         };
         // Saved movie mid-watch -> resumes at exact second
         lib.update_playback_progress(
@@ -17232,6 +20019,137 @@ mod tests {
         assert!(!map.contains_key("k49"));
         assert!(map.contains_key("k50"));
         assert!(map.contains_key("k849"));
+    }
+
+    #[test]
+    fn v5_zoom_modes_sleep_timer_skip_guards_and_nearby_cues_behave_accurately() {
+        // Extended 5-mode VideoZoomMode cycle + mutually exclusive panscan & aspect_override
+        let mut mode = VideoZoomMode::Fit;
+        let mut visited = Vec::new();
+        for _ in 0..5 {
+            visited.push(mode);
+            mode = mode.next();
+        }
+        assert_eq!(visited, VideoZoomMode::ALL);
+        assert_eq!(mode, VideoZoomMode::Fit);
+        assert_eq!(VideoZoomMode::Aspect16_9.panscan(), 0.0);
+        assert_eq!(VideoZoomMode::Aspect16_9.aspect_override(), "16:9");
+        assert_eq!(VideoZoomMode::Aspect4_3.panscan(), 0.0);
+        assert_eq!(VideoZoomMode::Aspect4_3.aspect_override(), "4:3");
+        assert_eq!(VideoZoomMode::Fill.panscan(), 1.0);
+        assert_eq!(VideoZoomMode::Fill.aspect_override(), "-1");
+
+        // SleepTimerMode defaults & labels
+        assert_eq!(SleepTimerMode::default(), SleepTimerMode::Off);
+        assert_eq!(SleepTimerMode::Off.label_tr(), "Kapalı");
+        assert_eq!(SleepTimerMode::Minutes(30).label_tr(), "30 dk");
+        assert_eq!(SleepTimerMode::EndOfEpisode.label_tr(), "Bölüm Sonu");
+
+        // LocalFile AiSubSource formatting
+        let local = AiSubSource::LocalFile {
+            path: PathBuf::from("C:/subs/ep1.srt"),
+            label: "ep1.srt".to_string(),
+        };
+        assert_eq!(local.display_label(), "Yerel: ep1.srt");
+        assert!(local.source_key().starts_with("local:"));
+
+        // Supported subtitle drag-drop extensions
+        for ok in [
+            "movie.srt",
+            "MOVIE.VTT",
+            "anime.ass",
+            "old.ssa",
+            "microdvd.sub",
+            "pack.zip",
+            "compressed.gz",
+        ] {
+            assert!(is_supported_subtitle_drop_path(Path::new(ok)), "should accept {ok}");
+        }
+        for bad in ["video.mkv", "video.mp4", "notes.txt", "setup.exe", "noext"] {
+            assert!(!is_supported_subtitle_drop_path(Path::new(bad)), "should reject {bad}");
+        }
+
+        // Open-ended Credits clamping + auto-skip segment guard
+        let mut segs = vec![
+            SkipSegment {
+                id: "intro-1".into(),
+                kind: SkipSegmentKind::Intro,
+                start_sec: 10.0,
+                end_sec: 95.0,
+                is_end_credits: false,
+            },
+            SkipSegment {
+                id: "credits-1".into(),
+                kind: SkipSegmentKind::Credits,
+                start_sec: 2300.0,
+                end_sec: 2480.0,
+                is_end_credits: true,
+            },
+        ];
+        clamp_open_ended_credits_segments(&mut segs, 2550.0);
+        assert_eq!(segs[1].end_sec, 2550.0);
+        clamp_open_ended_credits_segments(&mut segs, 2360.0);
+        assert_eq!(segs[1].end_sec, 2360.0);
+
+        assert!(should_auto_skip_segment(SkipSegmentKind::Intro, true, false));
+        assert!(!should_auto_skip_segment(SkipSegmentKind::Intro, false, true));
+        assert!(should_auto_skip_segment(SkipSegmentKind::Recap, false, true));
+        assert!(!should_auto_skip_segment(SkipSegmentKind::Recap, true, false));
+        assert!(!should_auto_skip_segment(SkipSegmentKind::Credits, true, true));
+        assert!(!should_auto_skip_segment(SkipSegmentKind::Preview, true, true));
+
+        // P2 #17: Forced / Signs / Songs embedded EN tracks excluded from AI sources
+        let mut signs_en = sample_mpv_sub_track(10, Some("eng"), Some("ass"), false, Some(2));
+        signs_en.title = Some("English (Signs & Songs)".to_string());
+        let mut forced_en = sample_mpv_sub_track(11, Some("eng"), Some("subrip"), false, Some(3));
+        forced_en.title = Some("English Forced".to_string());
+        let mut full_en = sample_mpv_sub_track(12, Some("eng"), Some("subrip"), false, Some(4));
+        full_en.title = Some("English Full".to_string());
+        let tracks = vec![signs_en, forced_en, full_en];
+        let ordered = build_ordered_english_ai_sources(
+            &[],
+            &tracks,
+            true,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(ordered.len(), 1);
+        assert!(matches!(ordered[0], AiSubSource::Embedded { mpv_sid: 12, .. }));
+        let best = best_english_subtitle_source_in(&[], &tracks, true);
+        assert!(matches!(best, Some(AiSubSource::Embedded { mpv_sid: 12, .. })));
+
+        // Nearby 5 cues around playback cursor
+        let cues: Vec<SubtitleCue> = (0..10)
+            .map(|i| SubtitleCue {
+                start_sec: (i * 10) as f64,
+                end_sec: (i * 10 + 4) as f64,
+                text: format!("Line {i}"),
+            })
+            .collect();
+        let near = select_nearby_cues(&cues, 52.0, (1.0, 0.0));
+        assert_eq!(near.len(), 5);
+        assert_eq!(near[0].0, 3);
+        assert_eq!(near[2].0, 5);
+        assert_eq!(near[4].0, 7);
+
+        // P2 #12: write_atomic_json leaves zero leftover .tmp files
+        let dir = std::env::temp_dir().join(format!(
+            "aether-atomic-json-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let target = dir.join("config.json");
+        write_atomic_json(&target, |tmp| {
+            std::fs::write(tmp, b"{\"ok\":true}")?;
+            Ok(())
+        });
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -10,8 +10,8 @@ use crate::app::AetherApp;
 use crate::ui::reviews::{render_reviews_header, render_reviews_list};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    format_runtime_tr, icon_check, icon_chevron, icon_close, icon_fullscreen_mini, icon_plus,
-    icon_speaker_mini, localize_genre_tr, sanitize_synopsis_source, truncate_words,
+    format_runtime_tr, icon_check, icon_chevron, icon_close, icon_eye_off, icon_fullscreen_mini,
+    icon_plus, icon_speaker_mini, localize_genre_tr, sanitize_synopsis_source, truncate_words,
 };
 
 /// Formats a concise Hover Stage synopsis up to `max_chars`, preferring a clean sentence boundary
@@ -177,6 +177,8 @@ pub fn render_hover_trailer_stage(
     let fs_yt = detail.and_then(|d| d.trailer_yt_id.clone());
     let prev_mt = media_type.clone();
     let prev_id = id.clone();
+    let dismiss_id = id.clone();
+    let dismiss_title = title.clone();
 
     let reviews_header = render_reviews_header(app, &id, true, 3, t);
     let reviews_body = render_reviews_list(app, &id, 3, true, "hover-rev", t, cx);
@@ -187,6 +189,7 @@ pub fn render_hover_trailer_stage(
     let cta_hover = t.cta_bg_hover;
     let glass_hover = t.bg_surface_hover;
     let control_hover = t.bg_control_hover;
+    let border_strong = t.border_strong;
     let text_primary = t.text_primary;
 
     Some(
@@ -633,45 +636,92 @@ pub fn render_hover_trailer_stage(
                                                     .child("Önizleme"),
                                             ),
                                     )
-                                    // Right-aligned quiet Watchlist toggle (`+ Listem` / `Listede`)
+                                    // Right-aligned quiet Watchlist toggle (`+ Listem` / `Listede`) + restrained `Önerme` micro-button
                                     .child(
                                         div()
-                                            .id("hover-stage-watchlist-cta")
-                                            .h(t.s(36.0))
-                                            .px(t.s(14.0))
-                                            .rounded(t.pill_radius())
-                                            .bg(if in_library {
-                                                t.bg_surface
-                                            } else {
-                                                t.bg_control
-                                            })
-                                            .border_1()
-                                            .border_color(if in_library {
-                                                t.border_strong
-                                            } else {
-                                                t.border_subtle
-                                            })
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(t.s(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_primary)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(control_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_summary_in_library(
-                                                    &summary_for_list,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(if in_library {
-                                                icon_check(t.s(13.0), t.status_ok)
-                                            } else {
-                                                icon_plus(t.s(12.5), t.text_primary)
-                                            })
-                                            .child(if in_library { "Listede" } else { "Listem" }),
+                                            .gap(t.s(8.0))
+                                            .child(
+                                                div()
+                                                    .id("hover-stage-watchlist-cta")
+                                                    .h(t.s(36.0))
+                                                    .px(t.s(14.0))
+                                                    .rounded(t.pill_radius())
+                                                    .bg(if in_library {
+                                                        t.bg_surface
+                                                    } else {
+                                                        t.bg_control
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if in_library {
+                                                        t.border_strong
+                                                    } else {
+                                                        t.border_subtle
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_size(t.s(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(control_hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_summary_in_library(
+                                                            &summary_for_list,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(if in_library {
+                                                        icon_check(t.s(13.0), t.status_ok)
+                                                    } else {
+                                                        icon_plus(t.s(12.5), t.text_primary)
+                                                    })
+                                                    .child(if in_library {
+                                                        "Listede"
+                                                    } else {
+                                                        "Listem"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("hover-stage-dismiss-cta")
+                                                    .h(t.s(36.0))
+                                                    .px(t.s(12.0))
+                                                    .rounded(t.pill_radius())
+                                                    .bg(rgba(0xffffff08))
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_size(t.s(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| {
+                                                        s.bg(control_hover)
+                                                            .border_color(border_strong)
+                                                            .text_color(text_primary)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.dismiss_recommendation(
+                                                            &dismiss_id,
+                                                            &dismiss_title,
+                                                            cx,
+                                                        );
+                                                        this.close_hover_stage(cx);
+                                                    }))
+                                                    .child(icon_eye_off(
+                                                        t.s(13.0),
+                                                        t.text_secondary,
+                                                    ))
+                                                    .child("Önerme"),
+                                            ),
                                     ),
                             ),
                     )

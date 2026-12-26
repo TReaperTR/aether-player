@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TReaperTR/aether-player/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/Version-v0.4.0-09090c?style=flat-square" alt="Version v0.4.0" /></a>
+  <a href="https://github.com/TReaperTR/aether-player/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/Version-v0.5.0-09090c?style=flat-square" alt="Version v0.5.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-111319?style=flat-square" alt="Windows 10/11" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -27,17 +27,18 @@
 
 ## What is AetherPlayer?
 
-AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. Browse fresh movies and series with silky-smooth scrolling, jump straight into the healthiest free streams without needing a Debrid subscription, and watch inside a clean, distraction-free player with self-healing Turkish subtitles and turbo AI translation.
+AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. Browse fresh movies and series with silky-smooth scrolling, install Stremio community addons with zero account required, jump straight into the healthiest free streams without a Debrid subscription, and enjoy a distraction-free player with manual subtitle import, live sync tools, and glossary-locked AI Turkish translation.
 
 ## Features
 
-- **5-Source Smart Auto-Play & Instant Recovery** — Automatically picks the fastest free stream (direct HTTP & P2P, no Debrid required), rolls over seamlessly across up to 5 sources if one stalls, and lets you switch streams or episodes anytime with one-click **Kaynak / Bölüm Seç**.
-- **Self-Healing Turkish Subtitles** — Searches 4+ free subtitle sources (OpenSubtitles, TheSubtitleDB, YIFYSubtitles, Gestdown) with automatic encoding repair, one-click **"Bozuk / Uyumsuz? Sonrakini Dene"** recovery, and inline timing sync right inside the player.
-- **Ultra-Fast Turbo AI Translation** — Translate English subtitles into natural Turkish in seconds right from your current playback position — free out of the box (Reverso Neural, Google Translate, or built-in offline GPU AI) with optional Gemini, Groq, OpenRouter, or Ollama keys.
-- **Borderless Cinema Player** — Clean edge-fade controls, Night Mode audio balancing, automatic intro skipping, chapter navigation, lossless PNG screenshots (`F12`), and built-in visual clarity presets for movies and anime.
-- **Fresh Discovery & Fluid 120Hz Library** — Explore curated 1-click mood chips, filter-aware **Ne İzlesem?** picks, instant search across titles and actors, inline trailer previews, and effortless 120Hz scrolling even across massive libraries.
-- **Series Calendar, Cloud Sync & Backup Vault** — Follow upcoming episodes in a weekly calendar, mirror your Stremio library in one click, and keep automatic portable JSON + CSV backups in `Documents\AetherPlayer`.
-- **5 OLED Themes & Instant Controls** — Switch between 5 dark themes and 4 UI sizes anytime, jump anywhere with `Ctrl+K`, and enjoy responsive layouts from laptops to 4K monitors.
+- **1:1 Stremio Addons Hub & 1-Click Starter Pack** — Browse the full Official and Community addon catalog with logos, category filters, and Turkish search, or click **Hızlı Başlangıç Paketi** to install 8 verified free addons at once — works immediately with zero Stremio account required.
+- **1-Click In-App GitHub Auto-Updater** — Get a quiet notification banner whenever a new release arrives, verify every download automatically with SHA-256, and update and relaunch seamlessly right inside the app.
+- **Manual Subtitle Import & Live Sync Studio** — Load local `.srt`, `.ass`, `.vtt`, `.sub`, or `.zip` subtitles via the native file picker or drag-and-drop right onto the player. Fix drift in seconds with 1-click PAL/NTSC FPS conversion, tap-to-sync, embedded anchor auto-sync, Turkish encoding repair, and `.srt` export.
+- **Turbo Glossary-Locked AI Translation** — Translate English subtitles into natural Turkish in seconds right from your current playback position with consistent character names and clean SDH stripping — free out of the box (Reverso Neural, Google Translate, or built-in offline GPU AI) with optional Gemini, Groq, OpenRouter, or Ollama keys.
+- **Netflix & Apple TV+ Cinema Essentials** — Floating Picture-in-Picture (`P`), Sleep Timer (`15 / 30 / 45 / 60 min` or End of Episode), **"Ne Dedi?"** (`R`) instant rewind with temporary subtitles, Auto-Play Next Episode countdown, 5-mode Aspect/Zoom (`Z`), per-episode watched checkmarks, and a chronological **Geçmiş** watch history.
+- **5-Source Smart Auto-Play & Instant Recovery** — Picks the fastest free direct HTTP or P2P stream automatically, fails over seamlessly across up to 5 sources, and gives you 1-click **Kaynak / Bölüm Seç** anytime.
+- **Fresh Discovery, Calendar & Portable Vault** — Explore 1-click mood chips and filter-aware **Ne İzlesem?** picks, follow upcoming episodes in a weekly calendar, sync with Stremio Cloud, and keep automatic JSON + CSV backups in `Documents\AetherPlayer`.
+- **5 OLED Themes & Instant Controls** — Switch between 5 dark themes and 4 UI sizes anytime, jump anywhere with `Ctrl+K`, and capture lossless PNG frames (`F12`).
 
 ## Screenshots
 
@@ -47,13 +48,13 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
       <a href="assets/screenshots/detail.png">
         <img src="assets/screenshots/detail.png" alt="Movie and Series Detail" width="100%" />
       </a>
-      <p align="center"><sub><strong>Detail View</strong> — ClearLogos, Turkish synopsis, speed badges &amp; 16:9 episodes</sub></p>
+      <p align="center"><sub><strong>Detail View</strong> — ClearLogos, speed badges, 16:9 episodes &amp; per-episode watched checkmarks</sub></p>
     </td>
     <td width="50%">
       <a href="assets/screenshots/player.png">
         <img src="assets/screenshots/player.png" alt="Borderless Cinema Player" width="100%" />
       </a>
-      <p align="center"><sub><strong>Cinema Player</strong> — Borderless hardware playback with edge-fade controls</sub></p>
+      <p align="center"><sub><strong>Cinema Player</strong> — Hardware playback with PiP, Sleep Timer &amp; edge-fade controls</sub></p>
     </td>
   </tr>
   <tr>
@@ -61,7 +62,7 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
       <a href="assets/screenshots/ai_subtitles.png">
         <img src="assets/screenshots/ai_subtitles.png" alt="AI Subtitle Studio" width="100%" />
       </a>
-      <p align="center"><sub><strong>Subtitle &amp; AI Studio</strong> — Self-healing Turkish sources, inline sync &amp; Turbo AI</sub></p>
+      <p align="center"><sub><strong>Subtitle &amp; Sync Studio</strong> — Manual import, `.srt` export, live sync &amp; Turbo AI</sub></p>
     </td>
     <td width="50%">
       <a href="assets/screenshots/discover.png">
@@ -74,9 +75,9 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
 
 ## Download & Run
 
-1. **Download & Extract** `AetherPlayer-v0.4.0-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases).
+1. **Download & Extract** `AetherPlayer-v0.5.0-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases).
 2. **`libmpv-2.dll` (one-time setup)** — Automatically detected if Stremio is already installed. Otherwise, download `libmpv-2.dll` from [`mpv-player-windows`](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) and drop it beside `aether-gpui.exe` (an in-app setup guide walks you through it if missing).
-3. **Launch `aether-gpui.exe`** — Browse immediately as a guest, or connect your Stremio account in one click.
+3. **Launch `aether-gpui.exe`** — Start watching immediately with the 1-Click Starter Pack, or connect your Stremio account anytime.
 
 > **Optional Custom AI Keys:** Free subtitle translation works out of the box with zero setup. Power users can also enable the built-in offline GPU AI or add an optional Gemini, Groq, OpenRouter, or Ollama key in **Settings → AI Subtitles**.
 
