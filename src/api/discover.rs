@@ -2028,6 +2028,51 @@ pub async fn fetch_personalized_recommendations(
     Ok(results)
 }
 
+fn build_concept_discover_query(concept: &ConceptMatch) -> AdvancedDiscoverQuery {
+    AdvancedDiscoverQuery {
+        media_type: concept
+            .suggested_media_type
+            .clone()
+            .unwrap_or_else(|| "all".to_string()),
+        genre: if concept.theme.is_none() && concept.imdb_keywords.is_empty() {
+            concept.imdb_genres.first().cloned()
+        } else {
+            None
+        },
+        theme: concept.theme,
+        custom_keyword: if concept.theme.is_none() && !concept.imdb_keywords.is_empty() {
+            Some(concept.imdb_keywords.join(","))
+        } else {
+            None
+        },
+        year_range: DiscoverYearRange::All,
+        min_imdb: None,
+        sort: DiscoverSort::Recommended,
+        after_cursor: None,
+        limit: 40,
+        ..Default::default()
+    }
+}
+
+/// Stage-2 non-blocking concept enrichment helper:
+/// Resolves Turkish/English concept phrases via [`resolve_concept_keywords`] and fetches
+/// curated IMDb `advancedTitleSearch` results via [`fetch_imdb_advanced_discover`].
+/// Returns `None` immediately (`0ms`) for literal title queries or if IMDb concept lookup fails.
+pub async fn fetch_concept_discover_for_query(
+    query: &str,
+) -> Option<(ConceptMatch, Vec<MetaSummary>)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let concept = resolve_concept_keywords(trimmed)?;
+    let adv_query = build_concept_discover_query(&concept);
+    match fetch_imdb_advanced_discover(&adv_query).await {
+        Ok(page) if !page.items.is_empty() => Some((concept, page.items)),
+        _ => None,
+    }
+}
+
 /// Runs smart concept-aware search:
 /// - Detects 50+ Turkish & English topic/theme phrases (`"post apokaliptik diziler"`, `"kıyamet sonrası"`,
 ///   `"zaman yolculuğu"`, `"vampir"`, `"seri katil"`, `"mafya"`, etc.) via [`resolve_concept_keywords`].
@@ -2054,29 +2099,7 @@ pub async fn search_smart_with_concepts(
         });
     };
 
-    let adv_query = AdvancedDiscoverQuery {
-        media_type: concept
-            .suggested_media_type
-            .clone()
-            .unwrap_or_else(|| "all".to_string()),
-        genre: if concept.theme.is_none() && concept.imdb_keywords.is_empty() {
-            concept.imdb_genres.first().cloned()
-        } else {
-            None
-        },
-        theme: concept.theme,
-        custom_keyword: if concept.theme.is_none() && !concept.imdb_keywords.is_empty() {
-            Some(concept.imdb_keywords.join(","))
-        } else {
-            None
-        },
-        year_range: DiscoverYearRange::All,
-        min_imdb: None,
-        sort: DiscoverSort::Recommended,
-        after_cursor: None,
-        limit: 40,
-        ..Default::default()
-    };
+    let adv_query = build_concept_discover_query(&concept);
 
     let (concept_res, multi_res) = tokio::join!(
         fetch_imdb_advanced_discover(&adv_query),
@@ -2263,6 +2286,12 @@ mod tests {
         assert!(resolve_concept_keywords("Star Wars").is_none());
         assert!(resolve_concept_keywords("tt12637874").is_none());
         assert!(resolve_concept_keywords("   ").is_none());
+
+        // Stage-2 helper returns None immediately (0ms, zero network) for empty or literal titles
+        let rt = crate::tokio_runtime();
+        assert!(rt.block_on(fetch_concept_discover_for_query("   ")).is_none());
+        assert!(rt.block_on(fetch_concept_discover_for_query("Fallout")).is_none());
+        assert!(rt.block_on(fetch_concept_discover_for_query("tt12637874")).is_none());
     }
 
     #[test]

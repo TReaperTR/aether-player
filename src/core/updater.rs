@@ -361,8 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn constants_match_v0_2_0_repository_contract() {
-        assert_eq!(APP_VERSION, "0.2.0");
+    fn constants_match_v0_3_0_repository_contract() {
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(APP_VERSION, "0.3.0");
         assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
         assert_eq!(
             GITHUB_RELEASES_API,
@@ -372,7 +373,11 @@ mod tests {
             GITHUB_RELEASES_URL,
             "https://github.com/TReaperTR/aether-player/releases"
         );
-        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.2.0");
+        assert_eq!(
+            UPDATER_USER_AGENT,
+            concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.3.0");
     }
 
     #[test]
@@ -468,9 +473,10 @@ mod tests {
             req_raw.contains("x-github-api-version: 2022-11-28"),
             "missing X-GitHub-Api-Version header: {req_raw}"
         );
+        let expected_ua = format!("user-agent: aetherplayer/{}", APP_VERSION.to_ascii_lowercase());
         assert!(
-            req_raw.contains("user-agent: aetherplayer/0.2.0"),
-            "missing unified User-Agent header: {req_raw}"
+            req_raw.contains(&expected_ua),
+            "missing unified User-Agent header ({expected_ua}): {req_raw}"
         );
     }
 

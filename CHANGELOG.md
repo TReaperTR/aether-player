@@ -4,6 +4,25 @@ All notable changes to **AetherPlayer** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **Jet-Speed Non-Debrid Playback Engine (`src/core/stream_ranker.rs`, `src/player/server.rs`, `src/player/mpv_ffi.rs`, `src/api/stremio.rs`, `src/app.rs`)**:
+  - **No-Debrid Jet-Start Scoring & Speed Badges (`SpeedTier`)**: Prioritizes fast-start free HTTP and high-seed/compact P2P streams over slow low-seed remuxes, isolates fake-HTTP notice traps (`Shluflix`, `Orion`, bare root URLs), deduplicates canonical `(infoHash, fileIdx)` entries while unioning trackers, excludes 0-seed torrents from smart picks/failover when live candidates exist, and surfaces monochrome `SpeedTier` badges (`Anında HTTP`, `Jet · N seed`, `Hızlı · N seed`) across Detail and Player stream lists.
+  - **Two-Wave Stream Scheduler & RAM Stream Cache**: Runs speculative stream scans in parallel with cached Detail metadata at T=0, keeps a 5-minute 40-entry RAM cache, triggers Smart Play immediately on Wave-0 elite free addon completion, excludes legacy `*.herokuapp.com` hosts from Tier 0, and trips a 1-strike 30-minute circuit breaker on DNS/HTML errors.
+  - **Verified P2P Tracker Injection & Non-Blocking Server Warmup**: Injects 14 live-verified public UDP/HTTP trackers plus `dht:{hash}` with proper `tracker:` prefixes in both `?tr=` URLs and `/create` requests, and fires torrent warmup asynchronously (`0ms` blocking wait).
+  - **True First-Frame Adaptive Failover & Fast-Open `libmpv` Tuning**: Reuses a warm-idle `libmpv` session across player exits, applies verified API-2.7 fast-open options (`cache-pause-wait=0.5`, `demuxer-lavf-analyzeduration=2`), decouples resume seeking from subtitle/skip-intro loading, and validates genuine `first_frame_ready` playback with adaptive `5s` HTTP / `9s` P2P stall-failover and GPUI OSD feedback.
+- **Instant `<150ms` Search Hub & Reliable Keyboard Input (`src/api/stremio.rs`, `src/ui/search.rs`, `src/ui/mod.rs`, `src/app.rs`)**:
+  - **3-Stage Instant Search + `Kişiler` Strip**: Adds pooled IMDb Suggestion search with Turkish UTF-8 query encoding, editorial/game filtering, live circular actor/director chips (`Kişiler` -> 1-click filmography drawer), non-blocking Stage-2 addon enrichment, and Up/Down/Enter keyboard result navigation.
+  - **Zero-Trap Pro Text Input**: Fixes all 7 Search focus traps (auto-focus on `Route::Search`, window focus recovery, query preservation across Detail/Back, route-leave focus cleanup), adds Turkish Windows `AltGr` + `Ctrl+A/C/X/V/Backspace` editing, and unifies `on_mouse_down` + `IBeam` + unclipped caret + `X` clear button across Search, Library, Discover, Addons, and Settings.
+- **Cross-Screen UI Polish (`src/ui/home.rs`, `src/ui/shell.rs`, `src/ui/addons_settings.rs`, `src/ui/discover.rs`, `src/ui/library.rs`, `src/ui/calendar.rs`, `src/ui/player_panel.rs`)**:
+  - Upgraded Home Hero Billboard to transparent Metahub ClearLogos and the 3-layer OLED cinema vignette.
+  - Overhauled `Eklentiler` with a slim `52px` Stremio Account bar, `44px` single-row custom URL installer, quiet monochrome health dot counters, and flat hairline-divided addon rows.
+  - Added a crisp `2.5px` active sidebar accent bar with clean section grouping (`GÖZAT`, `KÜTÜPHANE`, `SİSTEM`), unified typography and hairline borders across all screens, and ensured warm-idle `libmpv` pre-warming never triggers the companion bar or `"Oynatıcıya Dön"` before actual playback starts.
+- **Zero-PII Visual Showcase & Human-First Documentation (`--demo-showcase`, `assets/screenshots/*`, `README.md`)**:
+  - Added `--demo-showcase` and `--trailer-seek=<secs>` guest capture mode (zero personal disk reads/writes, live 1080p cinema frames behind Cinema HUD and AI Subtitle Studio).
+  - Rewrote `README.md` into a concise, human-first guide with 5 optimized zero-PII desktop screenshots.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

@@ -3375,7 +3375,8 @@ fn no_debrid_mode_config_detection_ranking_and_addon_skip_integration() {
         .expect("Önerilen (best) must select free P2P stream");
     assert_not_debrid("best (Önerilen)", best);
     assert_eq!(best.stream.addon_name, "Torrentio Lite");
-    assert_eq!(best.meta.seeders, Some(1226));
+    // v0.3.0 No-Debrid Jet-Start: 2500-seeder 3.1 GB 1080p wins fast-start best over 24.8 GB 4K
+    assert_eq!(best.meta.seeders, Some(2500));
 
     let fastest = no_debrid_res
         .fastest
@@ -3387,6 +3388,7 @@ fn no_debrid_mode_config_detection_ranking_and_addon_skip_integration() {
 
     if let Some(ref mq) = no_debrid_res.max_quality {
         assert_not_debrid("max_quality", mq);
+        assert_eq!(mq.meta.seeders, Some(1226));
     }
     assert!(
         !no_debrid_res.spotlight.is_empty(),
@@ -4878,13 +4880,17 @@ fn performance_invariants_lru_cache_pooled_http_zero_wakeup_mpv_tuning_and_disk_
 
     // 4. Runtime MPV stream tuning options in player/mpv_ffi.rs
     let opts = player::mpv_ffi::MPV_STREAM_TUNING_OPTIONS;
-    assert_eq!(opts.len(), 6, "Expected 6 MPV_STREAM_TUNING_OPTIONS entries");
+    assert_eq!(opts.len(), 10, "Expected 10 MPV_STREAM_TUNING_OPTIONS entries");
     for expected_key in [
+        "demuxer-thread",
         "demuxer-readahead-secs",
+        "demuxer-lavf-probesize",
+        "demuxer-lavf-analyzeduration",
         "hr-seek",
         "hr-seek-framedrop",
         "cache-pause-initial",
         "cache-pause-wait",
+        "initial-audio-sync",
         "stream-lavf-o",
     ] {
         assert!(
@@ -4892,6 +4898,10 @@ fn performance_invariants_lru_cache_pooled_http_zero_wakeup_mpv_tuning_and_disk_
             "MPV_STREAM_TUNING_OPTIONS missing '{expected_key}'"
         );
     }
+    assert!(
+        opts.iter().any(|&(k, v)| k == "cache-pause-wait" && v == "0.5"),
+        "MPV_STREAM_TUNING_OPTIONS must set cache-pause-wait=0.5 for Jet-Start playback"
+    );
 
     // 5. Disk poster cache bounds & pruning helpers in src/main.rs
     let main_src = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
@@ -5670,7 +5680,7 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     use serde_json::json;
 
     // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
-    assert_eq!(APP_VERSION, "0.2.0");
+    assert_eq!(APP_VERSION, "0.3.0");
     assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
 
     let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
@@ -5973,4 +5983,504 @@ fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
             file.display()
         );
     }
+}
+
+#[test]
+fn v030_no_debrid_jet_start_fake_http_dedup_zero_seed_and_speed_tiers() {
+    use api::stremio::RawAddonStream;
+    use core::config::{PreferredLang, StreamProfile};
+    use core::stream_ranker::{
+        classify_speed_tier, is_non_media_notice_stream, rank_streams_with_options, ScoreTier,
+        SpeedTier,
+    };
+
+    // 1. Fake-HTTP notices (Shluflix / Orion / bare root URLs) MUST be isolated as External
+    let shluflix_notice = RawAddonStream {
+        addon_id: "shluflix".into(),
+        addon_name: "Shluflix".into(),
+        name: "Shluflix 1080p".into(),
+        description: "Please reinstall Shluflix from the new manifest".into(),
+        url: Some("https://shluflix.elfhosted.com/".into()),
+        ..Default::default()
+    };
+    let orion_notice = RawAddonStream {
+        addon_id: "orion".into(),
+        addon_name: "Orion".into(),
+        name: "Orion".into(),
+        description: "ERROR! Invalid User API Key".into(),
+        url: Some("https://github.com/orionoid/stremio-addon".into()),
+        ..Default::default()
+    };
+    let verified_http = RawAddonStream {
+        addon_id: "webstreamr".into(),
+        addon_name: "WebStreamr".into(),
+        name: "WebStreamr 1080p".into(),
+        description: "Fallout.S01E01.1080p.WEB-DL.mkv".into(),
+        url: Some("https://cdn.webstreamr.example/stream/fallout-s01e01.mp4".into()),
+        ..Default::default()
+    };
+    assert!(is_non_media_notice_stream(
+        &shluflix_notice,
+        &shluflix_notice.combined_text()
+    ));
+    assert!(is_non_media_notice_stream(
+        &orion_notice,
+        &orion_notice.combined_text()
+    ));
+    assert!(!is_non_media_notice_stream(
+        &verified_http,
+        &verified_http.combined_text()
+    ));
+
+    let http_res = rank_streams_with_options(
+        &[shluflix_notice, orion_notice, verified_http],
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        false,
+    );
+    assert_eq!(http_res.external.len(), 2);
+    assert!(http_res
+        .external
+        .iter()
+        .all(|e| e.tier == ScoreTier::External && e.meta.is_external));
+    assert_eq!(http_res.ranked.len(), 1);
+    let http_best = http_res.best.as_ref().expect("real HTTP stream must win");
+    assert_eq!(http_best.stream.addon_id, "webstreamr");
+    assert_eq!(http_best.meta.speed_tier, SpeedTier::InstantHttp);
+    assert_eq!(http_best.meta.speed_tag_tr().as_deref(), Some("Anında HTTP"));
+
+    // 2. Jet-Start No-Debrid scoring + canonical (info_hash, file_idx) dedup + tracker union + 0-seed exclusion
+    let shared_hash = "11223344556677889900aabbccddeeff00112233";
+    let dup_lite = RawAddonStream {
+        addon_id: "torrentio-lite".into(),
+        addon_name: "Torrentio Lite".into(),
+        name: "Torrentio 1080p".into(),
+        description: "Fallout.S01E01.1080p.WEB-DL.mkv\n👤 320 💾 1.6 GB".into(),
+        info_hash: Some(shared_hash.to_uppercase()),
+        file_idx: Some(0),
+        sources: vec!["tracker:udp://lite.example.org:6969/announce".into()],
+        ..Default::default()
+    };
+    let dup_full = RawAddonStream {
+        addon_id: "torrentio".into(),
+        addon_name: "Torrentio".into(),
+        name: "Torrentio 1080p".into(),
+        description: "Fallout.S01E01.1080p.AMZN.WEB-DL.DDP5.1.HEVC-FLUX.mkv\n👤 420 💾 1.6 GB ⚙️ 1337x".into(),
+        info_hash: Some(shared_hash.to_string()),
+        file_idx: Some(0),
+        sources: vec![
+            "tracker:udp://main.example.org:1337/announce".into(),
+            "tracker:udp://lite.example.org:6969/announce".into(),
+        ],
+        ..Default::default()
+    };
+    let slow_4k_remux = RawAddonStream {
+        addon_id: "torrentio-remux".into(),
+        addon_name: "Torrentio".into(),
+        name: "Torrentio 4K DV HDR".into(),
+        description: "Fallout.S01E01.2160p.DV.HDR.REMUX.Atmos.HEVC.mkv\n👤 12 💾 42.0 GB ⚙️ RARBG".into(),
+        info_hash: Some("22334455667788990011aabbccddeeff00112233".into()),
+        file_idx: Some(0),
+        ..Default::default()
+    };
+    let zero_seed_4k = RawAddonStream {
+        addon_id: "torrentio-dead".into(),
+        addon_name: "Torrentio".into(),
+        name: "Torrentio 4K DV HDR".into(),
+        description: "Fallout.S01E01.2160p.DV.HDR.WEB-DL.Atmos.HEVC.mkv\n👤 0 💾 3.8 GB".into(),
+        info_hash: Some("33445566778899001122aabbccddeeff00112233".into()),
+        file_idx: Some(0),
+        ..Default::default()
+    };
+
+    let res = rank_streams_with_options(
+        &[dup_lite, dup_full, slow_4k_remux, zero_seed_4k.clone()],
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        false,
+    );
+    // 4 inputs -> 2 duplicates merged into 1 -> 3 ranked streams
+    assert_eq!(res.ranked.len(), 3, "Duplicate (info_hash, file_idx) must collapse into 1");
+    let best = res.best.as_ref().expect("best free stream");
+    assert_eq!(best.stream.addon_id, "torrentio");
+    assert_eq!(best.meta.seeders, Some(420));
+    assert_eq!(best.meta.speed_tier, SpeedTier::Jet);
+    assert_eq!(best.meta.speed_tag_tr().as_deref(), Some("Jet · 420 seed"));
+    assert_eq!(best.stream.sources.len(), 2, "Duplicate trackers must union cleanly");
+    assert!(best.stream.sources.iter().any(|s| s.contains("main.example.org")));
+    assert!(best.stream.sources.iter().any(|s| s.contains("lite.example.org")));
+
+    // 0-seed stream must NEVER enter best, max_quality, or failover_queue while live streams exist
+    assert_ne!(
+        res.max_quality.as_ref().map(|s| s.stream.addon_id.as_str()),
+        Some("torrentio-dead")
+    );
+    assert!(
+        res.failover_queue
+            .iter()
+            .all(|f| f.stream.addon_id != "torrentio-dead"),
+        "0-seed torrents must be excluded from failover_queue when seeded candidates exist"
+    );
+
+    // Fallback when 100% of streams have 0 seeders
+    let all_dead = rank_streams_with_options(
+        &[zero_seed_4k],
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        false,
+    );
+    assert_eq!(all_dead.best.as_ref().unwrap().stream.addon_id, "torrentio-dead");
+    assert_eq!(all_dead.failover_queue.len(), 1);
+
+    // 3. SpeedTier classification across all bands
+    assert_eq!(classify_speed_tier(true, None, None), SpeedTier::InstantHttp);
+    assert_eq!(classify_speed_tier(false, Some(300), Some(2048.0)), SpeedTier::Jet);
+    assert_eq!(classify_speed_tier(false, Some(130), Some(1536.0)), SpeedTier::Jet);
+    assert_eq!(classify_speed_tier(false, Some(80), Some(2048.0)), SpeedTier::Fast);
+    assert_eq!(classify_speed_tier(false, Some(30), Some(3072.0)), SpeedTier::Moderate);
+    assert_eq!(classify_speed_tier(false, Some(5), Some(4096.0)), SpeedTier::Slow);
+    assert_eq!(classify_speed_tier(false, Some(0), Some(2048.0)), SpeedTier::Unknown);
+}
+
+#[test]
+fn v030_p2p_tracker_injection_and_zero_dead_hosts() {
+    use player::server::{merge_tracker_urls, StreamingBridge, VERIFIED_PUBLIC_TRACKERS};
+
+    assert!(
+        VERIFIED_PUBLIC_TRACKERS.len() >= 12,
+        "Expected >= 12 live-verified public trackers, got {}",
+        VERIFIED_PUBLIC_TRACKERS.len()
+    );
+    let known_dead_hosts = [
+        "open.demonii.com",
+        "tracker.openbittorrent.com",
+        "tracker.publicbt.com",
+        "tracker.istole.it",
+        "9.rarbg.to",
+        "herokuapp.com",
+        "thepiratebay-plus.strem.fun",
+    ];
+    for &tracker in VERIFIED_PUBLIC_TRACKERS {
+        let lower = tracker.to_ascii_lowercase();
+        assert!(
+            lower.starts_with("udp://") || lower.starts_with("https://") || lower.starts_with("http://"),
+            "Invalid tracker scheme in VERIFIED_PUBLIC_TRACKERS: {tracker}"
+        );
+        for dead in known_dead_hosts {
+            assert!(
+                !lower.contains(dead),
+                "Dead tracker host '{dead}' found in VERIFIED_PUBLIC_TRACKERS: {tracker}"
+            );
+        }
+    }
+
+    // Empty sources must still inject all VERIFIED_PUBLIC_TRACKERS + dht:{hash} with `tracker:` prefix
+    let bridge = StreamingBridge::new();
+    let hash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+    let resolved = bridge
+        .resolve_torrent_url(hash, Some(0), &[])
+        .expect("resolve_torrent_url must succeed");
+    assert!(resolved.starts_with("http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/0?"));
+    assert!(
+        resolved.contains("tr=tracker%3Audp%3A%2F%2F"),
+        "resolve_torrent_url must preserve `tracker:` prefix for server.js PeerSearch: {resolved}"
+    );
+    assert!(
+        resolved.contains("tr=dht%3Aabcdef0123456789abcdef0123456789abcdef01"),
+        "resolve_torrent_url must append `dht:{{hash}}`: {resolved}"
+    );
+
+    // Custom stream trackers merge + dedupe case-insensitively and cap at 28
+    let custom_sources = vec![
+        "tracker:udp://custom.tracker.example:6969/announce".to_string(),
+        "udp://CUSTOM.TRACKER.EXAMPLE:6969/announce".to_string(),
+        "dht:deadbeef".to_string(),
+    ];
+    let merged = merge_tracker_urls(Some(&custom_sources));
+    assert!(merged.len() >= VERIFIED_PUBLIC_TRACKERS.len() + 1);
+    assert!(merged.len() <= 28);
+    assert_eq!(
+        merged
+            .iter()
+            .filter(|t| t.eq_ignore_ascii_case("udp://custom.tracker.example:6969/announce"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn v030_first_frame_ready_adaptive_failover_and_mpv_tuning() {
+    use player::mpv_ffi::{
+        adaptive_candidate_timeout, evaluate_first_frame_ready, is_local_p2p_stream_url,
+        FAILOVER_HTTP_TIMEOUT_SECS, FAILOVER_MAX_CANDIDATES, FAILOVER_P2P_TIMEOUT_SECS,
+        MPV_STREAM_TUNING_OPTIONS,
+    };
+
+    // 1. first_frame_ready predicate prevents premature exit on header-only / stalled streams
+    assert!(!evaluate_first_frame_ready(0.0, true, true, false, 1920, 3600.0));
+    assert!(!evaluate_first_frame_ready(0.0, true, false, true, 1920, 3600.0));
+    assert!(!evaluate_first_frame_ready(0.04, false, false, false, 1920, 3600.0));
+    assert!(!evaluate_first_frame_ready(0.0, true, false, false, 0, 3600.0));
+    assert!(!evaluate_first_frame_ready(0.0, true, false, false, 1920, 0.0));
+    assert!(evaluate_first_frame_ready(0.06, false, true, true, 0, 0.0));
+    assert!(evaluate_first_frame_ready(0.0, true, false, false, 1920, 3600.0));
+
+    // 2. Adaptive 5s HTTP / 9s P2P timeouts & max 3 candidates
+    assert_eq!(FAILOVER_MAX_CANDIDATES, 3);
+    assert_eq!(FAILOVER_HTTP_TIMEOUT_SECS, 5);
+    assert_eq!(FAILOVER_P2P_TIMEOUT_SECS, 9);
+    assert!(is_local_p2p_stream_url("http://127.0.0.1:11470/hash/0"));
+    assert!(is_local_p2p_stream_url("http://localhost:11470/hash/0"));
+    assert!(!is_local_p2p_stream_url("https://cdn.example.com/movie.mp4"));
+    assert_eq!(
+        adaptive_candidate_timeout("https://cdn.example.com/movie.mp4", 0),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        adaptive_candidate_timeout("http://127.0.0.1:11470/hash/0", 0),
+        Duration::from_secs(9)
+    );
+    assert_eq!(
+        adaptive_candidate_timeout("http://127.0.0.1:11470/hash/0", 4),
+        Duration::from_secs(4)
+    );
+
+    // 3. Verified libmpv API-2.7 tuning (cache-pause-wait=0.5, no invalid demuxer-lavf-o-add)
+    assert!(MPV_STREAM_TUNING_OPTIONS
+        .iter()
+        .any(|&(k, v)| k == "cache-pause-wait" && v == "0.5"));
+    assert!(MPV_STREAM_TUNING_OPTIONS
+        .iter()
+        .any(|&(k, v)| k == "demuxer-lavf-analyzeduration" && v == "2"));
+    assert!(MPV_STREAM_TUNING_OPTIONS
+        .iter()
+        .all(|&(k, _)| k != "demuxer-lavf-o-add"));
+}
+
+#[test]
+fn v030_imdb_suggestion_parser_heroku_exclusion_and_circuit_breaker() {
+    use api::stremio::{
+        build_imdb_suggestion_url, is_dns_error_text, is_heroku_addon_url, is_html_error_body,
+        parse_imdb_suggestion_json, stream_addon_priority_tier_with_options, FailedAddonTracker,
+        InstalledAddon,
+    };
+    use serde_json::json;
+
+    // 1. Turkish query URL encoding
+    let tr_url = build_imdb_suggestion_url("kıyamet sonrası").expect("valid Turkish query URL");
+    assert!(tr_url.starts_with("https://v3.sg.media-imdb.com/suggestion/x/"));
+    assert!(tr_url.ends_with(".json"));
+    assert!(tr_url.contains("%C4%B1") && tr_url.contains("%20"));
+    assert!(build_imdb_suggestion_url("   ").is_none());
+
+    // 2. parse_imdb_suggestion_json drops /best-of/ & videoGame, extracts tt* titles + nm* people
+    let payload = json!({
+        "d": [
+            {
+                "id": "/best-of/fallout-guide",
+                "l": "Best Fallout Moments",
+                "qid": "editorial"
+            },
+            {
+                "id": "tt12637874",
+                "l": "Fallout",
+                "qid": "tvSeries",
+                "s": "Ella Purnell, Aaron Moten, Walton Goggins",
+                "yr": "2024-",
+                "i": { "imageUrl": "https://m.media-amazon.com/images/M/MV5BFallout._V1_.jpg" }
+            },
+            {
+                "id": "tt15239678",
+                "l": "Dune: Part Two",
+                "qid": "movie",
+                "s": "Timoth&eacute;e Chalamet, Zendaya",
+                "y": 2024,
+                "i": { "imageUrl": "https://m.media-amazon.com/images/M/MV5BDune2._V1_.jpg" }
+            },
+            {
+                "id": "tt99999999",
+                "l": "Fallout 4",
+                "qid": "videoGame"
+            },
+            {
+                "id": "nm0324658",
+                "l": "Walton Goggins",
+                "s": "Actor, Fallout (2024-)",
+                "i": { "imageUrl": "https://m.media-amazon.com/images/M/MV5BWalton._V1_.jpg" }
+            }
+        ]
+    })
+    .to_string();
+
+    let parsed = parse_imdb_suggestion_json(&payload);
+    assert_eq!(parsed.titles.len(), 2, "Editorial /best-of/ and videoGame must be dropped");
+    assert_eq!(parsed.titles[0].id, "tt12637874");
+    assert_eq!(parsed.titles[0].media_type, "series");
+    assert_eq!(parsed.titles[0].release_info.as_deref(), Some("2024-"));
+    assert_eq!(
+        parsed.titles[0].poster.as_deref(),
+        Some("https://m.media-amazon.com/images/M/MV5BFallout._V1_QL75_UX380_.jpg")
+    );
+    assert_eq!(parsed.titles[1].id, "tt15239678");
+    assert_eq!(parsed.titles[1].media_type, "movie");
+    assert_eq!(parsed.titles[1].release_info.as_deref(), Some("2024"));
+    assert_eq!(
+        parsed.title_casts.get("tt12637874").map(|v| v.len()),
+        Some(3)
+    );
+    assert_eq!(parsed.people.len(), 1);
+    assert_eq!(parsed.people[0].id, "nm0324658");
+    assert_eq!(parsed.people[0].name, "Walton Goggins");
+    assert_eq!(
+        parsed.people[0].portrait.as_deref(),
+        Some("https://m.media-amazon.com/images/M/MV5BWalton._V1_QL75_UX280_.jpg")
+    );
+
+    // 3. Heroku Tier-0 exclusion
+    assert!(is_heroku_addon_url("https://stremio-kickass.herokuapp.com/manifest.json"));
+    assert!(!is_heroku_addon_url("https://torrentio.strem.fun/manifest.json"));
+    let heroku_addon = InstalledAddon {
+        id: "org.stremio.kickass".into(),
+        name: "Kickass Torrentio".into(),
+        version: "1.0.0".into(),
+        description: String::new(),
+        transport_url: "https://stremio-kickass.herokuapp.com/manifest.json".into(),
+        types: vec!["movie".into(), "series".into()],
+        resources: vec!["stream".into()],
+        catalogs: vec![],
+        enabled: true,
+        official: false,
+    };
+    let torrentio_addon = InstalledAddon {
+        id: "com.stremio.torrentio.addon".into(),
+        name: "Torrentio".into(),
+        version: "0.0.15".into(),
+        description: String::new(),
+        transport_url: "https://torrentio.strem.fun/manifest.json".into(),
+        types: vec!["movie".into(), "series".into()],
+        resources: vec!["stream".into()],
+        catalogs: vec![],
+        enabled: true,
+        official: false,
+    };
+    assert!(
+        stream_addon_priority_tier_with_options(&heroku_addon, 0, false) >= 2,
+        "Heroku addon must NEVER enter Tier 0 or Tier 1"
+    );
+    assert_eq!(
+        stream_addon_priority_tier_with_options(&torrentio_addon, 0, false),
+        0,
+        "Torrentio free addon must stay in Tier 0"
+    );
+
+    // 4. 1-strike HTML/DNS circuit breaker vs 2-strike transient vs 3-strike empty demotion
+    assert!(is_html_error_body("  <!DOCTYPE html><html><body>Deprecated</body></html>"));
+    assert!(is_html_error_body("<html><head></head></html>"));
+    assert!(!is_html_error_body("{\"streams\":[]}"));
+    assert!(is_dns_error_text("dns error: failed to lookup address information: NXDOMAIN"));
+    assert!(is_dns_error_text("No such host is known. (os error 11001)"));
+    assert!(!is_dns_error_text("HTTP 502 Bad Gateway"));
+
+    let mut tracker = FailedAddonTracker::new();
+    let dead_key = "https://deprecated.example/manifest.json";
+    assert!(!tracker.is_open(dead_key));
+    assert!(tracker.record_hard_failure(dead_key, Some("HTML body".into())));
+    assert!(tracker.is_open(dead_key), "1-strike hard failure must immediately trip circuit");
+    assert!(tracker.is_hard_open(dead_key));
+    assert!(tracker.remaining_cooldown_secs(dead_key).unwrap_or(0) > 600);
+
+    let flaky_key = "https://flaky.example/manifest.json";
+    assert!(!tracker.record_failure(flaky_key, Some("timeout".into())));
+    assert!(!tracker.is_open(flaky_key), "1st transient strike must not trip circuit");
+    assert!(tracker.record_failure(flaky_key, Some("timeout".into())));
+    assert!(tracker.is_open(flaky_key), "2nd transient strike must trip circuit");
+    assert!(!tracker.is_hard_open(flaky_key));
+
+    let empty_key = "https://empty.example/manifest.json";
+    assert!(!tracker.record_empty_or_404(empty_key));
+    assert!(!tracker.record_empty_or_404(empty_key));
+    assert!(tracker.record_empty_or_404(empty_key));
+    assert!(tracker.is_demoted(empty_key));
+    assert!(!tracker.is_open(empty_key), "Empty/404 demotion must not trip error cooldown");
+}
+
+#[test]
+fn v030_readme_human_first_zero_pii_and_warm_idle_mpv_guard() {
+    let root = manifest_dir();
+
+    // 1. Human-first README.md & zero-PII showcase assertions
+    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+    let line_count = readme.lines().count();
+    assert!(
+        (80..=145).contains(&line_count),
+        "README.md should be concise and human-first (~110 lines), got {line_count} lines"
+    );
+
+    for shot in [
+        "assets/screenshots/home.png",
+        "assets/screenshots/detail.png",
+        "assets/screenshots/player.png",
+        "assets/screenshots/ai_subtitles.png",
+        "assets/screenshots/discover.png",
+    ] {
+        assert!(
+            readme.contains(shot),
+            "README.md must embed showcase screenshot '{shot}'"
+        );
+        let shot_path = root.join(shot);
+        assert!(
+            shot_path.is_file(),
+            "Missing showcase screenshot file: {}",
+            shot_path.display()
+        );
+        let bytes = fs::read(&shot_path).expect("read screenshot PNG");
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "{shot} must be a valid PNG file"
+        );
+        assert!(
+            bytes.len() > 15_000 && bytes.len() <= 800_000,
+            "{shot} size {} bytes outside expected optimized showcase range",
+            bytes.len()
+        );
+    }
+
+    // Forbidden internal Rust/Win32 jargon & PII MUST NEVER appear in README.md
+    let forbidden_user_prefix = concat!("c:\\", "users\\", "treap");
+    let forbidden_user_fwd = concat!("c:/", "users/", "treap");
+    let forbidden_account = concat!("master", "colosus");
+    let readme_lower = readme.to_ascii_lowercase();
+    for banned in [
+        "boundedlruimagecache",
+        "ws_ex_toolwindow",
+        "semaphore(14)",
+        "windowbounds::maximized",
+        "retainallimagecache",
+        forbidden_account,
+        forbidden_user_prefix,
+        forbidden_user_fwd,
+    ] {
+        assert!(
+            !readme_lower.contains(banned),
+            "README.md must NOT contain internal jargon or PII token '{banned}'"
+        );
+    }
+
+    // 2. Warm-idle libmpv guard: pre-warmed idle session must NOT trigger companion bar or sidebar active state
+    let app_rs = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let panel_rs =
+        fs::read_to_string(root.join("src/ui/player_panel.rs")).expect("read player_panel.rs");
+    let shell_rs = fs::read_to_string(root.join("src/ui/shell.rs")).expect("read shell.rs");
+    assert!(
+        app_rs.contains("pub fn has_active_playback_session(&self) -> bool"),
+        "src/app.rs must expose has_active_playback_session() to distinguish active playback from warm-idle prewarm"
+    );
+    assert!(
+        panel_rs.contains("app.has_active_playback_session()"),
+        "src/ui/player_panel.rs must gate companion bar visibility via has_active_playback_session()"
+    );
+    assert!(
+        shell_rs.contains("app.has_active_playback_session()"),
+        "src/ui/shell.rs must gate Oynatıcıya Dön status via has_active_playback_session()"
+    );
 }

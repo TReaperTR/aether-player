@@ -1,6 +1,6 @@
 use gpui::{
-    div, img, prelude::*, px, rgba, AnyElement, Context, FontWeight, ObjectFit, ScrollEvent,
-    SharedString,
+    div, img, prelude::*, px, rgba, AnyElement, Context, FontWeight, MouseButton, ObjectFit,
+    ScrollEvent, SharedString,
 };
 
 use crate::api::stremio::{extract_url_host, AddonHealthStatus};
@@ -11,17 +11,25 @@ use crate::core::config::{
 };
 use crate::core::updater::{UpdateCheckOutcome, APP_VERSION};
 use crate::ui::image_cache::DEFAULT_MAX_IMAGES;
-use crate::ui::render_text_tab;
 use crate::ui::theme::ThemeTokens;
+use crate::ui::{
+    format_relative_time_tr, icon_check, icon_plus, render_pro_text_input, render_text_tab,
+    ProTextInputSpec,
+};
 
 // ============================================================================
 // EKLENTİLER (ADDONS + HEALTH SCANNER + STREMIO LOGIN)
 // ============================================================================
 
 pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
-    let hover_bg = t.bg_surface_hover;
-    let cta_hover = t.cta_bg_hover;
+    let hover_control = t.bg_control_hover;
+    let hover_border = t.border_strong;
+    let hover_row = rgba(0xffffff06);
+    let hover_surface = t.bg_surface_hover;
+    let status_err = t.status_err;
 
+    let total_addons = app.session.addons.len();
+    let enabled_addons = app.session.addons.iter().filter(|a| a.enabled).count();
     let ok_count = app
         .health_results
         .iter()
@@ -43,413 +51,503 @@ pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
     } else {
         match app.server_health.as_ref() {
             Some(h) if h.online => format!(
-                "Çevrimiçi · v{} · {} ms ({})",
+                "Çevrimiçi · v{} · {} ms",
                 h.server_version.as_deref().unwrap_or("?"),
                 h.latency_ms,
-                h.base_url
             ),
-            Some(h) => format!("Çevrimdışı ({}) — Başlatmak için tıklayın", h.base_url),
+            Some(_) => "Çevrimdışı · Başlat".to_string(),
             None => "Kontrol ediliyor...".to_string(),
         }
     };
     let server_online = app.server_health.as_ref().map(|h| h.online).unwrap_or(false);
 
+    let visible_addons: Vec<(usize, &crate::api::stremio::InstalledAddon)> = app
+        .session
+        .addons
+        .iter()
+        .enumerate()
+        .filter(|(_, addon)| {
+            if !app.health_only_errors {
+                return true;
+            }
+            app.health_results
+                .iter()
+                .find(|r| r.transport_url.eq_ignore_ascii_case(&addon.transport_url))
+                .map(|h| h.status == AddonHealthStatus::Error)
+                .unwrap_or(false)
+        })
+        .collect();
+
     div()
-        .id("addons-scroll-root")
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .flex_col()
         .overflow_hidden()
-        .track_scroll(app.addons_scroll.handle())
-        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-            if this.addons_scroll.on_vertical_wheel(ev) {
-                this.note_scroll_activity();
-                cx.stop_propagation();
-                cx.notify();
-            }
-        }))
+        // 1. Fixed Minimal Header Bar (22px Bold matching Takvim & Ayarlar)
         .child(
             div()
-                .w_full()
                 .flex_shrink_0()
+                .w_full()
                 .px(t.s(28.0))
-                .py(t.s(24.0))
-                .pb(t.s(56.0))
+                .pt(t.s(20.0))
+                .pb(t.s(14.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
                 .flex()
-                .flex_col()
-                .gap(t.s(20.0))
-                // Header
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(16.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .items_end()
-                        .justify_between()
+                        .items_baseline()
+                        .gap(t.s(12.0))
+                        .min_w_0()
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(t.s(26.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(t.text_primary)
-                                        .child("Eklentiler"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(t.s(12.5))
-                                        .text_color(t.text_secondary)
-                                        .child("Canlı sağlık taraması, Stremio hesap senkronizasyonu ve özel manifest kurulumu"),
-                                ),
+                                .text_size(t.s(22.0))
+                                .line_height(t.s(26.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text_primary)
+                                .child("Eklentiler"),
                         )
-                        // Local Streaming Server health pill
                         .child(
                             div()
-                                .id("addons-refresh-server")
-                                .px(t.s(12.0))
-                                .py(t.s(7.0))
-                                .rounded(t.pill_radius())
-                                .bg(t.bg_elevated)
-                                .border_1()
-                                .border_color(t.border_subtle)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(t.s(8.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ensure_streaming_server_ready_interactive(cx);
-                                }))
-                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(
-                                    if server_online {
-                                        t.status_ok
-                                    } else if app.server_starting {
-                                        t.status_warn
-                                    } else {
-                                        t.text_muted
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(t.s(11.5))
-                                        .text_color(t.text_secondary)
-                                        .child(format!("Streaming Server: {server_summary}")),
-                                ),
+                                .text_size(t.s(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(format!("{enabled_addons} / {total_addons} aktif")),
                         ),
                 )
-                // Row 1: Two side-by-side cards (Stremio Account Login + Custom Addon URL)
+                // Quiet monochrome Streaming Server status control
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .gap(t.s(16.0))
-                        .child(render_stremio_account_card(app, t, cx))
-                        .child(render_custom_addon_card(app, t, cx)),
-                )
-                // Row 2: Live Addon Health Scanner Bar
-                .child(
-                    div()
-                        .p(t.s(16.0))
-                        .rounded(t.panel_radius())
-                        .bg(t.bg_elevated)
+                        .id("addons-refresh-server")
+                        .flex_shrink_0()
+                        .h(t.s(30.0))
+                        .px(t.s(11.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_control)
                         .border_1()
-                        .border_color(t.border_subtle)
+                        .border_color(t.border_hairline)
                         .flex()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
-                        .gap(t.s(12.0))
+                        .gap(px(7.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_control).border_color(hover_border))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ensure_streaming_server_ready_interactive(cx);
+                        }))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                            if server_online {
+                                t.status_ok
+                            } else if app.server_starting {
+                                t.status_warn
+                            } else {
+                                t.text_muted
+                            },
+                        ))
                         .child(
                             div()
+                                .text_size(t.s(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child(format!("Streaming Server: {server_summary}")),
+                        ),
+                ),
+        )
+        // 2. Slim 52px Stremio Account Hairline Bar (ZERO duplicated password form!)
+        .child(render_addons_stremio_account_bar(app, t, cx))
+        // 3. Smooth-scrolling body: 44px Custom Addon Bar + Quiet Health Bar + Flat Hairline Addon List
+        .child(
+            div()
+                .id("addons-scroll-root")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .track_scroll(app.addons_scroll.handle())
+                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                    if this.addons_scroll.on_vertical_wheel(ev) {
+                        this.note_scroll_activity();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(t.s(28.0))
+                        .pt(t.s(18.0))
+                        .pb(t.s(56.0))
+                        .flex()
+                        .flex_col()
+                        .gap(t.s(14.0))
+                        // Slim 44px Single-Row "Özel Eklenti Ekle" Bar
+                        .child(render_addons_custom_url_bar(app, t, cx))
+                        // Quiet Monochrome Health Summary & Filter Toolbar (ZERO oval pill soup!)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(t.s(44.0))
+                                .py(t.s(8.0))
+                                .border_b_1()
+                                .border_color(t.border_hairline)
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
+                                .justify_between()
                                 .gap(t.s(12.0))
-                                .child(
-                                    div()
-                                        .id("addons-run-health-scan")
-                                        .px(t.s(16.0))
-                                        .py(t.s(8.0))
-                                        .rounded(t.pill_radius())
-                                        .bg(t.cta_bg)
-                                        .text_color(t.cta_text)
-                                        .text_size(t.s(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(cta_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.run_addon_health_scan(cx);
-                                        }))
-                                        .child(if app.health_scanning {
-                                            "Taranıyor..."
-                                        } else {
-                                            "Sağlık Taraması"
-                                        }),
-                                )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .items_center()
-                                        .gap(t.s(10.0))
-                                        .child(render_stat_pill(
-                                            "Sağlıklı",
-                                            ok_count,
-                                            t.status_ok,
-                                            t,
-                                        ))
-                                        .child(render_stat_pill(
-                                            "Yavaş",
-                                            slow_count,
-                                            t.status_warn,
-                                            t,
-                                        ))
-                                        .child(render_stat_pill(
-                                            "Hatalı",
-                                            err_count,
-                                            t.status_err,
-                                            t,
-                                        )),
+                                        .gap(t.s(14.0))
+                                        .child(
+                                            div()
+                                                .id("addons-run-health-scan")
+                                                .h(t.s(30.0))
+                                                .px(t.s(13.0))
+                                                .rounded(px(8.0))
+                                                .bg(t.bg_control)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(t.s(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if app.health_scanning {
+                                                    t.text_muted
+                                                } else {
+                                                    t.text_primary
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(hover_control).border_color(hover_border)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_addon_health_scan(cx);
+                                                }))
+                                                .child(if app.health_scanning {
+                                                    "Taranıyor..."
+                                                } else {
+                                                    "Sağlık Taraması"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(t.s(10.0))
+                                                .child(render_health_dot_counter(
+                                                    "Sağlıklı",
+                                                    ok_count,
+                                                    t.status_ok,
+                                                    t,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.0))
+                                                        .text_color(t.text_muted)
+                                                        .child("·"),
+                                                )
+                                                .child(render_health_dot_counter(
+                                                    "Yavaş",
+                                                    slow_count,
+                                                    t.status_warn,
+                                                    t,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.0))
+                                                        .text_color(t.text_muted)
+                                                        .child("·"),
+                                                )
+                                                .child(render_health_dot_counter(
+                                                    "Hatalı",
+                                                    err_count,
+                                                    t.status_err,
+                                                    t,
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("addons-filter-errors")
+                                        .h(t.s(30.0))
+                                        .px(t.s(11.0))
+                                        .rounded(px(8.0))
+                                        .bg(if app.health_only_errors {
+                                            rgba(0xffffff14)
+                                        } else {
+                                            t.bg_control
+                                        })
+                                        .border_1()
+                                        .border_color(if app.health_only_errors {
+                                            t.border_strong
+                                        } else {
+                                            t.border_hairline
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(t.s(12.0))
+                                        .font_weight(if app.health_only_errors {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if app.health_only_errors {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(hover_control).border_color(hover_border)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.health_only_errors = !this.health_only_errors;
+                                            cx.notify();
+                                        }))
+                                        .when(app.health_only_errors, |btn| {
+                                            btn.child(icon_check(t.s(11.0), t.cta_bg))
+                                        })
+                                        .child("Sadece Hatalılar"),
                                 ),
                         )
-                        .child(
+                        // Clean Hairline-Divided Flat Addon Rows
+                        .child(if visible_addons.is_empty() {
                             div()
-                                .id("addons-filter-errors")
-                                .px(t.s(12.0))
-                                .py(t.s(7.0))
-                                .rounded(t.pill_radius())
-                                .bg(if app.health_only_errors {
-                                    t.cta_bg
-                                } else {
-                                    t.bg_surface
-                                })
-                                .border_1()
-                                .border_color(if app.health_only_errors {
-                                    t.cta_bg
-                                } else {
-                                    t.border_subtle
-                                })
-                                .text_size(t.s(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if app.health_only_errors {
-                                    t.cta_text
-                                } else {
-                                    t.text_secondary
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.health_only_errors = !this.health_only_errors;
-                                    cx.notify();
-                                }))
-                                .child("Sadece Hatalılar"),
-                        ),
-                )
-                // Row 3: Installed Addon List
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(t.s(10.0))
-                        .children(app.session.addons.iter().enumerate().filter_map(
-                            |(idx, addon)| {
-                                let health = app.health_results.iter().find(|r| {
-                                    r.transport_url.eq_ignore_ascii_case(&addon.transport_url)
-                                });
-                                if app.health_only_errors {
-                                    let is_err = health
-                                        .map(|h| h.status == AddonHealthStatus::Error)
-                                        .unwrap_or(false);
-                                    if !is_err {
-                                        return None;
-                                    }
-                                }
-
-                                let url_toggle = addon.transport_url.clone();
-                                let url_remove = addon.transport_url.clone();
-                                let host = extract_url_host(&addon.transport_url);
-                                let resources = addon.resources.join(" · ");
-                                let enabled = addon.enabled;
-                                let is_debrid = addon.is_debrid_addon();
-                                let has_debrid = app.config.has_debrid;
-
-                                Some(
+                                .w_full()
+                                .py(t.s(44.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .child(
                                     div()
-                                        .px(t.s(16.0))
-                                        .py(t.s(13.0))
-                                        .rounded(t.card_radius())
-                                        .bg(t.bg_elevated)
-                                        .border_1()
-                                        .border_color(t.border_subtle)
+                                        .text_size(t.s(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child(if app.health_only_errors {
+                                            "Hatalı eklenti bulunamadı"
+                                        } else {
+                                            "Kurulu eklenti yok"
+                                        }),
+                                )
+                                .when(app.health_only_errors, |col| {
+                                    col.child(
+                                        div()
+                                            .id("addons-clear-error-filter")
+                                            .h(t.s(30.0))
+                                            .px(t.s(12.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.bg_control)
+                                            .border_1()
+                                            .border_color(t.border_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(t.s(12.0))
+                                            .text_color(t.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_control))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.health_only_errors = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Tüm Eklentileri Göster"),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .children(visible_addons.into_iter().map(|(idx, addon)| {
+                                    let health = app.health_results.iter().find(|r| {
+                                        r.transport_url.eq_ignore_ascii_case(&addon.transport_url)
+                                    });
+                                    let url_toggle = addon.transport_url.clone();
+                                    let url_remove = addon.transport_url.clone();
+                                    let host = extract_url_host(&addon.transport_url);
+                                    let enabled = addon.enabled;
+                                    let is_debrid = addon.is_debrid_addon();
+                                    let has_debrid = app.config.has_debrid;
+
+                                    let dot_color = match health.map(|h| h.status) {
+                                        Some(AddonHealthStatus::Healthy) => t.status_ok,
+                                        Some(AddonHealthStatus::Slow) => t.status_warn,
+                                        Some(AddonHealthStatus::Error) => t.status_err,
+                                        None => {
+                                            if enabled {
+                                                rgba(0xffffff38)
+                                            } else {
+                                                rgba(0xffffff18)
+                                            }
+                                        }
+                                    };
+
+                                    let mut summary_parts: Vec<String> = Vec::new();
+                                    if !addon.version.is_empty() {
+                                        summary_parts.push(format!("v{}", addon.version));
+                                    }
+                                    if addon.official {
+                                        summary_parts.push("Resmi".to_string());
+                                    }
+                                    if is_debrid {
+                                        summary_parts.push(if has_debrid {
+                                            "Debrid".to_string()
+                                        } else {
+                                            "Debrid (Pasif)".to_string()
+                                        });
+                                    }
+                                    if !host.is_empty() {
+                                        summary_parts.push(host);
+                                    }
+                                    if !addon.resources.is_empty() {
+                                        summary_parts.push(addon.resources.join(", "));
+                                    }
+                                    if let Some(h) = health {
+                                        match h.status {
+                                            AddonHealthStatus::Healthy => {
+                                                summary_parts.push(format!("{} ms", h.latency_ms));
+                                            }
+                                            AddonHealthStatus::Slow => {
+                                                summary_parts
+                                                    .push(format!("{} ms · Yavaş", h.latency_ms));
+                                            }
+                                            AddonHealthStatus::Error => {
+                                                summary_parts.push(format!(
+                                                    "Hatalı ({})",
+                                                    h.reason_tr
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    let summary_line = summary_parts.join(" · ");
+                                    let error_diag = health
+                                        .filter(|h| h.status == AddonHealthStatus::Error)
+                                        .map(|h| h.diagnostic.clone())
+                                        .filter(|d| !d.is_empty());
+
+                                    div()
+                                        .id(SharedString::from(format!("addon-row-{idx}")))
+                                        .w_full()
+                                        .px(t.s(8.0))
+                                        .py(t.s(12.0))
+                                        .border_b_1()
+                                        .border_color(t.border_hairline)
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
-                                        .gap(t.s(14.0))
+                                        .gap(t.s(16.0))
+                                        .hover(move |s| s.bg(hover_row))
+                                        // Left: crisp 6px health dot + Addon Name + single-line muted summary
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(4.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(t.s(12.0))
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(t.s(8.0))
+                                                        .flex_col()
+                                                        .gap(px(2.5))
                                                         .child(
                                                             div()
-                                                                .text_size(t.s(14.0))
+                                                                .text_size(t.s(13.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(if enabled {
                                                                     t.text_primary
                                                                 } else {
                                                                     t.text_muted
                                                                 })
+                                                                .truncate()
                                                                 .child(addon.name.clone()),
                                                         )
-                                                        .when(!addon.version.is_empty(), |el| {
-                                                            el.child(
+                                                        .child(
+                                                            div()
+                                                                .text_size(t.s(11.5))
+                                                                .text_color(t.text_muted)
+                                                                .truncate()
+                                                                .child(summary_line),
+                                                        )
+                                                        .when_some(error_diag, |col, diag| {
+                                                            col.child(
                                                                 div()
                                                                     .text_size(t.s(11.0))
-                                                                    .text_color(t.text_muted)
-                                                                    .child(format!(
-                                                                        "v{}",
-                                                                        addon.version
-                                                                    )),
-                                                            )
-                                                        })
-                                                        .when(addon.official, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .px(px(7.0))
-                                                                    .py(px(1.0))
-                                                                    .rounded_full()
-                                                                    .bg(t.bg_surface)
-                                                                    .text_size(t.s(10.0))
-                                                                    .text_color(t.text_secondary)
-                                                                    .child("Resmi"),
-                                                            )
-                                                        })
-                                                        .when(is_debrid, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .px(px(7.0))
-                                                                    .py(px(1.0))
-                                                                    .rounded_full()
-                                                                    .bg(t.bg_surface)
-                                                                    .border_1()
-                                                                    .border_color(t.border_subtle)
-                                                                    .text_size(t.s(10.0))
-                                                                    .font_weight(
-                                                                        FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(t.text_muted)
-                                                                    .child(if has_debrid {
-                                                                        "Debrid"
-                                                                    } else {
-                                                                        "Debrid · Pasif"
-                                                                    }),
+                                                                    .text_color(t.status_err)
+                                                                    .truncate()
+                                                                    .child(diag),
                                                             )
                                                         }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(11.5))
-                                                        .text_color(t.text_muted)
-                                                        .truncate()
-                                                        .child(format!("{host} · {resources}")),
-                                                )
-                                                .when_some(health, |el, h| {
-                                                    if h.status == AddonHealthStatus::Error {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(t.s(11.0))
-                                                                .text_color(t.status_err)
-                                                                .truncate()
-                                                                .child(h.diagnostic.clone()),
-                                                        )
-                                                    } else {
-                                                        el
-                                                    }
-                                                }),
+                                                ),
                                         )
-                                        // Right side: Live Health Badge + Enable Toggle + Remove
+                                        // Right: quiet toggle switch + aligned muted "Kaldır" slot
                                         .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(t.s(8.0))
-                                                .when_some(health, |el, h| {
-                                                    let (fg, bg) = match h.status {
-                                                        AddonHealthStatus::Healthy => {
-                                                            (t.status_ok, t.status_ok_bg)
-                                                        }
-                                                        AddonHealthStatus::Slow => {
-                                                            (t.status_warn, t.status_warn_bg)
-                                                        }
-                                                        AddonHealthStatus::Error => {
-                                                            (t.status_err, t.status_err_bg)
-                                                        }
-                                                    };
-                                                    el.child(
-                                                        div()
-                                                            .px(t.s(10.0))
-                                                            .py(t.s(5.0))
-                                                            .rounded(t.pill_radius())
-                                                            .bg(bg)
-                                                            .border_1()
-                                                            .border_color(t.border_subtle)
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .child(
-                                                                div()
-                                                                    .w(px(6.0))
-                                                                    .h(px(6.0))
-                                                                    .rounded_full()
-                                                                    .bg(fg),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(t.s(11.0))
-                                                                    .font_weight(
-                                                                        FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(fg)
-                                                                    .child(h.summary_badge(false)),
-                                                            ),
-                                                    )
-                                                })
+                                                .gap(t.s(12.0))
                                                 .child(
                                                     div()
                                                         .id(SharedString::from(format!(
                                                             "addon-toggle-{idx}"
                                                         )))
-                                                        .px(t.s(10.0))
-                                                        .py(t.s(6.0))
-                                                        .rounded(t.pill_radius())
-                                                        .bg(t.bg_surface)
-                                                        .border_1()
-                                                        .border_color(t.border_subtle)
-                                                        .text_size(t.s(11.0))
-                                                        .text_color(if enabled {
-                                                            t.text_primary
+                                                        .w(px(36.0))
+                                                        .h(px(20.0))
+                                                        .p(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(if enabled {
+                                                            t.cta_bg
                                                         } else {
-                                                            t.text_muted
+                                                            rgba(0xffffff1a)
                                                         })
+                                                        .border_1()
+                                                        .border_color(if enabled {
+                                                            t.cta_bg
+                                                        } else {
+                                                            t.border_subtle
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .when(!enabled, |sw| sw.justify_start())
                                                         .cursor_pointer()
-                                                        .hover(move |s| s.bg(hover_bg))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.toggle_addon_enabled(
@@ -458,409 +556,552 @@ pub fn render_addons(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                                                                 );
                                                             },
                                                         ))
-                                                        .child(if enabled { "Aktif" } else { "Pasif" }),
+                                                        .child(
+                                                            div()
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(if enabled {
+                                                                    t.cta_text
+                                                                } else {
+                                                                    t.text_muted
+                                                                }),
+                                                        ),
                                                 )
-                                                .when(!addon.official, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "addon-del-{idx}"
-                                                            )))
-                                                            .px(t.s(10.0))
-                                                            .py(t.s(6.0))
-                                                            .rounded(t.pill_radius())
-                                                            .bg(t.bg_base)
-                                                            .border_1()
-                                                            .border_color(t.border_subtle)
-                                                            .text_size(t.s(11.0))
-                                                            .text_color(t.text_muted)
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.remove_addon(
-                                                                        url_remove.clone(),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("Kaldır"),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                            },
-                        )),
+                                                .child(
+                                                    div()
+                                                        .w(t.s(54.0))
+                                                        .flex()
+                                                        .justify_end()
+                                                        .when(!addon.official, |slot| {
+                                                            slot.child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!("addon-del-{idx}"),
+                                                                    ))
+                                                                    .h(t.s(26.0))
+                                                                    .px(t.s(8.0))
+                                                                    .rounded(px(6.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(t.s(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(t.text_muted)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.bg(hover_surface)
+                                                                            .text_color(status_err)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.remove_addon(
+                                                                                url_remove.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("Kaldır"),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                }))
+                                .into_any_element()
+                        }),
                 ),
         )
         .into_any_element()
 }
 
-fn render_stremio_account_card(
+/// Slim 52px Single-Row Stremio Account Hairline Bar for `Eklentiler` (matches `Library` parity,
+/// reuses global `open_stremio_email_modal`, and NEVER exposes raw email!).
+fn render_addons_stremio_account_bar(
     app: &AetherApp,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
-    let email_focused = app.active_input == ActiveInput::LoginEmail;
-    let pass_focused = app.active_input == ActiveInput::LoginPassword;
     let cta_hover = t.cta_bg_hover;
-    let hover_bg = t.bg_surface_hover;
+    let control_hover = t.bg_control_hover;
+    let text_primary = t.text_primary;
 
-    let masked_pw: String = "*".repeat(app.login_password.chars().count());
+    if app.session.is_authenticated() {
+        let lib_counts = app.library_counts();
+        let lib_count = if lib_counts.stremio_library > 0 {
+            lib_counts.stremio_library
+        } else {
+            lib_counts.all
+        };
+        let addon_count = app.session.addons.len();
+        let last_sync_str = app
+            .config
+            .last_stremio_sync
+            .map(format_relative_time_tr)
+            .unwrap_or_else(|| "Henüz eşitlenmedi".to_string());
+
+        return div()
+            .flex_shrink_0()
+            .w_full()
+            .h(t.s(52.0))
+            .px(t.s(28.0))
+            .border_b_1()
+            .border_color(t.border_hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(t.s(14.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.status_ok))
+                    .child(
+                        div()
+                            .text_size(t.s(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .truncate()
+                            .child(app.session.display_username()),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(12.0))
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child(format!(
+                                "· {addon_count} eklenti · {lib_count} kütüphane · {last_sync_str}"
+                            )),
+                    )
+                    .when_some(app.login_message.as_ref(), |row, msg| {
+                        row.child(
+                            div()
+                                .text_size(t.s(11.5))
+                                .text_color(t.text_secondary)
+                                .truncate()
+                                .child(format!("· {msg}")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
+                        div()
+                            .id("stremio-sync-btn")
+                            .h(t.s(30.0))
+                            .px(t.s(12.0))
+                            .rounded(px(8.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(control_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_stremio_account(cx);
+                            }))
+                            .child(if app.login_busy || app.stremio_sync_busy {
+                                "Eşitleniyor..."
+                            } else {
+                                "Eşitle"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("stremio-logout-btn")
+                            .h(t.s(30.0))
+                            .px(t.s(11.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(control_hover).text_color(text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.logout_stremio(cx);
+                            }))
+                            .child("Çıkış"),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    if let Some(ref link) = app.link_code {
+        let spaced_code = link
+            .code
+            .chars()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        return div()
+            .flex_shrink_0()
+            .w_full()
+            .h(t.s(52.0))
+            .px(t.s(28.0))
+            .bg(rgba(0xffffff06))
+            .border_b_1()
+            .border_color(t.border_hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(t.s(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(10.0))
+                    .min_w_0()
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.status_warn))
+                    .child(
+                        div()
+                            .text_size(t.s(12.5))
+                            .text_color(t.text_secondary)
+                            .child("Onay Kodu:"),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(15.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text_primary)
+                            .child(spaced_code),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.s(12.0))
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child("Tarayıcı onayı bekleniyor..."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("addons-link-open-browser")
+                            .h(t.s(32.0))
+                            .px(t.s(13.0))
+                            .rounded(px(8.0))
+                            .bg(t.cta_bg)
+                            .text_color(t.cta_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cta_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_stremio_link_browser(cx);
+                            }))
+                            .child("Tarayıcıda Aç"),
+                    )
+                    .child(
+                        div()
+                            .id("addons-link-copy-code")
+                            .h(t.s(30.0))
+                            .px(t.s(11.0))
+                            .rounded(px(8.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .text_color(t.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(control_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_stremio_link_code(cx);
+                            }))
+                            .child("Kopyala"),
+                    )
+                    .child(
+                        div()
+                            .id("addons-link-cancel")
+                            .h(t.s(30.0))
+                            .px(t.s(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(t.s(11.5))
+                            .text_color(t.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_stremio_link_login(cx);
+                            }))
+                            .child("İptal"),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let guest_status_hint = app
+        .link_status_msg
+        .as_deref()
+        .or(app.login_message.as_deref());
 
     div()
-        .flex_1()
-        .min_w_0()
-        .p(t.s(18.0))
-        .rounded(t.panel_radius())
-        .bg(t.bg_elevated)
-        .border_1()
-        .border_color(t.border_subtle)
+        .flex_shrink_0()
+        .w_full()
+        .h(t.s(52.0))
+        .px(t.s(28.0))
+        .bg(rgba(0xffffff05))
+        .border_b_1()
+        .border_color(t.border_hairline)
         .flex()
-        .flex_col()
-        .gap(t.s(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(t.s(16.0))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(3.0))
+                .flex_row()
+                .items_center()
+                .gap(t.s(9.0))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.accent))
                 .child(
                     div()
-                        .text_size(t.s(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(t.s(13.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
-                        .child("Stremio Hesap Girişi"),
+                        .truncate()
+                        .child("Stremio hesabı bağlı değil"),
                 )
                 .child(
                     div()
-                        .text_size(t.s(11.5))
+                        .text_size(t.s(12.0))
                         .text_color(t.text_muted)
-                        .child(if app.session.is_authenticated() {
-                            format!("Bağlı kullanıcı: {}", app.session.display_username())
-                        } else {
-                            "Gerçek eklentilerinizi ve bulut kütüphanenizi otomatik eşitleyin".to_string()
+                        .truncate()
+                        .child(match guest_status_hint {
+                            Some(msg) => format!("· {msg}"),
+                            None => "· Eklentilerini ve bulut kütüphaneni eşitle".to_string(),
                         }),
                 ),
         )
-        .child(if app.session.is_authenticated() {
+        .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(t.s(8.0))
                 .child(
                     div()
-                        .id("stremio-sync-btn")
+                        .id("stremio-addons-link-btn")
+                        .h(t.s(32.0))
                         .px(t.s(14.0))
-                        .py(t.s(8.0))
-                        .rounded(t.pill_radius())
-                        .bg(t.cta_bg)
-                        .text_color(t.cta_text)
-                        .text_size(t.s(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(cta_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync_stremio_account(cx);
-                        }))
-                        .child(if app.login_busy {
-                            "Eşitleniyor..."
-                        } else {
-                            "Eklentileri ve Kütüphaneyi Eşitle"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("stremio-logout-btn")
-                        .px(t.s(14.0))
-                        .py(t.s(8.0))
-                        .rounded(t.pill_radius())
-                        .bg(t.bg_surface)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .text_size(t.s(12.0))
-                        .text_color(t.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.logout_stremio(cx);
-                        }))
-                        .child("Çıkış Yap"),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(t.s(8.0))
-                // Email input
-                .child(
-                    div()
-                        .id("stremio-email-input")
-                        .h(t.s(36.0))
-                        .px(t.s(12.0))
-                        .rounded(t.button_radius())
-                        .bg(t.bg_base)
-                        .border_1()
-                        .border_color(if email_focused {
-                            t.border_focus
-                        } else {
-                            t.border_subtle
-                        })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.focus_input(ActiveInput::LoginEmail, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(t.s(12.0))
-                                .text_color(if app.login_email.is_empty() {
-                                    t.text_muted
-                                } else {
-                                    t.text_primary
-                                })
-                                .truncate()
-                                .child(if app.login_email.is_empty() {
-                                    "E-posta adresi...".to_string()
-                                } else if email_focused {
-                                    format!("{}|", app.login_email)
-                                } else {
-                                    app.login_email.clone()
-                                }),
-                        ),
-                )
-                // Password input
-                .child(
-                    div()
-                        .id("stremio-password-input")
-                        .h(t.s(36.0))
-                        .px(t.s(12.0))
-                        .rounded(t.button_radius())
-                        .bg(t.bg_base)
-                        .border_1()
-                        .border_color(if pass_focused {
-                            t.border_focus
-                        } else {
-                            t.border_subtle
-                        })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.focus_input(ActiveInput::LoginPassword, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(t.s(12.0))
-                                .text_color(if app.login_password.is_empty() {
-                                    t.text_muted
-                                } else {
-                                    t.text_primary
-                                })
-                                .truncate()
-                                .child(if app.login_password.is_empty() {
-                                    "Şifre...".to_string()
-                                } else if pass_focused {
-                                    format!("{masked_pw}|")
-                                } else {
-                                    masked_pw
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(t.s(8.0))
-                        .child(
-                            div()
-                                .id("stremio-login-submit")
-                                .flex_1()
-                                .h(t.s(36.0))
-                                .px(t.s(14.0))
-                                .rounded(t.pill_radius())
-                                .bg(t.cta_bg)
-                                .text_color(t.cta_text)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(t.s(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(cta_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit_stremio_login(cx);
-                                }))
-                                .child(if app.login_busy {
-                                    "Giriş Yapılıyor..."
-                                } else {
-                                    "E-posta ile Giriş"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("stremio-addons-link-btn")
-                                .h(t.s(36.0))
-                                .px(t.s(14.0))
-                                .rounded(t.pill_radius())
-                                .bg(t.bg_surface)
-                                .border_1()
-                                .border_color(t.border_strong)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(t.s(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_primary)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.navigate(crate::app::Route::Library, cx);
-                                    this.start_stremio_link_login(cx);
-                                }))
-                                .child("Tarayıcı ile Bağlan"),
-                        ),
-                )
-                .into_any_element()
-        })
-        .when_some(app.login_message.as_ref(), |el, msg| {
-            el.child(
-                div()
-                    .text_size(t.s(11.5))
-                    .text_color(t.text_secondary)
-                    .child(msg.clone()),
-            )
-        })
-        .into_any_element()
-}
-
-fn render_custom_addon_card(
-    app: &AetherApp,
-    t: &ThemeTokens,
-    cx: &mut Context<AetherApp>,
-) -> AnyElement {
-    let url_focused = app.active_input == ActiveInput::CustomAddonUrl;
-    let cta_hover = t.cta_bg_hover;
-
-    div()
-        .flex_1()
-        .min_w_0()
-        .p(t.s(18.0))
-        .rounded(t.panel_radius())
-        .bg(t.bg_elevated)
-        .border_1()
-        .border_color(t.border_subtle)
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(t.s(12.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(t.s(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child("Özel Eklenti Ekle"),
-                )
-                .child(
-                    div()
-                        .text_size(t.s(11.5))
-                        .text_color(t.text_muted)
-                        .child("manifest.json veya stremio:// bağlantısı yapıştırın (Ctrl+V destekli)"),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(t.s(8.0))
-                .child(
-                    div()
-                        .id("custom-addon-url-input")
-                        .h(t.s(36.0))
-                        .px(t.s(12.0))
-                        .rounded(t.button_radius())
-                        .bg(t.bg_base)
-                        .border_1()
-                        .border_color(if url_focused {
-                            t.border_focus
-                        } else {
-                            t.border_subtle
-                        })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.focus_input(ActiveInput::CustomAddonUrl, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(t.s(12.0))
-                                .text_color(if app.custom_addon_url.is_empty() {
-                                    t.text_muted
-                                } else {
-                                    t.text_primary
-                                })
-                                .truncate()
-                                .child(if app.custom_addon_url.is_empty() {
-                                    "https://.../manifest.json".to_string()
-                                } else if url_focused {
-                                    format!("{}|", app.custom_addon_url)
-                                } else {
-                                    app.custom_addon_url.clone()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("custom-addon-install-btn")
-                        .h(t.s(36.0))
-                        .px(t.s(16.0))
-                        .rounded(t.pill_radius())
+                        .rounded(px(8.0))
                         .bg(t.cta_bg)
                         .text_color(t.cta_text)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(t.s(12.5))
+                        .text_size(t.s(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(move |s| s.bg(cta_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.install_custom_addon(cx);
+                            this.start_stremio_link_login(cx);
                         }))
-                        .child(if app.addon_install_busy {
-                            "Manifest Doğrulanıyor..."
+                        .child(if app.link_polling {
+                            "Hazırlanıyor..."
                         } else {
-                            "Eklentiyi Kur"
+                            "Tarayıcı ile Bağlan"
                         }),
+                )
+                .child(
+                    div()
+                        .id("stremio-addons-email-btn")
+                        .h(t.s(32.0))
+                        .px(t.s(13.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_control)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(control_hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_stremio_email_modal(window, cx);
+                        }))
+                        .child("E-posta ile Giriş"),
                 ),
         )
         .into_any_element()
 }
 
-fn render_stat_pill(label: &str, count: usize, color: gpui::Rgba, t: &ThemeTokens) -> AnyElement {
+/// Slim 44px Single-Row "Özel Eklenti Ekle" Bar with shared `render_pro_text_input` + inline `Kur` button.
+fn render_addons_custom_url_bar(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let url_focused = app.active_input == ActiveInput::CustomAddonUrl;
+    let has_url = !app.custom_addon_url.trim().is_empty();
+    let cta_hover = t.cta_bg_hover;
+    let control_hover = t.bg_control_hover;
+
+    let input_bar = render_pro_text_input(
+        ProTextInputSpec::new(
+            "custom-addon-url-input",
+            ActiveInput::CustomAddonUrl,
+            &app.custom_addon_url,
+            "manifest.json veya stremio:// bağlantısı yapıştır...",
+            app,
+            t,
+        )
+        .height(t.s(44.0))
+        .radius(px(10.0))
+        .font_size(t.s(13.0))
+        .px_pad(t.s(12.0))
+        .bg(t.bg_control)
+        .bg_focused(t.bg_elevated)
+        .border(t.border_hairline)
+        .leading_icon(icon_plus(
+            t.s(13.0),
+            if url_focused {
+                t.text_primary
+            } else {
+                t.text_muted
+            },
+        ))
+        .show_clear_button(true),
+        t,
+        cx,
+    )
+    .flex_1()
+    .min_w_0()
+    .pr(t.s(7.0))
+    .child(
+        div()
+            .id("custom-addon-install-btn")
+            .flex_shrink_0()
+            .h(t.s(30.0))
+            .px(t.s(14.0))
+            .rounded(px(7.0))
+            .bg(if has_url && !app.addon_install_busy {
+                t.cta_bg
+            } else {
+                t.bg_surface
+            })
+            .border_1()
+            .border_color(if has_url && !app.addon_install_busy {
+                t.cta_bg
+            } else {
+                t.border_hairline
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(t.s(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if has_url && !app.addon_install_busy {
+                t.cta_text
+            } else {
+                t.text_secondary
+            })
+            .cursor_pointer()
+            .hover(move |s| {
+                if has_url {
+                    s.bg(cta_hover)
+                } else {
+                    s.bg(control_hover)
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.install_custom_addon(cx);
+                }),
+            )
+            .child(if app.addon_install_busy {
+                "Kuruluyor..."
+            } else {
+                "Kur"
+            }),
+    );
+
+    div()
+        .w_full()
+        .h(t.s(44.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s(12.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(t.s(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_secondary)
+                .child("Özel Eklenti Ekle"),
+        )
+        .child(input_bar)
+        .into_any_element()
+}
+
+/// Quiet monochrome inline semantic dot counter (ZERO oval pill borders or backgrounds).
+fn render_health_dot_counter(
+    label: &str,
+    count: usize,
+    dot_color: gpui::Rgba,
+    t: &ThemeTokens,
+) -> AnyElement {
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .px(t.s(10.0))
-        .py(t.s(5.0))
-        .rounded(t.pill_radius())
-        .bg(t.bg_surface)
-        .border_1()
-        .border_color(t.border_subtle)
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
         .child(
             div()
-                .text_size(t.s(11.5))
-                .text_color(t.text_secondary)
+                .text_size(t.s(12.0))
+                .font_weight(if count > 0 {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if count > 0 {
+                    t.text_secondary
+                } else {
+                    t.text_muted
+                })
                 .child(format!("{label} {count}")),
         )
         .into_any_element()
@@ -926,7 +1167,8 @@ pub fn render_settings(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<Aether
                         .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(t.s(24.0))
+                                .text_size(t.s(22.0))
+                                .line_height(t.s(26.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(t.text_primary)
                                 .child("Ayarlar"),
@@ -2376,10 +2618,6 @@ fn render_ai_subtitle_settings_card(
     let ai = &app.config.ai_sub;
     let provider = ai.provider;
 
-    let model_focused = app.active_input == ActiveInput::AiModel;
-    let key_focused = app.active_input == ActiveInput::AiApiKey;
-    let url_focused = app.active_input == ActiveInput::AiBaseUrl;
-
     let show_api_key = provider != AiSubtitleProvider::Ollama;
     let show_base_url = matches!(
         provider,
@@ -2390,12 +2628,16 @@ fn render_ai_subtitle_settings_card(
     let show_ollama_chips = !app.ai_ollama_models.is_empty()
         && matches!(provider, AiSubtitleProvider::Ollama | AiSubtitleProvider::Auto);
 
-    let masked_key: String = "*".repeat(ai.api_key.chars().count());
     let env_var_hint = ai.detected_env_var_label();
     let model_placeholder = if provider == AiSubtitleProvider::Auto {
         "Otomatik (seçilen motorun varsayılan modeli)".to_string()
     } else {
         format!("Varsayılan: {}", provider.default_model())
+    };
+    let api_key_placeholder = if env_var_hint.is_some() {
+        "Ortam değişkeninden algılandı (özel anahtar için yazın)"
+    } else {
+        "API anahtarını yapıştırın (Ctrl+V)..."
     };
     let url_placeholder = provider.default_base_url().to_string();
     let engine_badge = app.ai_subtitle_engine_badge();
@@ -2563,45 +2805,27 @@ fn render_ai_subtitle_settings_card(
                                 .child("Model"),
                         )
                         .child(
-                            div()
-                                .id("settings-ai-model-input")
-                                .h(t.s(36.0))
-                                .px(t.s(12.0))
-                                .rounded(t.button_radius())
+                            render_pro_text_input(
+                                ProTextInputSpec::new(
+                                    "settings-ai-model-input",
+                                    ActiveInput::AiModel,
+                                    &ai.model,
+                                    &model_placeholder,
+                                    app,
+                                    t,
+                                )
+                                .height(t.s(36.0))
+                                .radius(t.button_radius())
+                                .font_size(t.s(12.0))
+                                .px_pad(t.s(12.0))
                                 .bg(t.bg_base)
-                                .border_1()
-                                .border_color(if model_focused {
-                                    t.border_focus
-                                } else {
-                                    t.border_subtle
-                                })
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.focus_input(ActiveInput::AiModel, window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(t.s(12.0))
-                                        .text_color(if ai.model.is_empty() {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
-                                        })
-                                        .truncate()
-                                        .child(if ai.model.is_empty() {
-                                            if model_focused {
-                                                "|".to_string()
-                                            } else {
-                                                model_placeholder
-                                            }
-                                        } else if model_focused {
-                                            format!("{}|", ai.model)
-                                        } else {
-                                            ai.model.clone()
-                                        }),
-                                ),
+                                .bg_focused(t.bg_base)
+                                .border(t.border_subtle)
+                                .show_clear_button(true),
+                                t,
+                                cx,
+                            )
+                            .w_full(),
                         ),
                 )
                 // API Anahtarı masked input column (hidden for local Ollama)
@@ -2643,49 +2867,28 @@ fn render_ai_subtitle_settings_card(
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("settings-ai-apikey-input")
-                                    .h(t.s(36.0))
-                                    .px(t.s(12.0))
-                                    .rounded(t.button_radius())
+                                render_pro_text_input(
+                                    ProTextInputSpec::new(
+                                        "settings-ai-apikey-input",
+                                        ActiveInput::AiApiKey,
+                                        &ai.api_key,
+                                        api_key_placeholder,
+                                        app,
+                                        t,
+                                    )
+                                    .height(t.s(36.0))
+                                    .radius(t.button_radius())
+                                    .font_size(t.s(12.0))
+                                    .px_pad(t.s(12.0))
                                     .bg(t.bg_base)
-                                    .border_1()
-                                    .border_color(if key_focused {
-                                        t.border_focus
-                                    } else {
-                                        t.border_subtle
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_input(ActiveInput::AiApiKey, window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(t.s(12.0))
-                                            .text_color(if ai.api_key.is_empty() {
-                                                t.text_muted
-                                            } else {
-                                                t.text_primary
-                                            })
-                                            .truncate()
-                                            .child(if ai.api_key.is_empty() {
-                                                if key_focused {
-                                                    "|".to_string()
-                                                } else if env_var_hint.is_some() {
-                                                    "Ortam değişkeninden algılandı (özel anahtar için yazın)"
-                                                        .to_string()
-                                                } else {
-                                                    "API anahtarını yapıştırın (Ctrl+V)..."
-                                                        .to_string()
-                                                }
-                                            } else if key_focused {
-                                                format!("{masked_key}|")
-                                            } else {
-                                                masked_key
-                                            }),
-                                    ),
+                                    .bg_focused(t.bg_base)
+                                    .border(t.border_subtle)
+                                    .masked(true)
+                                    .show_clear_button(true),
+                                    t,
+                                    cx,
+                                )
+                                .w_full(),
                             ),
                     )
                 }),
@@ -2768,47 +2971,28 @@ fn render_ai_subtitle_settings_card(
                             .items_center()
                             .gap(t.s(8.0))
                             .child(
-                                div()
-                                    .id("settings-ai-baseurl-input")
-                                    .flex_1()
-                                    .min_w(t.s(260.0))
-                                    .h(t.s(36.0))
-                                    .px(t.s(12.0))
-                                    .rounded(t.button_radius())
+                                render_pro_text_input(
+                                    ProTextInputSpec::new(
+                                        "settings-ai-baseurl-input",
+                                        ActiveInput::AiBaseUrl,
+                                        &ai.base_url,
+                                        &url_placeholder,
+                                        app,
+                                        t,
+                                    )
+                                    .height(t.s(36.0))
+                                    .radius(t.button_radius())
+                                    .font_size(t.s(12.0))
+                                    .px_pad(t.s(12.0))
                                     .bg(t.bg_base)
-                                    .border_1()
-                                    .border_color(if url_focused {
-                                        t.border_focus
-                                    } else {
-                                        t.border_subtle
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_input(ActiveInput::AiBaseUrl, window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(t.s(12.0))
-                                            .text_color(if ai.base_url.is_empty() {
-                                                t.text_muted
-                                            } else {
-                                                t.text_primary
-                                            })
-                                            .truncate()
-                                            .child(if ai.base_url.is_empty() {
-                                                if url_focused {
-                                                    "|".to_string()
-                                                } else {
-                                                    url_placeholder
-                                                }
-                                            } else if url_focused {
-                                                format!("{}|", ai.base_url)
-                                            } else {
-                                                ai.base_url.clone()
-                                            }),
-                                    ),
+                                    .bg_focused(t.bg_base)
+                                    .border(t.border_subtle)
+                                    .show_clear_button(true),
+                                    t,
+                                    cx,
+                                )
+                                .flex_1()
+                                .min_w(t.s(260.0)),
                             )
                             .child(
                                 div()

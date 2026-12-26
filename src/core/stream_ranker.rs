@@ -1,7 +1,8 @@
 use once_cell_or_std::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use url::Url;
 
 use crate::api::stremio::RawAddonStream;
 use crate::core::config::{PreferredLang, StreamProfile};
@@ -81,6 +82,46 @@ pub enum ScoreTier {
     Mid,
     Low,
     External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedTier {
+    InstantHttp,
+    Jet,
+    Fast,
+    Moderate,
+    Slow,
+    #[default]
+    Unknown,
+}
+
+/// Classifies the startup / playback speed tier of a non-Debrid stream.
+pub fn classify_speed_tier(
+    is_verified_free_http: bool,
+    seeders: Option<u32>,
+    size_mb: Option<f64>,
+) -> SpeedTier {
+    if is_verified_free_http {
+        return SpeedTier::InstantHttp;
+    }
+    let Some(s) = seeders else {
+        return SpeedTier::Unknown;
+    };
+    if s == 0 {
+        return SpeedTier::Unknown;
+    }
+    let size_gb = size_mb.map(|mb| mb / 1024.0).unwrap_or(2.0).max(0.5);
+    let ratio = (s as f64) / size_gb;
+    if s >= 250 || (s >= 120 && ratio >= 60.0) {
+        SpeedTier::Jet
+    } else if s >= 60 && ratio >= 15.0 {
+        SpeedTier::Fast
+    } else if s >= 20 && ratio >= 5.0 {
+        SpeedTier::Moderate
+    } else {
+        SpeedTier::Slow
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,9 +256,36 @@ pub struct StreamMetadata {
     pub is_foreign_primary: bool,
     pub is_external: bool,
     pub is_playable: bool,
+    #[serde(default)]
+    pub speed_tier: SpeedTier,
 }
 
 impl StreamMetadata {
+    /// Compact Turkish speed tier badge for non-Debrid stream cards & smart pick pills.
+    pub fn speed_tag_tr(&self) -> Option<String> {
+        match self.speed_tier {
+            SpeedTier::InstantHttp => Some("Anında HTTP".to_string()),
+            SpeedTier::Jet => Some(match self.seeders {
+                Some(s) => format!("Jet · {s} seed"),
+                None => "Jet".to_string(),
+            }),
+            SpeedTier::Fast => Some(match self.seeders {
+                Some(s) => format!("Hızlı · {s} seed"),
+                None => "Hızlı".to_string(),
+            }),
+            SpeedTier::Moderate => Some(match self.seeders {
+                Some(s) => format!("Orta · {s} seed"),
+                None => "Orta".to_string(),
+            }),
+            SpeedTier::Slow => match self.seeders {
+                Some(s) if s > 0 => Some(format!("Yavaş · {s} seed")),
+                None => Some("Yavaş".to_string()),
+                _ => None,
+            },
+            SpeedTier::Unknown => None,
+        }
+    }
+
     /// Clean monochrome technical spec line (zero emojis) for GPUI stream cards.
     pub fn spec_summary(&self, lang_en: bool) -> String {
         if self.is_external {
@@ -1013,7 +1081,101 @@ fn detect_languages(raw_text: &str) -> LangDetection {
     }
 }
 
+const NON_MEDIA_NOTICE_PATTERNS: &[&str] = &[
+    "please reinstall",
+    "invalid user api key",
+    "deprecated",
+    "error!",
+    "reinstall",
+    "upgrade",
+    "configure",
+    "expired",
+    "api key",
+    "subscription required",
+    "not configured",
+];
+
+const NON_MEDIA_NOTICE_HOSTS: &[&str] = &[
+    "github.com",
+    "raw.githubusercontent.com",
+    "reddit.com",
+    "discord.gg",
+    "discord.com",
+    "t.me",
+    "twitter.com",
+    "x.com",
+];
+
+const MEDIA_URL_EXTENSIONS: &[&str] = &[
+    ".mkv", ".mp4", ".m3u8", ".mpd", ".webm", ".avi", ".mov", ".m4v", ".ts", ".flv",
+];
+
+fn has_http_stream_url(stream: &RawAddonStream) -> bool {
+    stream.url.as_deref().map(str::trim).is_some_and(|u| {
+        let lower = u.to_ascii_lowercase();
+        lower.starts_with("http://") || lower.starts_with("https://")
+    })
+}
+
+fn has_info_hash(stream: &RawAddonStream) -> bool {
+    stream
+        .info_hash
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty())
+}
+
+/// Detects fake-HTTP error, deprecation, reinstall, API-key, or social/root-path notice
+/// entries (such as unconfigured Shluflix/Orion notices) so they are isolated as external
+/// and never pollute playable streams or win Direct HTTP scoring.
+pub fn is_non_media_notice_stream(stream: &RawAddonStream, raw_text: &str) -> bool {
+    if has_info_hash(stream) {
+        return false;
+    }
+
+    if let Some(url_str) = stream.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if url_str.to_ascii_lowercase().starts_with("magnet:") {
+            return false;
+        }
+        if let Ok(parsed) = Url::parse(url_str) {
+            if matches!(parsed.scheme(), "http" | "https") {
+                if let Some(host) = parsed.host_str() {
+                    let host_low = host.to_ascii_lowercase();
+                    if NON_MEDIA_NOTICE_HOSTS.iter().any(|blocked| {
+                        host_low == *blocked
+                            || (host_low.len() > blocked.len()
+                                && host_low.ends_with(blocked)
+                                && host_low.as_bytes()[host_low.len() - blocked.len() - 1] == b'.')
+                    }) {
+                        return true;
+                    }
+                }
+                let path = parsed.path();
+                let has_media_ext = path.rsplit('/').next().is_some_and(|seg| {
+                    let seg_low = seg.to_ascii_lowercase();
+                    MEDIA_URL_EXTENSIONS.iter().any(|ext| seg_low.ends_with(ext))
+                });
+                if (path.is_empty() || path == "/") && !has_media_ext && parsed.query().is_none() {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let hay = format!(
+        "{} {} {} {} {}",
+        raw_text, stream.addon_name, stream.name, stream.title, stream.description
+    )
+    .to_ascii_lowercase();
+    NON_MEDIA_NOTICE_PATTERNS
+        .iter()
+        .any(|pattern| hay.contains(pattern))
+}
+
 pub fn is_external_stream(stream: &RawAddonStream, raw_text: &str) -> bool {
+    if is_non_media_notice_stream(stream, raw_text) {
+        return true;
+    }
+
     let header = format!("{} {} {}", stream.addon_name, stream.name, stream.description)
         .to_ascii_lowercase();
 
@@ -1255,7 +1417,7 @@ pub fn parse_stream_metadata(stream: &RawAddonStream) -> StreamMetadata {
         detect_languages(&raw_text)
     };
 
-    StreamMetadata {
+    let mut meta = StreamMetadata {
         addon_name: stream.addon_name.clone(),
         stream_name: stream.name.clone(),
         description: stream.description.clone(),
@@ -1292,20 +1454,49 @@ pub fn parse_stream_metadata(stream: &RawAddonStream) -> StreamMetadata {
         is_foreign_primary: lang.is_foreign_primary,
         is_external: external,
         is_playable: !external,
+        speed_tier: SpeedTier::Unknown,
+    };
+
+    if !external {
+        let is_debrid = is_debrid_stream(stream, &meta);
+        if !is_debrid {
+            let is_free_http = has_http_stream_url(stream) && !has_info_hash(stream);
+            meta.speed_tier = classify_speed_tier(is_free_http, meta.seeders, meta.size_mb);
+        }
     }
+
+    meta
+}
+
+fn is_episode_like(meta: &StreamMetadata) -> bool {
+    if meta.season.is_some() || meta.episode.is_some() {
+        return true;
+    }
+    let lower = meta.raw_text.to_ascii_lowercase();
+    lower.contains("episode ")
+        || lower.contains("bölüm")
+        || lower.contains("season ")
+        || lower.contains("saison ")
+        || lower.contains("temporada ")
+        || lower.contains("staffel ")
 }
 
 // ============================================================================
 // 0-100 SMART SCORER, RECOMMENDER & FAILOVER QUEUE
 // ============================================================================
 
-pub fn score_stream_with_index(
+/// Scores a single stream with explicit Debrid visibility (`include_debrid`).
+/// When `include_debrid == false`, activates the No-Debrid Jet-Start scoring curve
+/// (1080p/4K parity, verified free HTTP priority, seeder-to-GB ratio & size sweet-spot,
+/// Remux suppression outside `Max4k`, and 4K P2P seeder gate).
+pub fn score_stream_with_options(
     index: usize,
     stream: &RawAddonStream,
     profile: StreamProfile,
     preferred_lang: PreferredLang,
+    include_debrid: bool,
 ) -> RankedStream {
-    let meta = parse_stream_metadata(stream);
+    let mut meta = parse_stream_metadata(stream);
     if meta.is_external {
         return RankedStream {
             index,
@@ -1318,30 +1509,59 @@ pub fn score_stream_with_index(
         };
     }
 
+    let is_debrid = is_debrid_stream(stream, &meta);
+    let is_verified_free_http =
+        !include_debrid && has_http_stream_url(stream) && !has_info_hash(stream) && !is_debrid && !meta.is_external;
+    if is_verified_free_http {
+        meta.speed_tier = SpeedTier::InstantHttp;
+    }
+
     let mut bd = ScoreBreakdown {
         base: 12,
         ..Default::default()
     };
 
     // 1. Resolution
-    bd.resolution = match (profile, meta.resolution) {
-        (StreamProfile::Max4k, Resolution::Uhd4k) => 36,
-        (StreamProfile::Max4k, Resolution::Fhd1080) => 18,
-        (StreamProfile::Max4k, Resolution::Hd720) => 8,
-        (StreamProfile::Max4k, Resolution::Sd480) => 2,
-        (StreamProfile::Max4k, Resolution::Unknown) => 8,
+    bd.resolution = if !include_debrid {
+        match (profile, meta.resolution) {
+            (StreamProfile::Max4k, Resolution::Uhd4k) => 36,
+            (StreamProfile::Max4k, Resolution::Fhd1080) => 18,
+            (StreamProfile::Max4k, Resolution::Hd720) => 8,
+            (StreamProfile::Max4k, Resolution::Sd480) => 2,
+            (StreamProfile::Max4k, Resolution::Unknown) => 8,
 
-        (StreamProfile::Fastest, Resolution::Uhd4k) => 14,
-        (StreamProfile::Fastest, Resolution::Fhd1080) => 20,
-        (StreamProfile::Fastest, Resolution::Hd720) => 16,
-        (StreamProfile::Fastest, Resolution::Sd480) => 6,
-        (StreamProfile::Fastest, Resolution::Unknown) => 10,
+            (StreamProfile::Fastest, Resolution::Uhd4k) => 12,
+            (StreamProfile::Fastest, Resolution::Fhd1080) => 22,
+            (StreamProfile::Fastest, Resolution::Hd720) => 16,
+            (StreamProfile::Fastest, Resolution::Sd480) => 6,
+            (StreamProfile::Fastest, Resolution::Unknown) => 10,
 
-        (StreamProfile::Balanced, Resolution::Uhd4k) => 26,
-        (StreamProfile::Balanced, Resolution::Fhd1080) => 22,
-        (StreamProfile::Balanced, Resolution::Hd720) => 12,
-        (StreamProfile::Balanced, Resolution::Sd480) => 4,
-        (StreamProfile::Balanced, Resolution::Unknown) => 10,
+            (StreamProfile::Balanced, Resolution::Uhd4k) => 24,
+            (StreamProfile::Balanced, Resolution::Fhd1080) => 24,
+            (StreamProfile::Balanced, Resolution::Hd720) => 14,
+            (StreamProfile::Balanced, Resolution::Sd480) => 4,
+            (StreamProfile::Balanced, Resolution::Unknown) => 10,
+        }
+    } else {
+        match (profile, meta.resolution) {
+            (StreamProfile::Max4k, Resolution::Uhd4k) => 36,
+            (StreamProfile::Max4k, Resolution::Fhd1080) => 18,
+            (StreamProfile::Max4k, Resolution::Hd720) => 8,
+            (StreamProfile::Max4k, Resolution::Sd480) => 2,
+            (StreamProfile::Max4k, Resolution::Unknown) => 8,
+
+            (StreamProfile::Fastest, Resolution::Uhd4k) => 14,
+            (StreamProfile::Fastest, Resolution::Fhd1080) => 20,
+            (StreamProfile::Fastest, Resolution::Hd720) => 16,
+            (StreamProfile::Fastest, Resolution::Sd480) => 6,
+            (StreamProfile::Fastest, Resolution::Unknown) => 10,
+
+            (StreamProfile::Balanced, Resolution::Uhd4k) => 26,
+            (StreamProfile::Balanced, Resolution::Fhd1080) => 22,
+            (StreamProfile::Balanced, Resolution::Hd720) => 12,
+            (StreamProfile::Balanced, Resolution::Sd480) => 4,
+            (StreamProfile::Balanced, Resolution::Unknown) => 10,
+        }
     };
 
     // 2. HDR / DV & modern codec
@@ -1380,11 +1600,17 @@ pub fn score_stream_with_index(
     // 3. Source authenticity & Audio
     let mut sa_pts = match meta.source {
         SourceType::CamTs => -48,
-        SourceType::Remux => match profile {
-            StreamProfile::Max4k => 14,
-            StreamProfile::Fastest => 2,
-            StreamProfile::Balanced => 10,
-        },
+        SourceType::Remux => {
+            if !include_debrid && profile != StreamProfile::Max4k {
+                0
+            } else {
+                match profile {
+                    StreamProfile::Max4k => 14,
+                    StreamProfile::Fastest => 2,
+                    StreamProfile::Balanced => 10,
+                }
+            }
+        }
         SourceType::BluRay => match profile {
             StreamProfile::Max4k => 11,
             StreamProfile::Fastest => 6,
@@ -1409,47 +1635,110 @@ pub fn score_stream_with_index(
     }
     bd.source_audio = sa_pts;
 
-    // 4. Availability / Speed (Cached Debrid or Logarithmic Seeder Curve)
-    let avail_pts = if meta.is_cached {
+    // 4. Availability / Speed (Verified Free Direct HTTP, Cached Debrid, or P2P Seeder Curve)
+    let avail_pts = if is_verified_free_http {
+        match profile {
+            StreamProfile::Balanced => 36,
+            StreamProfile::Fastest => 48,
+            StreamProfile::Max4k => 24,
+        }
+    } else if meta.is_cached {
         match profile {
             StreamProfile::Fastest => 46,
             StreamProfile::Max4k => 22,
             StreamProfile::Balanced => 30,
         }
     } else if let Some(s) = meta.seeders {
-        let norm = (((s as f64) + 1.0).log10() / 3.15).min(1.0);
+        if !include_debrid {
+            let norm = (((s as f64) + 1.0).log10() / 2.85).min(1.0);
+            match profile {
+                StreamProfile::Balanced => {
+                    let mut p = (norm * 32.0).round() as i32;
+                    if s == 0 {
+                        p -= 50;
+                    } else if s < 5 {
+                        p -= 22;
+                    } else if s < 15 {
+                        p -= 12;
+                    } else if s < 35 {
+                        p -= 5;
+                    } else if s >= 400 {
+                        p += 7;
+                    } else if s >= 150 {
+                        p += 4;
+                    }
+                    p
+                }
+                StreamProfile::Fastest => {
+                    let mut p = (norm * 44.0).round() as i32;
+                    if s == 0 {
+                        p -= 50;
+                    } else if s < 5 {
+                        p -= 26;
+                    } else if s < 15 {
+                        p -= 14;
+                    } else if s < 35 {
+                        p -= 6;
+                    } else if s >= 400 {
+                        p += 8;
+                    } else if s >= 150 {
+                        p += 4;
+                    }
+                    p
+                }
+                StreamProfile::Max4k => {
+                    let mut p = (norm * 20.0).round() as i32;
+                    if s == 0 {
+                        p -= 35;
+                    } else if s < 3 {
+                        p -= 14;
+                    } else if s < 10 {
+                        p -= 5;
+                    }
+                    p
+                }
+            }
+        } else {
+            let norm = (((s as f64) + 1.0).log10() / 3.15).min(1.0);
+            match profile {
+                StreamProfile::Fastest => {
+                    let mut p = (norm * 46.0).round() as i32;
+                    if s == 0 {
+                        p -= 25;
+                    } else if s < 5 {
+                        p -= 14;
+                    } else if s < 20 {
+                        p -= 5;
+                    }
+                    p
+                }
+                StreamProfile::Max4k => {
+                    let mut p = (norm * 20.0).round() as i32;
+                    if s == 0 {
+                        p -= 18;
+                    } else if s < 3 {
+                        p -= 10;
+                    }
+                    p
+                }
+                StreamProfile::Balanced => {
+                    let mut p = (norm * 28.0).round() as i32;
+                    if s == 0 {
+                        p -= 22;
+                    } else if s < 3 {
+                        p -= 12;
+                    } else if s < 10 {
+                        p -= 4;
+                    }
+                    p
+                }
+            }
+        }
+    } else if !include_debrid {
         match profile {
-            StreamProfile::Fastest => {
-                let mut p = (norm * 46.0).round() as i32;
-                if s == 0 {
-                    p -= 25;
-                } else if s < 5 {
-                    p -= 14;
-                } else if s < 20 {
-                    p -= 5;
-                }
-                p
-            }
-            StreamProfile::Max4k => {
-                let mut p = (norm * 20.0).round() as i32;
-                if s == 0 {
-                    p -= 18;
-                } else if s < 3 {
-                    p -= 10;
-                }
-                p
-            }
-            StreamProfile::Balanced => {
-                let mut p = (norm * 28.0).round() as i32;
-                if s == 0 {
-                    p -= 22;
-                } else if s < 3 {
-                    p -= 12;
-                } else if s < 10 {
-                    p -= 4;
-                }
-                p
-            }
+            StreamProfile::Max4k => 10,
+            StreamProfile::Fastest => 6,
+            StreamProfile::Balanced => 8,
         }
     } else if profile == StreamProfile::Max4k {
         12
@@ -1490,7 +1779,7 @@ pub fn score_stream_with_index(
     }
     bd.language = lang_pts;
 
-    // 6. File size sanity & fastest-profile efficiency
+    // 6. File size sanity, No-Debrid Seeder-to-GB Ratio & Sweet-Spot
     let mut size_pts = 0;
     if let Some(mb) = meta.size_mb {
         if meta.resolution == Resolution::Uhd4k && mb < 400.0 {
@@ -1499,6 +1788,64 @@ pub fn score_stream_with_index(
         if meta.resolution == Resolution::Fhd1080 && mb < 150.0 {
             size_pts -= 8;
         }
+    }
+
+    if !include_debrid && profile != StreamProfile::Max4k && !is_verified_free_http {
+        let episode_like = is_episode_like(&meta);
+
+        // 4K P2P seeder gate
+        if meta.resolution == Resolution::Uhd4k {
+            if let Some(s) = meta.seeders {
+                if s < 60 {
+                    size_pts -= 22;
+                } else if s < 120 {
+                    size_pts -= 12;
+                }
+            }
+        }
+
+        if let Some(mb) = meta.size_mb {
+            let size_gb = mb / 1024.0;
+            // Size wall
+            if size_gb > 45.0 {
+                size_pts -= 32;
+            } else if size_gb > 30.0 {
+                size_pts -= 22;
+            } else if episode_like && size_gb > 8.0 {
+                size_pts -= 18;
+            } else if size_gb > 18.0 {
+                size_pts -= 12;
+            }
+
+            if let Some(s) = meta.seeders {
+                let ratio = (s as f64) / size_gb.max(0.5);
+                if ratio < 5.0 {
+                    size_pts -= 14;
+                } else if ratio < 15.0 {
+                    size_pts -= 6;
+                } else if ratio >= 80.0 {
+                    size_pts += 4;
+                }
+
+                // Size sweet-spot bonus
+                if episode_like {
+                    if (0.5..=4.5).contains(&size_gb) {
+                        if s >= 150 {
+                            size_pts += 8;
+                        } else if s >= 50 {
+                            size_pts += 6;
+                        }
+                    }
+                } else if (1.2..=10.0).contains(&size_gb) {
+                    if s >= 250 {
+                        size_pts += 8;
+                    } else if s >= 80 {
+                        size_pts += 6;
+                    }
+                }
+            }
+        }
+    } else if let Some(mb) = meta.size_mb {
         if !meta.is_cached && mb > 45000.0 && meta.seeders.map(|s| s < 30).unwrap_or(true) {
             size_pts -= 10;
         }
@@ -1548,7 +1895,9 @@ pub fn score_stream_with_index(
     if !meta.is_junk && meta.source != SourceType::Unknown {
         reasons.push(meta.source.label().to_string());
     }
-    if meta.is_cached {
+    if is_verified_free_http {
+        reasons.push("Anında HTTP".to_string());
+    } else if meta.is_cached {
         if let Some(ref prov) = meta.debrid_provider {
             reasons.push(format!("{prov}+"));
         } else {
@@ -1582,19 +1931,28 @@ pub fn score_stream_with_index(
     }
 }
 
+pub fn score_stream_with_index(
+    index: usize,
+    stream: &RawAddonStream,
+    profile: StreamProfile,
+    preferred_lang: PreferredLang,
+) -> RankedStream {
+    score_stream_with_options(index, stream, profile, preferred_lang, true)
+}
+
 pub fn score_stream(
     stream: &RawAddonStream,
     profile: StreamProfile,
     preferred_lang: PreferredLang,
 ) -> RankedStream {
-    score_stream_with_index(0, stream, profile, preferred_lang)
+    score_stream_with_options(0, stream, profile, preferred_lang, true)
 }
 
 fn fast_rank_metric(item: &RankedStream) -> i64 {
     let m = &item.meta;
     let mut v: i64 = 0;
     if m.is_cached {
-        v += 10_000;
+        v += 100_000;
         if let Some(mb) = m.size_mb {
             if mb <= 8500.0 {
                 v += 600;
@@ -1604,6 +1962,9 @@ fn fast_rank_metric(item: &RankedStream) -> i64 {
                 v -= 500;
             }
         }
+        v += (m.resolution.rank() as i64) * 40 + (item.score as i64);
+    } else if m.speed_tier == SpeedTier::InstantHttp {
+        v += 90_000;
         v += (m.resolution.rank() as i64) * 40 + (item.score as i64);
     } else {
         v += (m.seeders.unwrap_or(0) as i64) * 10;
@@ -1669,6 +2030,164 @@ pub fn rank_streams(
     rank_streams_with_options(streams, profile, preferred_lang, true)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonicalStreamKey {
+    Torrent(String, Option<u32>),
+    Url(String),
+    Unique(usize),
+}
+
+fn normalize_canonical_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        parsed.set_fragment(None);
+        let s = parsed.to_string();
+        if parsed.path().len() > 1 && s.ends_with('/') {
+            return s.trim_end_matches('/').to_string();
+        }
+        return s;
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn canonical_stream_key(stream: &RawAddonStream, fallback_idx: usize) -> CanonicalStreamKey {
+    if let Some(hash) = stream
+        .info_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        return CanonicalStreamKey::Torrent(hash.to_ascii_lowercase(), stream.file_idx);
+    }
+    if let Some(raw_url) = stream
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return CanonicalStreamKey::Url(normalize_canonical_url(raw_url));
+    }
+    CanonicalStreamKey::Unique(fallback_idx)
+}
+
+fn metadata_richness(r: &RankedStream) -> u32 {
+    let m = &r.meta;
+    let mut pts = 0u32;
+    if m.seeders.is_some() {
+        pts += 4;
+    }
+    if m.size_mb.is_some() {
+        pts += 3;
+    }
+    if m.resolution != Resolution::Unknown {
+        pts += 2;
+    }
+    if m.source != SourceType::Unknown {
+        pts += 2;
+    }
+    if m.codec.is_some() {
+        pts += 1;
+    }
+    if m.audio_label.is_some() {
+        pts += 1;
+    }
+    if m.release_group.is_some() {
+        pts += 1;
+    }
+    if m.is_dv || m.is_hdr {
+        pts += 1;
+    }
+    if m.has_tr || m.has_en || m.is_multi {
+        pts += 1;
+    }
+    if !r.stream.sources.is_empty() {
+        pts += 2;
+    }
+    if r.stream.filename.is_some() {
+        pts += 1;
+    }
+    if !r.stream.description.trim().is_empty() {
+        pts += 1;
+    }
+    pts
+}
+
+fn union_stream_sources(target: &mut Vec<String>, extra: &[String]) {
+    for src in extra {
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !target
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+        {
+            target.push(trimmed.to_string());
+        }
+    }
+}
+
+fn deduplicate_ranked_streams(items: Vec<RankedStream>) -> Vec<RankedStream> {
+    let mut out: Vec<RankedStream> = Vec::with_capacity(items.len());
+    let mut key_to_pos: HashMap<CanonicalStreamKey, usize> = HashMap::with_capacity(items.len());
+
+    for mut candidate in items {
+        let key = canonical_stream_key(&candidate.stream, candidate.index);
+        if let Some(&pos) = key_to_pos.get(&key) {
+            let existing = &mut out[pos];
+            let ex_rank = (
+                existing.meta.seeders.unwrap_or(0),
+                metadata_richness(existing),
+                existing.score,
+                existing.stream.sources.len(),
+            );
+            let ca_rank = (
+                candidate.meta.seeders.unwrap_or(0),
+                metadata_richness(&candidate),
+                candidate.score,
+                candidate.stream.sources.len(),
+            );
+
+            if ca_rank > ex_rank {
+                union_stream_sources(&mut candidate.stream.sources, &existing.stream.sources);
+                if candidate.stream.filename.is_none() {
+                    candidate.stream.filename = existing.stream.filename.clone();
+                }
+                if candidate.stream.video_size.is_none() {
+                    candidate.stream.video_size = existing.stream.video_size;
+                }
+                if candidate.stream.binge_group.is_none() {
+                    candidate.stream.binge_group = existing.stream.binge_group.clone();
+                }
+                *existing = candidate;
+            } else {
+                union_stream_sources(&mut existing.stream.sources, &candidate.stream.sources);
+                if existing.stream.filename.is_none() {
+                    existing.stream.filename = candidate.stream.filename.clone();
+                }
+                if existing.stream.video_size.is_none() {
+                    existing.stream.video_size = candidate.stream.video_size;
+                }
+                if existing.stream.binge_group.is_none() {
+                    existing.stream.binge_group = candidate.stream.binge_group.clone();
+                }
+            }
+        } else {
+            let pos = out.len();
+            key_to_pos.insert(key, pos);
+            out.push(candidate);
+        }
+    }
+
+    out
+}
+
+fn is_dead_p2p_torrent(item: &RankedStream) -> bool {
+    item.meta.seeders == Some(0)
+        && !item.meta.is_cached
+        && (has_info_hash(&item.stream) || !has_http_stream_url(&item.stream))
+}
+
 /// Ranks streams with explicit Debrid visibility control (`include_debrid`).
 /// When `include_debrid == false`, every paid Debrid stream matching [`is_debrid_stream`] is
 /// excluded from `ranked`, `best`, `fastest`, `max_quality`, `spotlight`, and `failover_queue`,
@@ -1679,30 +2198,32 @@ pub fn rank_streams_with_options(
     preferred_lang: PreferredLang,
     include_debrid: bool,
 ) -> StreamRankResult {
-    let mut ranked = Vec::new();
+    let mut playable = Vec::new();
     let mut external = Vec::new();
     let mut hidden_debrid_count = 0usize;
 
     for (idx, s) in streams.iter().enumerate() {
-        let evaluated = score_stream_with_index(idx, s, profile, preferred_lang);
+        let evaluated = score_stream_with_options(idx, s, profile, preferred_lang, include_debrid);
         if evaluated.meta.is_playable {
             if !include_debrid && is_debrid_stream(s, &evaluated.meta) {
                 hidden_debrid_count += 1;
                 continue;
             }
-            ranked.push(evaluated);
+            playable.push(evaluated);
         } else {
             external.push(evaluated);
         }
     }
 
-    if ranked.is_empty() {
+    if playable.is_empty() {
         return StreamRankResult {
             external,
             hidden_debrid_count,
             ..Default::default()
         };
     }
+
+    let mut ranked = deduplicate_ranked_streams(playable);
 
     ranked.sort_by(|a, b| {
         b.score
@@ -1711,8 +2232,20 @@ pub fn rank_streams_with_options(
             .then_with(|| a.index.cmp(&b.index))
     });
 
-    let clean_pool: Vec<&RankedStream> = ranked
+    // Dead-torrent exclusion: exclude 0-seed P2P streams unless 100% of playable streams are 0-seed.
+    let live_pool: Vec<&RankedStream> = ranked
         .iter()
+        .filter(|x| !is_dead_p2p_torrent(x))
+        .collect();
+    let base_pool: Vec<&RankedStream> = if !live_pool.is_empty() {
+        live_pool
+    } else {
+        ranked.iter().collect()
+    };
+
+    let clean_pool: Vec<&RankedStream> = base_pool
+        .iter()
+        .copied()
         .filter(|x| !x.meta.is_junk && !x.meta.is_foreign_only)
         .collect();
     let non_foreign_primary_pool: Vec<&RankedStream> = clean_pool
@@ -1724,7 +2257,7 @@ pub fn rank_streams_with_options(
     let best = clean_pool
         .first()
         .copied()
-        .or_else(|| ranked.first())
+        .or_else(|| base_pool.first().copied())
         .cloned();
 
     let active_pool: Vec<&RankedStream> = if !non_foreign_primary_pool.is_empty() {
@@ -1732,7 +2265,7 @@ pub fn rank_streams_with_options(
     } else if !clean_pool.is_empty() {
         clean_pool.clone()
     } else {
-        ranked.iter().collect()
+        base_pool.clone()
     };
 
     let mut fast_sorted = active_pool.clone();
@@ -1759,6 +2292,7 @@ pub fn rank_streams_with_options(
             let best_seeders = best.as_ref().and_then(|b| b.meta.seeders).unwrap_or(0);
             let f_seeders = f.meta.seeders.unwrap_or(0);
             let is_genuinely_fast = f.meta.is_cached
+                || f.meta.speed_tier == SpeedTier::InstantHttp
                 || f_seeders >= 30
                 || (f_seeders as f64) > (best_seeders as f64) * 1.5;
             if is_genuinely_fast {
@@ -1797,14 +2331,14 @@ pub fn rank_streams_with_options(
         }
     }
 
-    // Failover Queue [#1, #2, #3]: prefer clean non-foreign-primary, backfill from ranked
+    // Failover Queue [#1, #2, #3]: prefer clean non-foreign-primary, backfill from base_pool (never 0-seed if live streams exist)
     let mut failover_queue = Vec::with_capacity(3);
     let mut seen_failover = HashSet::new();
     for item in non_foreign_primary_pool
         .iter()
         .chain(clean_pool.iter())
+        .chain(base_pool.iter())
         .copied()
-        .chain(ranked.iter())
     {
         if failover_queue.len() >= 3 {
             break;
@@ -2362,6 +2896,8 @@ mod tests {
         assert_eq!(with_debrid.best.as_ref().unwrap().stream.addon_id, "rd-remux");
 
         // With Debrid disabled: ALL 3 Debrid items excluded from every output collection!
+        // Under Jet-Start Balanced curve, 1450-seed 2.1 GB 1080p beats 240-seed 14.2 GB 4K,
+        // while 4K still wins Max4k & max_quality and verified free HTTP wins fastest!
         let free_only =
             rank_streams_with_options(&streams, StreamProfile::Balanced, PreferredLang::Tr, false);
         assert_eq!(free_only.hidden_debrid_count, 3);
@@ -2372,11 +2908,21 @@ mod tests {
             .all(|r| !is_debrid_stream(&r.stream, &r.meta)));
         assert_eq!(
             free_only.best.as_ref().unwrap().stream.addon_id,
-            "free-p2p-4k"
+            "free-p2p-fast"
         );
         assert_eq!(
             free_only.fastest.as_ref().unwrap().stream.addon_id,
-            "free-p2p-fast"
+            "free-http"
+        );
+        assert_eq!(
+            free_only.max_quality.as_ref().unwrap().stream.addon_id,
+            "free-p2p-4k"
+        );
+        let free_max4k =
+            rank_streams_with_options(&streams, StreamProfile::Max4k, PreferredLang::Tr, false);
+        assert_eq!(
+            free_max4k.best.as_ref().unwrap().stream.addon_id,
+            "free-p2p-4k"
         );
         assert!(free_only
             .spotlight
@@ -2387,5 +2933,255 @@ mod tests {
             .iter()
             .all(|f| !is_debrid_stream(&f.stream, &f.meta)));
         assert_eq!(free_only.failover_queue.len(), 3);
+    }
+
+    #[test]
+    fn fake_http_notices_are_isolated_as_external_and_never_win_direct_http() {
+        let shluflix_notice = RawAddonStream {
+            addon_id: "shluflix".into(),
+            addon_name: "Shluflix".into(),
+            name: "Shluflix 1080p".into(),
+            description: "Please reinstall Shluflix from the new manifest".into(),
+            url: Some("https://shluflix.elfhosted.com/".into()),
+            ..Default::default()
+        };
+        let orion_notice = RawAddonStream {
+            addon_id: "orion".into(),
+            addon_name: "Orion".into(),
+            name: "Orion".into(),
+            description: "⚠️ ERROR! Invalid User API Key".into(),
+            url: Some("https://github.com/orionoid/stremio-addon".into()),
+            ..Default::default()
+        };
+        let discord_notice = RawAddonStream {
+            addon_id: "discord".into(),
+            addon_name: "AddonInfo".into(),
+            name: "1080p".into(),
+            description: "Join our server for updates".into(),
+            url: Some("https://discord.gg/aether".into()),
+            ..Default::default()
+        };
+        let bare_root_notice = RawAddonStream {
+            addon_id: "root-only".into(),
+            addon_name: "WebAddon".into(),
+            name: "1080p".into(),
+            description: "Movie 2024 1080p".into(),
+            url: Some("https://example-addon.org/".into()),
+            ..Default::default()
+        };
+        let real_http = RawAddonStream {
+            addon_id: "real-http".into(),
+            addon_name: "WebStreamr".into(),
+            name: "WebStreamr 1080p".into(),
+            description: "Movie 2024 1080p WEB-DL".into(),
+            url: Some("https://cdn.webstreamr.example/stream/movie.mp4".into()),
+            ..Default::default()
+        };
+
+        assert!(is_non_media_notice_stream(
+            &shluflix_notice,
+            &shluflix_notice.combined_text()
+        ));
+        assert!(is_non_media_notice_stream(
+            &orion_notice,
+            &orion_notice.combined_text()
+        ));
+        assert!(is_non_media_notice_stream(
+            &discord_notice,
+            &discord_notice.combined_text()
+        ));
+        assert!(is_non_media_notice_stream(
+            &bare_root_notice,
+            &bare_root_notice.combined_text()
+        ));
+        assert!(!is_non_media_notice_stream(
+            &real_http,
+            &real_http.combined_text()
+        ));
+
+        let res = rank_streams_with_options(
+            &[
+                shluflix_notice,
+                orion_notice,
+                discord_notice,
+                bare_root_notice,
+                real_http,
+            ],
+            StreamProfile::Balanced,
+            PreferredLang::Tr,
+            false,
+        );
+        assert_eq!(res.external.len(), 4);
+        assert!(res.external.iter().all(|e| e.tier == ScoreTier::External && e.meta.is_external));
+        assert_eq!(res.ranked.len(), 1);
+        assert_eq!(res.best.as_ref().unwrap().stream.addon_id, "real-http");
+        assert_eq!(res.best.as_ref().unwrap().meta.speed_tier, SpeedTier::InstantHttp);
+        assert_eq!(
+            res.best.as_ref().unwrap().meta.speed_tag_tr().as_deref(),
+            Some("Anında HTTP")
+        );
+    }
+
+    #[test]
+    fn canonical_dedup_unions_trackers_and_excludes_dead_zero_seed_torrents() {
+        let hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let dup_lite = RawAddonStream {
+            addon_id: "torrentio-lite".into(),
+            addon_name: "Torrentio Lite".into(),
+            name: "Torrentio 1080p".into(),
+            description: "Show.S01E01.1080p.mkv\n👤 180 💾 1.5 GB".into(),
+            info_hash: Some(hash.to_uppercase()),
+            file_idx: Some(0),
+            sources: vec!["tracker:udp://lite.tracker:6969/announce".into()],
+            ..Default::default()
+        };
+        let dup_full = RawAddonStream {
+            addon_id: "torrentio".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 1080p".into(),
+            description: "Show.S01E01.1080p.AMZN.WEB-DL.DDP5.1.HEVC-FLUX.mkv\n👤 220 💾 1.5 GB ⚙️ 1337x".into(),
+            info_hash: Some(hash.to_string()),
+            file_idx: Some(0),
+            sources: vec![
+                "tracker:udp://main.tracker:1337/announce".into(),
+                "tracker:udp://lite.tracker:6969/announce".into(),
+            ],
+            ..Default::default()
+        };
+        let dead_4k = RawAddonStream {
+            addon_id: "dead-4k".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K DV HDR".into(),
+            description: "Show.S01E01.2160p.DV.HDR.WEB-DL.Atmos.HEVC-FLUX.mkv\n👤 0 💾 3.5 GB".into(),
+            info_hash: Some("9999999999999999999999999999999999999999".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+
+        let res = rank_streams_with_options(
+            &[dup_lite, dup_full, dead_4k.clone()],
+            StreamProfile::Balanced,
+            PreferredLang::Tr,
+            false,
+        );
+        // Duplicates collapsed into 1, dead torrent remains in ranked but excluded from pools/failover
+        assert_eq!(res.ranked.len(), 2);
+        let winner = res.best.as_ref().expect("best pick");
+        assert_eq!(winner.stream.addon_id, "torrentio");
+        assert_eq!(winner.meta.seeders, Some(220));
+        assert_eq!(winner.stream.sources.len(), 2);
+        assert!(winner
+            .stream
+            .sources
+            .iter()
+            .any(|s| s.contains("main.tracker")));
+        assert!(winner
+            .stream
+            .sources
+            .iter()
+            .any(|s| s.contains("lite.tracker")));
+        assert_eq!(res.failover_queue.len(), 1);
+        assert_eq!(res.failover_queue[0].stream.addon_id, "torrentio");
+        assert_ne!(res.max_quality.as_ref().unwrap().stream.addon_id, "dead-4k");
+
+        // Fallback when 100% of playable streams have 0 seeders
+        let all_dead = rank_streams_with_options(
+            &[dead_4k],
+            StreamProfile::Balanced,
+            PreferredLang::Tr,
+            false,
+        );
+        assert_eq!(all_dead.best.as_ref().unwrap().stream.addon_id, "dead-4k");
+        assert_eq!(all_dead.failover_queue.len(), 1);
+    }
+
+    #[test]
+    fn no_debrid_jet_start_crushes_4k_remux_low_seed_below_fast_1080p_and_classifies_speed_tiers() {
+        let slow_remux = RawAddonStream {
+            addon_id: "remux-trap".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 4K DV HDR".into(),
+            description: "Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR.TrueHD.Atmos.HEVC-FraMeSToR.mkv\n👤 12 💾 42.0 GB".into(),
+            info_hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let fast_1080p = RawAddonStream {
+            addon_id: "jet-1080p".into(),
+            addon_name: "Torrentio".into(),
+            name: "Torrentio 1080p".into(),
+            description: "Movie.2024.1080p.WEB-DL.DDP5.1.H264-FLUX.mkv\n👤 400 💾 1.5 GB".into(),
+            info_hash: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+
+        let balanced = rank_streams_with_options(
+            &[slow_remux.clone(), fast_1080p.clone()],
+            StreamProfile::Balanced,
+            PreferredLang::Tr,
+            false,
+        );
+        let fast_scored = balanced
+            .ranked
+            .iter()
+            .find(|r| r.stream.addon_id == "jet-1080p")
+            .unwrap();
+        let remux_scored = balanced
+            .ranked
+            .iter()
+            .find(|r| r.stream.addon_id == "remux-trap")
+            .unwrap();
+
+        assert!(
+            fast_scored.score >= 95,
+            "1080p WEB-DL 1.5 GB 400 seeds should score near 100, got {}",
+            fast_scored.score
+        );
+        assert!(
+            remux_scored.score <= 15,
+            "4K Remux 42 GB 12 seeds must be crushed under Balanced no-debrid, got {}",
+            remux_scored.score
+        );
+        assert_eq!(balanced.best.as_ref().unwrap().stream.addon_id, "jet-1080p");
+        assert_eq!(fast_scored.meta.speed_tier, SpeedTier::Jet);
+        assert_eq!(fast_scored.meta.speed_tag_tr().as_deref(), Some("Jet · 400 seed"));
+        assert_eq!(remux_scored.meta.speed_tier, SpeedTier::Slow);
+        assert_eq!(remux_scored.meta.speed_tag_tr().as_deref(), Some("Yavaş · 12 seed"));
+
+        // Max4k profile still prioritizes the 4K Remux over 1080p
+        let max4k = rank_streams_with_options(
+            &[slow_remux, fast_1080p],
+            StreamProfile::Max4k,
+            PreferredLang::Tr,
+            false,
+        );
+        assert_eq!(max4k.best.as_ref().unwrap().stream.addon_id, "remux-trap");
+
+        // Verify all SpeedTier boundaries & Turkish labels
+        assert_eq!(classify_speed_tier(true, None, None), SpeedTier::InstantHttp);
+        assert_eq!(classify_speed_tier(false, Some(250), Some(10240.0)), SpeedTier::Jet);
+        assert_eq!(classify_speed_tier(false, Some(120), Some(2048.0)), SpeedTier::Jet);
+        assert_eq!(classify_speed_tier(false, Some(60), Some(4096.0)), SpeedTier::Fast);
+        assert_eq!(classify_speed_tier(false, Some(20), Some(4096.0)), SpeedTier::Moderate);
+        assert_eq!(classify_speed_tier(false, Some(12), Some(4096.0)), SpeedTier::Slow);
+        assert_eq!(classify_speed_tier(false, Some(0), Some(4096.0)), SpeedTier::Unknown);
+
+        let fast_meta = StreamMetadata {
+            seeders: Some(85),
+            speed_tier: SpeedTier::Fast,
+            ..Default::default()
+        };
+        assert_eq!(fast_meta.speed_tag_tr().as_deref(), Some("Hızlı · 85 seed"));
+
+        let mod_meta = StreamMetadata {
+            seeders: Some(30),
+            speed_tier: SpeedTier::Moderate,
+            ..Default::default()
+        };
+        assert_eq!(mod_meta.speed_tag_tr().as_deref(), Some("Orta · 30 seed"));
+
+        let unk_meta = StreamMetadata::default();
+        assert_eq!(unk_meta.speed_tag_tr(), None);
     }
 }

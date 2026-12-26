@@ -11,7 +11,9 @@ use crate::api::stremio::{
 };
 use crate::app::{AetherApp, OpenDropdown};
 use crate::core::library::WatchStatus;
-use crate::core::stream_ranker::{RankedStream, Resolution, StreamFilter, StreamMetadata};
+use crate::core::stream_ranker::{
+    RankedStream, Resolution, SpeedTier, StreamFilter, StreamMetadata,
+};
 use crate::core::translate::decode_html_entities;
 use crate::ui::home::render_skeleton_row_responsive;
 use crate::ui::reviews::{format_date_tr, render_reviews_editorial_section};
@@ -137,38 +139,133 @@ fn format_stream_tech_headline(m: &StreamMetadata) -> String {
     }
 }
 
-/// Builds the concise availability line for the single Top-Pick banner
-/// (e.g. `1.1 GB · 793 kaynak · TR · Torrentio`).
-fn format_stream_avail_summary(m: &StreamMetadata) -> String {
+/// Quiet 6px semantic dot color for a stream's `SpeedTier` (zero neon pill clutter):
+/// - `InstantHttp | Jet` -> emerald/green (`t.status_ok`)
+/// - `Fast | Moderate` -> soft muted neutral (`t.text_secondary` softened)
+/// - `Slow` -> calm amber (`t.status_warn`)
+/// - `Unknown` -> `None`
+fn speed_tier_dot_color(tier: SpeedTier, t: &ThemeTokens) -> Option<gpui::Rgba> {
+    match tier {
+        SpeedTier::InstantHttp | SpeedTier::Jet => Some(t.status_ok),
+        SpeedTier::Fast | SpeedTier::Moderate => Some(t.text_secondary.alpha(0.70)),
+        SpeedTier::Slow => Some(t.status_warn),
+        SpeedTier::Unknown => None,
+    }
+}
+
+/// Builds the technical spec portion of the Detail Hero `Akıllı Seçim` metadata line.
+/// When `m.speed_tag_tr()` is present, omits bare `{seeders} kaynak` so the inline
+/// semantic dot + `speed_tag_tr()` carries speed cleanly without duplication.
+fn format_hero_smart_pick_spec(m: &StreamMetadata) -> String {
+    if m.speed_tag_tr().is_none() {
+        return m.spec_summary(false);
+    }
     let mut parts: Vec<String> = Vec::new();
+    if m.resolution != Resolution::Unknown {
+        parts.push(m.resolution.label().to_string());
+    }
+    if m.is_dv {
+        parts.push("DV".to_string());
+    } else if m.is_hdr10_plus {
+        parts.push("HDR10+".to_string());
+    } else if m.is_hdr {
+        parts.push("HDR".to_string());
+    }
+    let src_lbl = m.source.label();
+    if !src_lbl.is_empty() {
+        if let Some(ref svc) = m.streaming_service {
+            parts.push(format!("{svc} {src_lbl}"));
+        } else {
+            parts.push(src_lbl.to_string());
+        }
+    }
+    if let Some(ref audio) = m.audio_label {
+        parts.push(audio.clone());
+    }
+    if let Some(ref codec) = m.codec {
+        parts.push(codec.clone());
+    }
     if let Some(ref sz) = m.size_label {
         parts.push(sz.clone());
-    }
-    if m.is_cached {
-        if let Some(ref prov) = m.debrid_provider {
-            parts.push(format!("{prov}+"));
-        } else {
-            parts.push("Anında".to_string());
-        }
-    } else if let Some(s) = m.seeders {
-        parts.push(format!("{s} kaynak"));
     }
     if m.has_tr {
         parts.push("TR".to_string());
     } else if m.is_multi && !m.is_foreign_primary {
         parts.push("Multi".to_string());
+    } else if m.is_foreign_primary {
+        if let Some(first) = m.foreign_langs.first() {
+            parts.push(format!("Farklı dil: {first}"));
+        }
     }
-    let addon = decode_html_entities(m.addon_name.trim());
-    if !addon.is_empty() {
-        parts.push(addon);
+    if parts.is_empty() {
+        let addon = decode_html_entities(m.addon_name.trim());
+        if !addon.is_empty() {
+            return addon;
+        }
     }
     parts.join(" · ")
 }
 
-/// Builds the right-aligned tabular stack `(top_label, bottom_label)` for a monochrome stream row:
-/// - Top: `size_label` (or `RD+` / `Anında` when size is absent)
-/// - Bottom: `{seeders} seed` (or `RD+` / `Anında` when cached with size) + `TR` / `Multi`
-fn format_stream_right_stack(m: &StreamMetadata) -> (String, String) {
+/// Builds the concise availability line parts `(leading_size, speed_tag, trailing_meta)`
+/// for Smart Pick banners (`Önerilen`, `Maks 4K`) so the `6px` semantic dot sits directly
+/// next to `speed_tag_tr()` without duplicating seeder counts.
+fn format_stream_smart_meta_parts(m: &StreamMetadata) -> (Option<String>, Option<String>, String) {
+    let leading_size = m
+        .size_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let speed_tag = m.speed_tag_tr();
+
+    let mut trailing: Vec<String> = Vec::new();
+    if speed_tag.is_none() {
+        if m.is_cached {
+            if let Some(ref prov) = m.debrid_provider {
+                trailing.push(format!("{prov}+"));
+            } else {
+                trailing.push("Anında".to_string());
+            }
+        } else if let Some(s) = m.seeders {
+            trailing.push(format!("{s} kaynak"));
+        }
+    }
+    if m.has_tr {
+        trailing.push("TR".to_string());
+    } else if m.is_multi && !m.is_foreign_primary {
+        trailing.push("Multi".to_string());
+    }
+    let addon = decode_html_entities(m.addon_name.trim());
+    if !addon.is_empty() {
+        trailing.push(addon);
+    }
+
+    (leading_size, speed_tag, trailing.join(" · "))
+}
+
+/// Builds the concise availability line for the single Top-Pick banner
+/// (e.g. `1.1 GB · Jet · 793 seed · TR · Torrentio` or `1.1 GB · 793 kaynak · TR · Torrentio`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn format_stream_avail_summary(m: &StreamMetadata) -> String {
+    let (leading_size, speed_tag, trailing) = format_stream_smart_meta_parts(m);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(sz) = leading_size {
+        parts.push(sz);
+    }
+    if let Some(st) = speed_tag {
+        parts.push(st);
+    }
+    if !trailing.is_empty() {
+        parts.push(trailing);
+    }
+    parts.join(" · ")
+}
+
+/// Builds the right-aligned tabular stack `(top_label, speed_tag, bottom_tail)` for a stream row:
+/// - `top_label`: `size_label` (or `RD+` / `Anında` when size is absent and cached)
+/// - `speed_tag`: `m.speed_tag_tr()` (rendered beside the quiet 6px semantic dot)
+/// - `bottom_tail`: remaining metadata (`TR` / `Multi` / foreign lang, or `RD+` / `{s} seed` when `speed_tag` is `None`)
+fn format_stream_right_stack_parts(m: &StreamMetadata) -> (String, Option<String>, String) {
     let cache_tag = if m.is_cached {
         Some(
             m.debrid_provider
@@ -186,8 +283,9 @@ fn format_stream_right_stack(m: &StreamMetadata) -> (String, String) {
         (None, None) => (String::new(), false),
     };
 
+    let speed_tag = m.speed_tag_tr();
     let mut bottom_parts: Vec<String> = Vec::new();
-    if !used_cache_in_top {
+    if speed_tag.is_none() && !used_cache_in_top {
         if let Some(ct) = cache_tag {
             bottom_parts.push(ct);
         } else if let Some(s) = m.seeders {
@@ -204,7 +302,19 @@ fn format_stream_right_stack(m: &StreamMetadata) -> (String, String) {
         }
     }
 
-    (top, bottom_parts.join(" · "))
+    (top, speed_tag, bottom_parts.join(" · "))
+}
+
+/// Builds the right-aligned tabular stack `(top_label, bottom_label)` for a monochrome stream row.
+#[cfg_attr(not(test), allow(dead_code))]
+fn format_stream_right_stack(m: &StreamMetadata) -> (String, String) {
+    let (top, speed_tag, tail) = format_stream_right_stack_parts(m);
+    let bottom = match (speed_tag, tail.is_empty()) {
+        (Some(st), true) => st,
+        (Some(st), false) => format!("{st} · {tail}"),
+        (None, _) => tail,
+    };
+    (top, bottom)
 }
 
 /// Full-Bleed Apple TV+ x Infuse 8 x Seanime x Fladder Cinema Detail View:
@@ -473,14 +583,23 @@ fn render_detail_hero(
         "Kaynaklar".to_string()
     };
 
-    let best_caption = app
+    let best_caption_parts: Option<(String, Option<(SpeedTier, String)>)> = app
         .stream_rank
         .best
         .as_ref()
-        .map(|b| format!("Akıllı Seçim · {}", b.meta.spec_summary(false)))
+        .map(|b| {
+            let spec = format_hero_smart_pick_spec(&b.meta);
+            let prefix = if spec.is_empty() {
+                "Akıllı Seçim".to_string()
+            } else {
+                format!("Akıllı Seçim · {spec}")
+            };
+            let speed = b.meta.speed_tag_tr().map(|tag| (b.meta.speed_tier, tag));
+            (prefix, speed)
+        })
         .or_else(|| {
             app.streams_loading
-                .then(|| "En iyi kaynaklar taranıyor...".to_string())
+                .then(|| ("En iyi kaynaklar taranıyor...".to_string(), None))
         });
 
     // Clean decoded credits lists (clickable -> Person Filmography Sheet)
@@ -832,13 +951,66 @@ fn render_detail_hero(
                                     cx,
                                 )),
                         )
-                        // 5. Quiet Stream Sub-Caption below CTA (ZERO box)
-                        .when_some(best_caption, |el, caption| {
+                        // 5. Quiet Stream Sub-Caption below CTA (ZERO box / neon pills)
+                        .when_some(best_caption_parts, |el, (prefix, speed_info)| {
                             el.child(
                                 div()
-                                    .text_size(t.s(12.0))
-                                    .text_color(t.text_muted)
-                                    .child(caption),
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(12.0))
+                                            .text_color(t.text_muted)
+                                            .child(prefix),
+                                    )
+                                    .when_some(speed_info, |row, (tier, speed_tag)| {
+                                        let dot = speed_tier_dot_color(tier, t);
+                                        let is_fast = matches!(
+                                            tier,
+                                            SpeedTier::InstantHttp | SpeedTier::Jet
+                                        );
+                                        row.child(
+                                            div()
+                                                .text_size(t.s(12.0))
+                                                .text_color(t.text_muted)
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .when_some(dot, |badge, dot_color| {
+                                                    badge.child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(dot_color)
+                                                            .flex_shrink_0(),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.0))
+                                                        .font_weight(if is_fast {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_fast {
+                                                            t.text_secondary
+                                                        } else {
+                                                            t.text_muted
+                                                        })
+                                                        .child(speed_tag),
+                                                ),
+                                        )
+                                    }),
                             )
                         })
                         // 6. Clean Decoded Clickable Credits Line(s)
@@ -1996,81 +2168,47 @@ fn render_detail_sources_sheet(
                                 ),
                         ),
                 )
-                // 1 Concise `ÖNERİLEN` Top-Pick Banner (ZERO boxed `Skor 91` spotlight cards!)
+                // Concise Smart Pick Banner(s): `ÖNERİLEN` + optional distinct `MAKS 4K`
                 .when_some(app.stream_rank.best.as_ref(), |sheet, best| {
-                    let best_copy = best.clone();
-                    let headline = format_stream_tech_headline(&best.meta);
-                    let avail = format_stream_avail_summary(&best.meta);
+                    let distinct_max_quality = app.stream_rank.max_quality.as_ref().filter(|mq| {
+                        mq.index != best.index
+                            && (mq.meta.resolution == Resolution::Uhd4k
+                                || mq.meta.is_hdr
+                                || mq.meta.is_dv)
+                    });
 
                     sheet.child(
                         div()
                             .mx(t.s(20.0))
                             .mt(t.s(12.0))
-                            .px(t.s(14.0))
-                            .py(t.s(11.0))
-                            .rounded(px(10.0))
-                            .bg(rgba(0xffffff0a))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(t.s(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.5))
-                                    .child(
-                                        div()
-                                            .text_size(t.s(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_muted)
-                                            .child("ÖNERİLEN"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(t.s(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_primary)
-                                            .truncate()
-                                            .child(headline),
-                                    )
-                                    .when(!avail.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .text_size(t.s(11.5))
-                                                .text_color(t.text_secondary)
-                                                .truncate()
-                                                .child(avail),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("detail-sources-best-play")
-                                    .flex_shrink_0()
-                                    .h(t.s(34.0))
-                                    .px(t.s(16.0))
-                                    .rounded(t.pill_radius())
-                                    .bg(t.cta_bg)
-                                    .text_color(t.cta_text)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(t.s(6.0))
-                                    .text_size(t.s(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(cta_hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.play_ranked_stream(best_copy.clone(), true, cx);
-                                    }))
-                                    .child(icon_play_solid(t.s(10.5), t.cta_text))
-                                    .child("Oynat"),
-                            ),
+                            .flex_col()
+                            .gap(t.s(8.0))
+                            .child(render_smart_pick_card(
+                                "detail-sources-best-play",
+                                "ÖNERİLEN",
+                                best,
+                                true,
+                                cta_hover,
+                                t,
+                                cx,
+                            ))
+                            .when_some(distinct_max_quality, |col, mq| {
+                                let mq_kicker = if mq.meta.resolution == Resolution::Uhd4k {
+                                    "MAKS 4K"
+                                } else {
+                                    "MAKS KALİTE"
+                                };
+                                col.child(render_smart_pick_card(
+                                    "detail-sources-max4k-play",
+                                    mq_kicker,
+                                    mq,
+                                    false,
+                                    cta_hover,
+                                    t,
+                                    cx,
+                                ))
+                            }),
                     )
                 })
                 // 1-Line Filter Bar: Borderless `Tümü | 4K | 1080p` Tabs + `Filtre` Popover
@@ -2373,7 +2511,207 @@ fn render_detail_sources_sheet(
         .into_any_element()
 }
 
-/// Monochrome hairline-divided stream row (ZERO card boxes, ZERO green/amber score dots!).
+/// Renders a clean monochrome smart-pick card (`ÖNERİLEN` / `MAKS 4K`) inside the Slide-Over
+/// `Kaynaklar` sheet with `speed_tag_tr()` and a quiet `6px` semantic dot (ZERO neon pills).
+fn render_smart_pick_card(
+    button_id: &'static str,
+    kicker: &'static str,
+    ranked: &RankedStream,
+    primary: bool,
+    cta_hover: gpui::Rgba,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let stream_copy = ranked.clone();
+    let headline = format_stream_tech_headline(&ranked.meta);
+    let (leading_size, speed_tag, trailing) = format_stream_smart_meta_parts(&ranked.meta);
+    let dot_color = speed_tier_dot_color(ranked.meta.speed_tier, t);
+    let is_fast = matches!(
+        ranked.meta.speed_tier,
+        SpeedTier::InstantHttp | SpeedTier::Jet
+    );
+    let has_meta = leading_size.is_some() || speed_tag.is_some() || !trailing.is_empty();
+    let has_leading = leading_size.is_some();
+    let has_speed = speed_tag.is_some();
+
+    div()
+        .px(t.s(14.0))
+        .py(t.s(10.5))
+        .rounded(px(10.0))
+        .bg(if primary {
+            rgba(0xffffff0a)
+        } else {
+            rgba(0xffffff05)
+        })
+        .when(!primary, |card| {
+            card.border_1().border_color(t.border_hairline)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(t.s(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(
+                    div()
+                        .text_size(t.s(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(kicker),
+                )
+                .child(
+                    div()
+                        .text_size(t.s(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .truncate()
+                        .child(headline),
+                )
+                .when(has_meta, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .when_some(leading_size, |row, sz| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_secondary)
+                                        .child(sz),
+                                )
+                            })
+                            .when(has_leading && has_speed, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_muted)
+                                        .child("·"),
+                                )
+                            })
+                            .when_some(speed_tag, |row, tag| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .when_some(dot_color, |badge, dot| {
+                                            badge.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(dot)
+                                                    .flex_shrink_0(),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .font_weight(if is_fast {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_fast {
+                                                    t.text_primary
+                                                } else {
+                                                    t.text_secondary
+                                                })
+                                                .child(tag),
+                                        ),
+                                )
+                            })
+                            .when((has_leading || has_speed) && !trailing.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_muted)
+                                        .child("·"),
+                                )
+                            })
+                            .when(!trailing.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_secondary)
+                                        .truncate()
+                                        .child(trailing),
+                                )
+                            }),
+                    )
+                }),
+        )
+        .child(if primary {
+            div()
+                .id(button_id)
+                .flex_shrink_0()
+                .h(t.s(34.0))
+                .px(t.s(16.0))
+                .rounded(t.pill_radius())
+                .bg(t.cta_bg)
+                .text_color(t.cta_text)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(t.s(6.0))
+                .text_size(t.s(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(move |s| s.bg(cta_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.play_ranked_stream(stream_copy.clone(), true, cx);
+                }))
+                .child(icon_play_solid(t.s(10.5), t.cta_text))
+                .child("Oynat")
+                .into_any_element()
+        } else {
+            div()
+                .id(button_id)
+                .flex_shrink_0()
+                .h(t.s(32.0))
+                .px(t.s(14.0))
+                .rounded(t.pill_radius())
+                .bg(rgba(0xffffff12))
+                .border_1()
+                .border_color(rgba(0xffffff22))
+                .text_color(t.text_primary)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(t.s(6.0))
+                .text_size(t.s(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff20)).border_color(rgba(0xffffff38)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.play_ranked_stream(stream_copy.clone(), false, cx);
+                }))
+                .child(icon_play_solid(t.s(10.0), t.text_primary))
+                .child("Oynat")
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+/// Monochrome hairline-divided stream row with quiet `6px` `SpeedTier` dot (ZERO boxes / neon pills).
 fn render_stream_row(
     idx: usize,
     ranked: &RankedStream,
@@ -2397,7 +2735,10 @@ fn render_stream_row(
         format!("{addon} · {release_title}")
     };
 
-    let (right_top, right_bottom) = format_stream_right_stack(m);
+    let (right_top, right_speed_tag, right_tail) = format_stream_right_stack_parts(m);
+    let dot_color = speed_tier_dot_color(m.speed_tier, t);
+    let is_fast = matches!(m.speed_tier, SpeedTier::InstantHttp | SpeedTier::Jet);
+    let has_right_bottom = right_speed_tag.is_some() || !right_tail.is_empty();
     let stream_copy = ranked.clone();
 
     div()
@@ -2444,8 +2785,8 @@ fn render_stream_row(
                     )
                 }),
         )
-        // Right: Monochrome tabular size + seeders / language stack
-        .when(!right_top.is_empty() || !right_bottom.is_empty(), |row| {
+        // Right: Monochrome tabular size + quiet `6px` SpeedTier dot & speed/language stack
+        .when(!right_top.is_empty() || has_right_bottom, |row| {
             row.child(
                 div()
                     .flex_shrink_0()
@@ -2462,12 +2803,57 @@ fn render_stream_row(
                                 .child(right_top),
                         )
                     })
-                    .when(!right_bottom.is_empty(), |col| {
+                    .when(has_right_bottom, |col| {
+                        let has_speed = right_speed_tag.is_some();
                         col.child(
                             div()
-                                .text_size(t.s(11.0))
-                                .text_color(t.text_muted)
-                                .child(right_bottom),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .when_some(right_speed_tag, |sub, tag| {
+                                    sub.when_some(dot_color, |b, dot| {
+                                        b.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(dot)
+                                                .flex_shrink_0(),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .font_weight(if is_fast {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_fast {
+                                                t.text_secondary
+                                            } else {
+                                                t.text_muted
+                                            })
+                                            .child(tag),
+                                    )
+                                })
+                                .when(has_speed && !right_tail.is_empty(), |sub| {
+                                    sub.child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .text_color(t.text_muted)
+                                            .child("·"),
+                                    )
+                                })
+                                .when(!right_tail.is_empty(), |sub| {
+                                    sub.child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .text_color(t.text_muted)
+                                            .child(right_tail),
+                                    )
+                                }),
                         )
                     }),
             )
@@ -2781,11 +3167,12 @@ fn render_detail_similar_section(
 mod tests {
     use super::{
         clean_synopsis_display, compute_episode_grid_metrics, episode_watch_state,
-        format_stream_avail_summary, format_stream_right_stack, format_stream_tech_headline,
-        EpisodeWatchState,
+        format_hero_smart_pick_spec, format_stream_avail_summary, format_stream_right_stack,
+        format_stream_right_stack_parts, format_stream_smart_meta_parts,
+        format_stream_tech_headline, speed_tier_dot_color, EpisodeWatchState,
     };
     use crate::core::config::{ThemeId, UiScale};
-    use crate::core::stream_ranker::{Resolution, SourceType, StreamMetadata};
+    use crate::core::stream_ranker::{Resolution, SourceType, SpeedTier, StreamMetadata};
     use crate::core::translate::decode_html_entities;
     use crate::ui::theme::ThemeTokens;
 
@@ -2868,5 +3255,58 @@ mod tests {
     #[test]
     fn cached_credits_entities_decode_cleanly() {
         assert_eq!(decode_html_entities("Jun&apos;ya Enoki"), "Jun'ya Enoki");
+    }
+
+    #[test]
+    fn speed_tier_surfaces_cleanly_without_duplicate_seeders() {
+        let t = ThemeTokens::from_config(ThemeId::Fusion, UiScale::Standard);
+        assert_eq!(speed_tier_dot_color(SpeedTier::InstantHttp, &t), Some(t.status_ok));
+        assert_eq!(speed_tier_dot_color(SpeedTier::Jet, &t), Some(t.status_ok));
+        assert!(speed_tier_dot_color(SpeedTier::Fast, &t).is_some());
+        assert!(speed_tier_dot_color(SpeedTier::Moderate, &t).is_some());
+        assert_eq!(speed_tier_dot_color(SpeedTier::Slow, &t), Some(t.status_warn));
+        assert_eq!(speed_tier_dot_color(SpeedTier::Unknown, &t), None);
+
+        let jet_meta = StreamMetadata {
+            addon_name: "Torrentio".to_string(),
+            resolution: Resolution::Fhd1080,
+            source: SourceType::WebDl,
+            size_label: Some("1.5 GB".to_string()),
+            seeders: Some(793),
+            has_tr: true,
+            speed_tier: SpeedTier::Jet,
+            ..Default::default()
+        };
+        assert_eq!(format_hero_smart_pick_spec(&jet_meta), "1080p · WEB-DL · 1.5 GB · TR");
+        assert_eq!(
+            format_stream_avail_summary(&jet_meta),
+            "1.5 GB · Jet · 793 seed · TR · Torrentio"
+        );
+        let (sz, spd, tail) = format_stream_smart_meta_parts(&jet_meta);
+        assert_eq!(sz.as_deref(), Some("1.5 GB"));
+        assert_eq!(spd.as_deref(), Some("Jet · 793 seed"));
+        assert_eq!(tail, "TR · Torrentio");
+
+        let (r_top, r_spd, r_tail) = format_stream_right_stack_parts(&jet_meta);
+        assert_eq!(r_top, "1.5 GB");
+        assert_eq!(r_spd.as_deref(), Some("Jet · 793 seed"));
+        assert_eq!(r_tail, "TR");
+
+        let http_meta = StreamMetadata {
+            addon_name: "WebStreamr".to_string(),
+            resolution: Resolution::Fhd1080,
+            source: SourceType::WebDl,
+            speed_tier: SpeedTier::InstantHttp,
+            ..Default::default()
+        };
+        assert_eq!(format_hero_smart_pick_spec(&http_meta), "1080p · WEB-DL");
+        assert_eq!(
+            format_stream_avail_summary(&http_meta),
+            "Anında HTTP · WebStreamr"
+        );
+        let (h_top, h_spd, h_tail) = format_stream_right_stack_parts(&http_meta);
+        assert_eq!(h_top, "");
+        assert_eq!(h_spd.as_deref(), Some("Anında HTTP"));
+        assert_eq!(h_tail, "");
     }
 }

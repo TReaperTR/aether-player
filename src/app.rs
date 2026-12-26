@@ -16,8 +16,9 @@ use gpui::{
 };
 
 use crate::api::discover::{
-    fetch_imdb_advanced_discover, fetch_personalized_recommendations, search_smart_with_concepts,
-    AdvancedDiscoverQuery, DiscoverTheme,
+    fetch_concept_discover_for_query, fetch_imdb_advanced_discover,
+    fetch_personalized_recommendations, resolve_concept_keywords, AdvancedDiscoverQuery,
+    DiscoverTheme,
 };
 use crate::api::person::{
     fetch_person_filmography, get_cached_person_filmography, PersonCredit, PersonProfile,
@@ -28,11 +29,13 @@ use crate::api::reviews::{
     REVIEWS_DEFAULT_LIMIT,
 };
 use crate::api::stremio::{
-    extract_imdb_id, filter_and_sort_metas, metahub_background_url, metahub_poster_url,
-    pick_random_recommendation, reset_addon_circuit_breaker, session_file_path, AddonHealthResult,
-    AddonStreamFetchReport, CastMember, CatalogCache, DiscoverFilter, DiscoverSort,
-    DiscoverYearRange, EpisodeInfo, HomeCatalogBundle, LinkPollStatus, MetaDetail, MetaSummary,
-    RawAddonStream, StremioClient, StremioLinkCode, StremioSession, CINEMETA_PAGE_SIZE,
+    cached_stage1_search, extract_imdb_id, fetch_imdb_suggestions, filter_and_sort_metas,
+    metahub_background_url, metahub_poster_url, pick_random_recommendation,
+    reset_addon_circuit_breaker, search_cinemeta_fast, search_stage2_addons, session_file_path,
+    store_stage1_search, AddonHealthResult, AddonStreamFetchReport, CastMember, CatalogCache,
+    DiscoverFilter, DiscoverSort, DiscoverYearRange, EpisodeInfo, HomeCatalogBundle,
+    ImdbSuggestionResult, LinkPollStatus, MetaDetail, MetaSummary, RawAddonStream,
+    SearchPersonHit, StremioClient, StremioLinkCode, StremioSession, CINEMETA_PAGE_SIZE,
 };
 use crate::api::trailer::{best_trailer_watch_url, resolve_trailer_stream, ResolvedTrailer};
 use crate::core::ai_subtitles::{
@@ -71,7 +74,9 @@ use crate::core::translate::{
     normalize_text_preserving_paragraphs, prewarm_turkish_batch, translate_batch_to_turkish,
 };
 use crate::core::updater::{check_latest_github_release, UpdateCheckOutcome};
-use crate::player::mpv_ffi::{build_screenshot_path, chapter_at_time, ScreenshotMode};
+use crate::player::mpv_ffi::{
+    build_screenshot_path, chapter_at_time, ScreenshotMode, FAILOVER_MAX_CANDIDATES,
+};
 use crate::player::{
     discover_libmpv_path, normalize_render_size, resolve_magnet_info_hash,
     shutdown_managed_streaming_server, MpvChapter, MpvController, MpvState, MpvTrack,
@@ -200,13 +205,202 @@ const GITHUB_RELEASE_URL_PREFIX: &str = "https://github.com/TReaperTR/aether-pla
 /// TTL for silently prefetched next-episode stream results (protects signed Debrid URLs).
 const NEXT_EPISODE_PREFETCH_TTL: Duration = Duration::from_secs(15 * 60);
 
+/// TTL for the in-memory Detail/Episode stream cache (5 minutes).
+const STREAM_RAM_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Hard entry ceiling for the in-memory Detail/Episode stream cache (oldest entry evicted).
+const STREAM_RAM_CACHE_MAX_ENTRIES: usize = 40;
+
 /// Rail ID routed directly to `AetherApp::taste_rail_scroll`.
 pub const TASTE_RAIL_ID: &str = "row-taste-recs";
 
 struct PreloadedStartupData {
+    config: Option<AppConfig>,
     session: StremioSession,
     library: LibraryStore,
     catalog_cache: CatalogCache,
+    demo_showcase: bool,
+}
+
+impl PreloadedStartupData {
+    /// Builds a guaranteed zero-PII guest startup snapshot for `--demo-showcase`:
+    /// guest session (no auth/email/username), empty library & collections, public
+    /// catalog cache only, and default `AppConfig` (zero API keys, `Fusion` theme).
+    pub(crate) fn demo_showcase() -> Self {
+        Self {
+            config: Some(AppConfig::default()),
+            session: StremioSession::guest(),
+            library: LibraryStore {
+                version: 1,
+                entries: HashMap::new(),
+                collections: Vec::new(),
+            },
+            catalog_cache: CatalogCache::load(),
+            demo_showcase: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StreamCacheKey {
+    pub media_type: String,
+    pub video_id: String,
+    pub has_debrid: bool,
+    pub stream_profile: StreamProfile,
+    pub preferred_lang: PreferredLang,
+}
+
+pub(crate) struct CachedStreamEntry {
+    pub fetched_at: Instant,
+    pub report: AddonStreamFetchReport,
+    pub rank: StreamRankResult,
+}
+
+pub(crate) fn stream_ram_cache_get(
+    cache: &mut HashMap<StreamCacheKey, CachedStreamEntry>,
+    key: &StreamCacheKey,
+    now: Instant,
+) -> Option<(AddonStreamFetchReport, StreamRankResult)> {
+    let expired = cache
+        .get(key)
+        .map(|entry| now.saturating_duration_since(entry.fetched_at) >= STREAM_RAM_CACHE_TTL)
+        .unwrap_or(false);
+    if expired {
+        cache.remove(key);
+        return None;
+    }
+    cache
+        .get(key)
+        .map(|entry| (entry.report.clone(), entry.rank.clone()))
+}
+
+pub(crate) fn stream_ram_cache_insert(
+    cache: &mut HashMap<StreamCacheKey, CachedStreamEntry>,
+    key: StreamCacheKey,
+    report: AddonStreamFetchReport,
+    rank: StreamRankResult,
+    now: Instant,
+) {
+    cache.insert(
+        key,
+        CachedStreamEntry {
+            fetched_at: now,
+            report,
+            rank,
+        },
+    );
+    while cache.len() > STREAM_RAM_CACHE_MAX_ENTRIES {
+        let oldest_key = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(k, _)| k.clone());
+        if let Some(old_k) = oldest_key {
+            cache.remove(&old_k);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Computes a T=0 speculative `(season, selected_episode, video_id)` before `MetaDetail` returns.
+pub(crate) fn compute_speculative_video_id(
+    media_type: &str,
+    id: &str,
+    target_episode: Option<&(u32, u32, String)>,
+    library: &LibraryStore,
+) -> (u32, Option<(u32, u32)>, String) {
+    if let Some((s, e, ep_id)) = target_episode {
+        let vid = if ep_id.trim().is_empty() {
+            format!("{id}:{s}:{e}")
+        } else {
+            ep_id.clone()
+        };
+        return (*s, Some((*s, *e)), vid);
+    }
+    if media_type.eq_ignore_ascii_case("series") {
+        if let Some(saved) = library.get(id) {
+            if let (Some(s), Some(e)) = (saved.last_season, saved.last_episode_num) {
+                if s > 0 && e > 0 {
+                    return (s, Some((s, e)), format!("{id}:{s}:{e}"));
+                }
+            }
+        }
+        return (1, Some((1, 1)), format!("{id}:1:1"));
+    }
+    (1, None, id.to_string())
+}
+
+/// Deletes the previous word from an editable string (Ctrl+Backspace semantics):
+/// trims trailing whitespace first, then pops non-whitespace characters until whitespace.
+pub(crate) fn delete_prev_word(s: &mut String) {
+    while s.chars().last().is_some_and(|c| c.is_whitespace()) {
+        s.pop();
+    }
+    while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        s.pop();
+    }
+}
+
+/// Deduplicates and merges two search result lists by canonical ID, keeping primary order
+/// while enriching missing metadata (poster, backdrop, IMDb rating, release year, synopsis)
+/// from matching entries in `secondary`.
+pub(crate) fn merge_search_items_dedup(
+    primary: &[MetaSummary],
+    secondary: &[MetaSummary],
+) -> Vec<MetaSummary> {
+    let mut out: Vec<MetaSummary> = Vec::with_capacity(primary.len() + secondary.len());
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for item in primary.iter().chain(secondary.iter()) {
+        let key = item.id.to_ascii_lowercase();
+        if let Some(&idx) = index_by_id.get(&key) {
+            let dst = &mut out[idx];
+            if dst.poster.is_none() && item.poster.is_some() {
+                dst.poster = item.poster.clone();
+            }
+            if dst.background.is_none() && item.background.is_some() {
+                dst.background = item.background.clone();
+            }
+            if dst.logo.is_none() && item.logo.is_some() {
+                dst.logo = item.logo.clone();
+            }
+            if dst.description.is_none() && item.description.is_some() {
+                dst.description = item.description.clone();
+            }
+            if dst.release_info.is_none() && item.release_info.is_some() {
+                dst.release_info = item.release_info.clone();
+            }
+            if dst.imdb_rating.is_none() && item.imdb_rating.is_some() {
+                dst.imdb_rating = item.imdb_rating.clone();
+            }
+            if dst.genres.is_empty() && !item.genres.is_empty() {
+                dst.genres = item.genres.clone();
+            }
+            if dst.runtime.is_none() && item.runtime.is_some() {
+                dst.runtime = item.runtime.clone();
+            }
+        } else {
+            let idx = out.len();
+            index_by_id.insert(key, idx);
+            out.push(item.clone());
+        }
+    }
+
+    out
+}
+
+fn fold_search_text(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            'İ' | 'I' | 'ı' => 'i',
+            'Ş' | 'ş' => 's',
+            'Ğ' | 'ğ' => 'g',
+            'Ü' | 'ü' => 'u',
+            'Ö' | 'ö' => 'o',
+            'Ç' | 'ç' => 'c',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -882,7 +1076,11 @@ pub struct AetherApp {
     pub history: Vec<Route>,
     pub forward_history: Vec<Route>,
     pub active_input: ActiveInput,
+    pub input_select_all: bool,
     pub open_dropdown: OpenDropdown,
+    pub demo_showcase: bool,
+    showcase_cinema_overlay: Option<DemoPlayerMode>,
+    showcase_trailer_seek_sec: f64,
 
     // Responsive Full-Viewport Tracking (1440px / 1920px / 2560px)
     pub viewport_width_px: f32,
@@ -1056,11 +1254,15 @@ pub struct AetherApp {
 
     pub search_query: String,
     pub search_results: Vec<MetaSummary>,
+    pub search_people: Vec<SearchPersonHit>,
     pub search_concept_label: Option<String>,
     pub search_concept_theme: Option<DiscoverTheme>,
     search_last_auto_type: Option<String>,
     pub search_loading: bool,
-    search_gen: u64,
+    pub search_stage2_loading: bool,
+    pub search_selected_idx: Option<usize>,
+    search_gen_atomic: Arc<AtomicU64>,
+    search_task: Option<gpui::Task<()>>,
     pub search_type_filter: Option<String>,
     pub search_min_imdb: Option<f32>,
     pub search_sort: DiscoverSort,
@@ -1084,6 +1286,9 @@ pub struct AetherApp {
     pub streams_loading: bool,
     stream_gen: u64,
     pub stream_filter: StreamFilterOptions,
+    stream_ram_cache: HashMap<StreamCacheKey, CachedStreamEntry>,
+    active_failover_streams: Vec<RankedStream>,
+    last_failover_osd_idx: Option<usize>,
 
     // Full-Window Cinema Player, Companion Studio, X-Ray & Skip Intro
     pub pre_player_route: Route,
@@ -1234,16 +1439,29 @@ impl AetherApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let PreloadedStartupData {
+            config: preloaded_config,
             session,
             mut library,
             catalog_cache,
+            demo_showcase,
         } = preloaded.unwrap_or_else(|| PreloadedStartupData {
+            config: None,
             session: StremioSession::load(),
             library: LibraryStore::load(),
             catalog_cache: CatalogCache::load(),
+            demo_showcase: false,
         });
+        let config = if demo_showcase {
+            preloaded_config.unwrap_or(config)
+        } else {
+            config
+        };
         let backfilled_meta_count = library.backfill_metadata_from_catalog_cache(&catalog_cache);
-        let initial_calendar_schedule = load_cached_calendar_schedule(&library);
+        let initial_calendar_schedule = if demo_showcase {
+            None
+        } else {
+            load_cached_calendar_schedule(&library)
+        };
         let initial_watch_stats = compute_watch_stats(&library);
         let cached_home = catalog_cache.home_bundle.unwrap_or_default();
         let has_cached_home = !cached_home.trending_movies.is_empty()
@@ -1314,7 +1532,11 @@ impl AetherApp {
             history: Vec::new(),
             forward_history: Vec::new(),
             active_input: ActiveInput::None,
+            input_select_all: false,
             open_dropdown: OpenDropdown::None,
+            demo_showcase,
+            showcase_cinema_overlay: None,
+            showcase_trailer_seek_sec: 0.0,
             viewport_width_px,
             viewport_height_px,
             window_active,
@@ -1453,11 +1675,15 @@ impl AetherApp {
             discover_random_seed: Utc::now().timestamp_millis() as u64,
             search_query: String::new(),
             search_results: Vec::new(),
+            search_people: Vec::new(),
             search_concept_label: None,
             search_concept_theme: None,
             search_last_auto_type: None,
             search_loading: false,
-            search_gen: 0,
+            search_stage2_loading: false,
+            search_selected_idx: None,
+            search_gen_atomic: Arc::new(AtomicU64::new(0)),
+            search_task: None,
             search_type_filter: None,
             search_min_imdb: None,
             search_sort: DiscoverSort::Recommended,
@@ -1478,6 +1704,9 @@ impl AetherApp {
             streams_loading: false,
             stream_gen: 0,
             stream_filter: StreamFilterOptions::default(),
+            stream_ram_cache: HashMap::new(),
+            active_failover_streams: Vec::new(),
+            last_failover_osd_idx: None,
             pre_player_route: Route::Home,
             active_video_frame: None,
             last_synced_render_size: (0, 0),
@@ -1659,6 +1888,12 @@ impl AetherApp {
         } else {
             self.active_video_frame.is_some()
         }
+    }
+
+    /// Returns `true` only when a stream/media item is actively loaded or playing
+    /// (false when `libmpv` is merely pre-warmed in the background or stopped/idle).
+    pub fn has_active_playback_session(&self) -> bool {
+        self.mpv_state.active_url.is_some() || self.has_active_player_video()
     }
 
     pub fn theme(&self) -> ThemeTokens {
@@ -2026,6 +2261,9 @@ impl AetherApp {
     /// Coalesced non-blocking atomic disk write for `library.json` (marks O(1) caches dirty).
     fn persist_library_async(&mut self) {
         self.mark_library_dirty();
+        if self.demo_showcase {
+            return;
+        }
         let gen = self.library_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let snapshot = self.library.clone();
         let gen_arc = self.library_save_gen.clone();
@@ -2042,6 +2280,9 @@ impl AetherApp {
 
     /// Coalesced non-blocking atomic disk write for `config.json`.
     fn persist_config_async(&self) {
+        if self.demo_showcase {
+            return;
+        }
         let gen = self.config_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let snapshot = self.config.clone();
         let gen_arc = self.config_save_gen.clone();
@@ -2058,6 +2299,9 @@ impl AetherApp {
 
     /// Coalesced non-blocking atomic disk write for `session.json`.
     fn persist_session_async(&self) {
+        if self.demo_showcase {
+            return;
+        }
         let gen = self.session_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let snapshot = self.session.clone();
         let gen_arc = self.session_save_gen.clone();
@@ -4118,9 +4362,35 @@ impl AetherApp {
             }
         }
 
+        // Sync active failover stream metadata + calm GPUI OSD when failover rolls over
+        if self.mpv_state.failover.active {
+            let idx = self.mpv_state.failover.current_index;
+            let total = self.mpv_state.failover.total_candidates.max(1);
+            let entered_switch = (!was_failover.switching && self.mpv_state.failover.switching)
+                || (was_failover.current_index != idx && idx > 0);
+            if entered_switch {
+                if let Some(cand) = self.active_failover_streams.get(idx).cloned() {
+                    self.now_playing_stream = Some(cand);
+                }
+                if self.last_failover_osd_idx != Some(idx) {
+                    self.last_failover_osd_idx = Some(idx);
+                    self.show_player_osd(
+                        format!("Daha hızlı kaynağa geçiliyor ({}/{})...", idx + 1, total),
+                        cx,
+                    );
+                }
+            }
+        } else if was_failover.active {
+            let idx = self.mpv_state.failover.current_index;
+            if let Some(cand) = self.active_failover_streams.get(idx).cloned() {
+                self.now_playing_stream = Some(cand);
+            }
+        }
+
         // Track playback progress into LibraryStore every 10s (and push to Stremio Cloud if authenticated)
         let reached_new_eof = !was_eof && self.mpv_state.eof_reached;
-        if !self.playing_trailer
+        if !self.demo_showcase
+            && !self.playing_trailer
             && self.mpv_state.duration > 30.0
             && (self.mpv_state.time_pos > 2.0 || reached_new_eof)
             && (reached_new_eof || self.last_progress_save.elapsed() >= Duration::from_secs(10))
@@ -4195,7 +4465,7 @@ impl AetherApp {
                     });
                 })
                 .detach();
-            } else if self.mpv_state.window_open {
+            } else if self.has_active_playback_session() {
                 self.xray_open = true;
             }
         } else if was_paused && !self.mpv_state.paused {
@@ -4435,7 +4705,16 @@ impl AetherApp {
         self.detail_sources_scroll.reset();
     }
 
-    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+    fn clear_top_search_focus(&mut self) {
+        if self.active_input == ActiveInput::TopSearch {
+            self.active_input = ActiveInput::None;
+            self.input_select_all = false;
+        }
+    }
+
+    /// Clears every `.occlude()` overlay and arms Search Hub typing cleanly whenever entering
+    /// or returning to `Route::Search`.
+    fn prepare_enter_search_route(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.open_dropdown = OpenDropdown::None;
         self.reset_detail_sources_state();
         self.creating_collection = false;
@@ -4446,6 +4725,33 @@ impl AetherApp {
         self.preview_summary = None;
         self.preview_loading = false;
         self.preview_is_random = false;
+        self.person_drawer_open = false;
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.active_input = ActiveInput::TopSearch;
+        self.input_select_all = false;
+        if let Some(w) = window {
+            w.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        if matches!(route, Route::Search) {
+            self.prepare_enter_search_route(None, cx);
+        } else {
+            self.open_dropdown = OpenDropdown::None;
+            self.reset_detail_sources_state();
+            self.creating_collection = false;
+            self.close_hover_stage(cx);
+            self.stop_preview_trailer(None, cx);
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.preview_meta = None;
+            self.preview_summary = None;
+            self.preview_loading = false;
+            self.preview_is_random = false;
+            self.clear_top_search_focus();
+        }
         if self.route != route {
             self.disarm_hover_for_route();
             self.forward_history.clear();
@@ -4498,17 +4804,20 @@ impl AetherApp {
                 )
             {
                 self.active_input = ActiveInput::None;
+                self.input_select_all = false;
             }
             if self.open_dropdown == OpenDropdown::LibraryCollection {
                 self.creating_collection = false;
                 if self.active_input == ActiveInput::NewCollection {
                     self.active_input = ActiveInput::None;
+                    self.input_select_all = false;
                 }
             }
             if self.open_dropdown == OpenDropdown::DiscoverTheme
                 && self.active_input == ActiveInput::DiscoverTopic
             {
                 self.active_input = ActiveInput::None;
+                self.input_select_all = false;
             }
             self.open_dropdown = OpenDropdown::None;
             cx.notify();
@@ -4518,6 +4827,7 @@ impl AetherApp {
     pub fn open_stremio_email_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_dropdown = OpenDropdown::StremioEmailModal;
         self.active_input = ActiveInput::LoginEmail;
+        self.input_select_all = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -4790,6 +5100,7 @@ impl AetherApp {
         self.close_hover_stage(cx);
         self.open_dropdown = OpenDropdown::None;
         self.reset_detail_sources_state();
+        self.clear_top_search_focus();
         if !matches!(self.route, Route::Detail { .. } | Route::Player) {
             push_route_history(
                 &mut self.history,
@@ -4862,6 +5173,12 @@ impl AetherApp {
 
     fn apply_history_target_route(&mut self, target: Route, cx: &mut Context<Self>) {
         self.route = target.clone();
+        if matches!(target, Route::Search) {
+            self.prepare_enter_search_route(None, cx);
+            cx.notify();
+            return;
+        }
+        self.clear_top_search_focus();
         match target {
             Route::Detail { media_type, id } => {
                 let already_loaded = self
@@ -4904,7 +5221,7 @@ impl AetherApp {
     // ========================================================================
 
     pub fn refresh_calendar_schedule(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
-        if self.calendar_loading && !force_refresh {
+        if self.demo_showcase || (self.calendar_loading && !force_refresh) {
             return;
         }
         self.calendar_gen = self.calendar_gen.wrapping_add(1);
@@ -6059,13 +6376,11 @@ impl AetherApp {
     }
 
     // ========================================================================
-    // DEDICATED SEARCH HUB (`Route::Search`) & MULTI-SOURCE DEBOUNCED SEARCH
+    // DEDICATED SEARCH HUB (`Route::Search`) & 3-STAGE <150MS SEARCH ENGINE
     // ========================================================================
 
     pub fn open_search_route(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.reset_detail_sources_state();
-        self.close_hover_stage(cx);
-        self.stop_preview_trailer(None, cx);
+        self.prepare_enter_search_route(window, cx);
         if !matches!(self.route, Route::Search) {
             self.disarm_hover_for_route();
             push_route_history(
@@ -6074,17 +6389,14 @@ impl AetherApp {
                 self.route.clone(),
             );
             self.route = Route::Search;
-        }
-        self.active_input = ActiveInput::TopSearch;
-        if let Some(w) = window {
-            w.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
 
     pub fn run_quick_search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.reset_detail_sources_state();
+        self.prepare_enter_search_route(None, cx);
         self.search_query = query;
+        self.search_selected_idx = None;
         if !matches!(self.route, Route::Search) {
             self.disarm_hover_for_route();
             push_route_history(
@@ -6094,11 +6406,11 @@ impl AetherApp {
             );
             self.route = Route::Search;
         }
-        self.trigger_search(cx);
+        self.trigger_search_immediate(cx);
     }
 
-    pub fn remove_recent_search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.config.remove_recent_search(&query);
+    pub fn remove_recent_search(&mut self, query: impl AsRef<str>, cx: &mut Context<Self>) {
+        self.config.remove_recent_search(query.as_ref());
         self.persist_config_async();
         cx.notify();
     }
@@ -6109,14 +6421,116 @@ impl AetherApp {
         cx.notify();
     }
 
+    /// Collects `0ms` synchronous Stage-0 matches from local `LibraryStore` + in-memory
+    /// Home/Discover catalogs so typing never flashes a blank skeleton screen.
+    fn collect_stage0_instant_matches(&self, query: &str) -> Vec<MetaSummary> {
+        let needle = fold_search_text(query.trim());
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<MetaSummary> = Vec::with_capacity(16);
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for entry in self.library.search_local(query, 10) {
+            let key = entry.id.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(MetaSummary {
+                    id: entry.id.clone(),
+                    media_type: entry.media_type.clone(),
+                    name: entry.title.clone(),
+                    poster: entry.poster.clone(),
+                    background: entry.background.clone(),
+                    logo: None,
+                    description: None,
+                    release_info: entry.year.clone(),
+                    imdb_rating: entry.imdb_rating.clone(),
+                    genres: entry.genres.clone(),
+                    runtime: entry.runtime_min.map(|m| format!("{m} min")),
+                });
+            }
+            if out.len() >= 16 {
+                return out;
+            }
+        }
+
+        let mut try_push = |item: &MetaSummary| -> bool {
+            if out.len() >= 16 {
+                return true;
+            }
+            let name_match = fold_search_text(&item.name).contains(&needle);
+            let id_match = item.id.eq_ignore_ascii_case(query.trim());
+            if name_match || id_match {
+                let key = item.id.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(item.clone());
+                }
+            }
+            out.len() >= 16
+        };
+
+        for slide in &self.home_bundle.hero_slides {
+            if try_push(&slide.to_summary()) {
+                return out;
+            }
+        }
+        if let Some(ref hero) = self.home_bundle.hero {
+            if try_push(&hero.to_summary()) {
+                return out;
+            }
+        }
+        let ram_iter = self
+            .home_bundle
+            .trending_movies
+            .iter()
+            .chain(self.home_bundle.popular_series.iter())
+            .chain(self.home_bundle.top_rated_movies.iter())
+            .chain(self.home_bundle.top_rated_series.iter())
+            .chain(self.home_bundle.new_releases_movies.iter())
+            .chain(self.home_bundle.new_releases_series.iter())
+            .chain(self.home_bundle.scifi_thriller.iter())
+            .chain(self.home_bundle.action_adventure.iter())
+            .chain(self.home_bundle.crime_drama.iter())
+            .chain(self.home_bundle.animation_picks.iter())
+            .chain(self.discover_items.iter())
+            .chain(self.home_genre_items.iter());
+        for item in ram_iter {
+            if try_push(item) {
+                break;
+            }
+        }
+
+        out
+    }
+
+    /// Standard keystroke-driven progressive search (`120ms` debounce with strict cancellation).
     pub fn trigger_search(&mut self, cx: &mut Context<Self>) {
+        self.start_progressive_search(120, cx);
+    }
+
+    /// Immediate `0ms` debounce search for `Enter`, `Ara` submit button, and Recent Searches.
+    pub fn trigger_search_immediate(&mut self, cx: &mut Context<Self>) {
+        self.start_progressive_search(0, cx);
+    }
+
+    fn start_progressive_search(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
+        enum SearchStageEvent {
+            ImdbSuggestions(ImdbSuggestionResult),
+            CinemetaFast(Vec<MetaSummary>),
+            Stage1Done,
+            Stage2Concept(Option<(crate::api::discover::ConceptMatch, Vec<MetaSummary>)>),
+            Stage2Addons(Vec<MetaSummary>),
+        }
+
         let q = self.search_query.trim().to_string();
-        self.search_gen = self.search_gen.wrapping_add(1);
-        let gen = self.search_gen;
+        let gen = self.search_gen_atomic.fetch_add(1, Ordering::SeqCst) + 1;
+        // Drop any prior GPUI search task immediately (strict monotonic cancellation)
+        self.search_task = None;
+        self.search_selected_idx = None;
         self.search_scroll.reset();
 
         if q.is_empty() {
             self.search_results.clear();
+            self.search_people.clear();
             self.search_concept_label = None;
             self.search_concept_theme = None;
             if self.search_last_auto_type.is_some()
@@ -6127,11 +6541,11 @@ impl AetherApp {
             self.search_last_auto_type = None;
             self.search_data_version = self.search_data_version.wrapping_add(1);
             self.search_loading = false;
+            self.search_stage2_loading = false;
             cx.notify();
             return;
         }
 
-        self.search_loading = true;
         if !matches!(self.route, Route::Search) {
             self.disarm_hover_for_route();
             push_route_history(
@@ -6141,66 +6555,288 @@ impl AetherApp {
             );
             self.route = Route::Search;
         }
+        self.active_input = ActiveInput::TopSearch;
+
+        // Stage 0 (0ms synchronous): concept banner preview + Stage-1 RAM cache OR local/RAM hits
+        let sync_concept = resolve_concept_keywords(&q);
+        if let Some(ref c) = sync_concept {
+            self.search_concept_label = Some(c.label_tr.clone());
+            self.search_concept_theme = c.theme;
+            if let Some(ref mt) = c.suggested_media_type {
+                self.search_type_filter = Some(mt.clone());
+                self.search_last_auto_type = Some(mt.clone());
+            } else if self.search_last_auto_type.is_some()
+                && self.search_type_filter == self.search_last_auto_type
+            {
+                self.search_type_filter = None;
+                self.search_last_auto_type = None;
+            }
+        } else {
+            self.search_concept_label = None;
+            self.search_concept_theme = None;
+            if self.search_last_auto_type.is_some()
+                && self.search_type_filter == self.search_last_auto_type
+            {
+                self.search_type_filter = None;
+                self.search_last_auto_type = None;
+            }
+        }
+
+        let had_stage1_cache_hit = if let Some(cached) = cached_stage1_search(&q) {
+            let prewarm_slice = cached.titles.clone();
+            self.search_results = cached.titles;
+            self.search_people = cached.people;
+            self.search_data_version = self.search_data_version.wrapping_add(1);
+            self.search_loading = false;
+            self.search_stage2_loading = true;
+            if !self.search_results.is_empty() && q.chars().count() >= 2 {
+                self.config.record_recent_search(&q);
+                self.persist_config_async();
+            }
+            self.queue_search_spotlight_translation(cx);
+            self.prewarm_turkish_for_summaries(&prewarm_slice, 10, cx);
+            true
+        } else {
+            let stage0_hits = self.collect_stage0_instant_matches(&q);
+            self.search_results = stage0_hits;
+            self.search_people.clear();
+            self.search_data_version = self.search_data_version.wrapping_add(1);
+            self.search_loading = true;
+            self.search_stage2_loading = false;
+            false
+        };
         cx.notify();
 
-        let client = self.client.clone();
+        let gen_arc = Arc::clone(&self.search_gen_atomic);
         let addons = self.session.addons.clone();
-        let q_for_recent = q.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-            // Brief debounce so rapid typing coalesces cleanly
-            let res = crate::tokio_handle()
-                .spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(220)).await;
-                    search_smart_with_concepts(&client, &addons, &q).await
-                })
-                .await;
+        let q_worker = q.clone();
+        let q_commit = q;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<SearchStageEvent>();
 
-            let _ = this.update(cx, |app, cx| {
-                if app.search_gen != gen {
+        crate::tokio_handle().spawn(async move {
+            if !had_stage1_cache_hit {
+                if debounce_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+                }
+                // Re-check monotonic generation strictly AFTER debounce BEFORE firing any HTTP!
+                if gen_arc.load(Ordering::SeqCst) != gen {
                     return;
                 }
-                app.search_loading = false;
-                if let Ok(Ok(smart)) = res {
-                    if !smart.items.is_empty() && q_for_recent.chars().count() >= 2 {
-                        app.config.record_recent_search(&q_for_recent);
-                        app.persist_config_async();
+
+                // Stage 1: concurrent IMDb Suggestion (~15-80ms) + pooled Cinemeta Movie/Series
+                let q_imdb = q_worker.clone();
+                let tx_imdb = tx.clone();
+                let gen_imdb = Arc::clone(&gen_arc);
+                let imdb_handle = tokio::spawn(async move {
+                    let res = fetch_imdb_suggestions(&q_imdb).await;
+                    if gen_imdb.load(Ordering::SeqCst) == gen {
+                        let _ = tx_imdb.unbounded_send(SearchStageEvent::ImdbSuggestions(res));
                     }
-                    app.search_concept_label = smart.concept_label_tr;
-                    app.search_concept_theme = smart.concept_theme;
-                    if let Some(suggested_mt) = smart.suggested_media_type {
-                        app.search_type_filter = Some(suggested_mt.clone());
-                        app.search_last_auto_type = Some(suggested_mt);
-                    } else if app.search_last_auto_type.is_some()
-                        && app.search_type_filter == app.search_last_auto_type
-                    {
-                        app.search_type_filter = None;
-                        app.search_last_auto_type = None;
+                });
+
+                let q_cm = q_worker.clone();
+                let tx_cm = tx.clone();
+                let gen_cm = Arc::clone(&gen_arc);
+                let cm_handle = tokio::spawn(async move {
+                    let res = search_cinemeta_fast(&q_cm).await;
+                    if gen_cm.load(Ordering::SeqCst) == gen {
+                        let _ = tx_cm.unbounded_send(SearchStageEvent::CinemetaFast(res));
                     }
-                    let prewarm_slice = smart.items.clone();
-                    app.search_results = smart.items;
-                    app.search_data_version = app.search_data_version.wrapping_add(1);
-                    app.queue_search_spotlight_translation(cx);
-                    app.prewarm_turkish_for_summaries(&prewarm_slice, 14, cx);
+                });
+
+                let _ = tokio::join!(imdb_handle, cm_handle);
+                if gen_arc.load(Ordering::SeqCst) != gen {
+                    return;
                 }
-                cx.notify();
+                let _ = tx.unbounded_send(SearchStageEvent::Stage1Done);
+            }
+
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                return;
+            }
+
+            // Stage 2: non-blocking background enrichment (IMDb GraphQL Concept + non-Cinemeta Addons)
+            let q_concept = q_worker.clone();
+            let tx_concept = tx.clone();
+            let gen_concept = Arc::clone(&gen_arc);
+            let concept_handle = tokio::spawn(async move {
+                let res = fetch_concept_discover_for_query(&q_concept).await;
+                if gen_concept.load(Ordering::SeqCst) == gen {
+                    let _ = tx_concept.unbounded_send(SearchStageEvent::Stage2Concept(res));
+                }
             });
-        })
-        .detach();
+
+            let q_addons = q_worker;
+            let tx_addons = tx.clone();
+            let gen_addons = Arc::clone(&gen_arc);
+            let addons_handle = tokio::spawn(async move {
+                let res = search_stage2_addons(&addons, &q_addons).await;
+                if gen_addons.load(Ordering::SeqCst) == gen {
+                    let _ = tx_addons.unbounded_send(SearchStageEvent::Stage2Addons(res));
+                }
+            });
+
+            let _ = tokio::join!(concept_handle, addons_handle);
+        });
+
+        let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut stage1_imdb_titles: Vec<MetaSummary> = Vec::new();
+            let mut stage1_imdb_people: Vec<SearchPersonHit> = Vec::new();
+            let mut stage1_cm_titles: Vec<MetaSummary> = Vec::new();
+            let mut got_stage1_titles = had_stage1_cache_hit;
+
+            while let Some(ev) = rx.next().await {
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.search_gen_atomic.load(Ordering::SeqCst) != gen {
+                            return false;
+                        }
+                        match ev {
+                            SearchStageEvent::ImdbSuggestions(imdb) => {
+                                stage1_imdb_titles = imdb.titles;
+                                stage1_imdb_people = imdb.people;
+                                app.search_people = stage1_imdb_people.clone();
+                                let merged = merge_search_items_dedup(
+                                    &stage1_imdb_titles,
+                                    &stage1_cm_titles,
+                                );
+                                if !merged.is_empty() {
+                                    got_stage1_titles = true;
+                                    app.search_results = merged;
+                                    app.search_data_version =
+                                        app.search_data_version.wrapping_add(1);
+                                    app.queue_search_spotlight_translation(cx);
+                                }
+                                cx.notify();
+                            }
+                            SearchStageEvent::CinemetaFast(cm) => {
+                                stage1_cm_titles = cm;
+                                let merged = merge_search_items_dedup(
+                                    &stage1_imdb_titles,
+                                    &stage1_cm_titles,
+                                );
+                                if !merged.is_empty() {
+                                    got_stage1_titles = true;
+                                    let prewarm_slice = merged.clone();
+                                    app.search_results = merged;
+                                    app.search_data_version =
+                                        app.search_data_version.wrapping_add(1);
+                                    app.queue_search_spotlight_translation(cx);
+                                    app.prewarm_turkish_for_summaries(&prewarm_slice, 12, cx);
+                                }
+                                cx.notify();
+                            }
+                            SearchStageEvent::Stage1Done => {
+                                app.search_loading = false;
+                                app.search_stage2_loading = true;
+                                let merged = merge_search_items_dedup(
+                                    &stage1_imdb_titles,
+                                    &stage1_cm_titles,
+                                );
+                                if !merged.is_empty() || !stage1_imdb_people.is_empty() {
+                                    store_stage1_search(
+                                        &q_commit,
+                                        merged.clone(),
+                                        stage1_imdb_people.clone(),
+                                    );
+                                }
+                                if !merged.is_empty() {
+                                    app.search_results = merged;
+                                    app.search_data_version =
+                                        app.search_data_version.wrapping_add(1);
+                                } else if !got_stage1_titles && !app.search_results.is_empty() {
+                                    // Keep Stage-0 local/RAM matches visible while Stage 2 runs
+                                }
+                                if !app.search_results.is_empty() && q_commit.chars().count() >= 2 {
+                                    app.config.record_recent_search(&q_commit);
+                                    app.persist_config_async();
+                                }
+                                cx.notify();
+                            }
+                            SearchStageEvent::Stage2Concept(Some((concept, concept_items))) => {
+                                app.search_concept_label = Some(concept.label_tr);
+                                app.search_concept_theme = concept.theme;
+                                if let Some(ref suggested_mt) = concept.suggested_media_type {
+                                    app.search_type_filter = Some(suggested_mt.clone());
+                                    app.search_last_auto_type = Some(suggested_mt.clone());
+                                }
+                                // Merge quietly WITHOUT resetting `search_scroll`!
+                                let is_pure_concept = concept.cleaned_query.trim().is_empty()
+                                    || app.search_results.len() < 3;
+                                let merged = if is_pure_concept {
+                                    merge_search_items_dedup(&concept_items, &app.search_results)
+                                } else {
+                                    merge_search_items_dedup(&app.search_results, &concept_items)
+                                };
+                                let prewarm_slice = concept_items;
+                                app.search_results = merged;
+                                app.search_data_version = app.search_data_version.wrapping_add(1);
+                                app.queue_search_spotlight_translation(cx);
+                                app.prewarm_turkish_for_summaries(&prewarm_slice, 10, cx);
+                                if !app.search_results.is_empty() && q_commit.chars().count() >= 2 {
+                                    app.config.record_recent_search(&q_commit);
+                                    app.persist_config_async();
+                                }
+                                cx.notify();
+                            }
+                            SearchStageEvent::Stage2Concept(None) => {}
+                            SearchStageEvent::Stage2Addons(addon_items) => {
+                                if !addon_items.is_empty() {
+                                    // Append deduplicated hits quietly WITHOUT resetting `search_scroll`
+                                    let merged = merge_search_items_dedup(
+                                        &app.search_results,
+                                        &addon_items,
+                                    );
+                                    if merged.len() != app.search_results.len() {
+                                        app.search_results = merged;
+                                        app.search_data_version =
+                                            app.search_data_version.wrapping_add(1);
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                if app.search_gen_atomic.load(Ordering::SeqCst) == gen {
+                    app.search_loading = false;
+                    app.search_stage2_loading = false;
+                    cx.notify();
+                }
+            });
+        });
+
+        self.search_task = Some(task);
     }
 
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_gen_atomic.fetch_add(1, Ordering::SeqCst);
+        self.search_task = None;
         self.search_query.clear();
         self.search_results.clear();
+        self.search_people.clear();
+        self.search_selected_idx = None;
+        self.input_select_all = false;
         self.search_concept_label = None;
         self.search_concept_theme = None;
         self.search_last_auto_type = None;
         self.search_data_version = self.search_data_version.wrapping_add(1);
         self.search_loading = false;
+        self.search_stage2_loading = false;
         self.search_type_filter = None;
         self.search_min_imdb = None;
         self.search_sort = DiscoverSort::Recommended;
         self.search_scroll.reset();
-        if self.active_input == ActiveInput::TopSearch && !matches!(self.route, Route::Search) {
+        if matches!(self.route, Route::Search) {
+            self.active_input = ActiveInput::TopSearch;
+        } else if self.active_input == ActiveInput::TopSearch {
             self.active_input = ActiveInput::None;
         }
         cx.notify();
@@ -6234,6 +6870,7 @@ impl AetherApp {
         self.preview_summary = None;
         self.preview_loading = false;
         self.preview_is_random = false;
+        self.clear_top_search_focus();
         if record_history {
             let same_detail = matches!(
                 &self.route,
@@ -6255,14 +6892,12 @@ impl AetherApp {
             media_type: media_type.clone(),
             id: id.clone(),
         };
-        self.search_query.clear();
+        // Preserve `self.search_query` & `self.search_results` so pressing `Geri` returns seamlessly!
         self.detail_gen = self.detail_gen.wrapping_add(1);
         let gen = self.detail_gen;
 
         self.detail_scroll.reset();
         self.pending_autoplay_streams = autoplay;
-        self.detail_meta = None;
-        self.detail_loading = true;
         self.detail_error = None;
         if self.detail_similar_for_id.as_deref() != Some(id.as_str()) {
             self.detail_similar_for_id = None;
@@ -6270,21 +6905,95 @@ impl AetherApp {
             self.detail_similar_loading = false;
             self.detail_similar_scroll.reset();
         }
-        self.selected_season = 1;
-        self.selected_episode = None;
-        self.selected_video_id = None;
-        self.stream_report = AddonStreamFetchReport::default();
-        self.stream_rank = StreamRankResult::default();
-        self.stream_data_version = self.stream_data_version.wrapping_add(1);
         self.stream_filter = StreamFilterOptions::default();
-        self.streams_loading = true;
+
+        // T=0 speculative video_id computation (before MetaDetail network roundtrip)
+        let (mut spec_season, mut spec_episode, mut spec_video_id) =
+            compute_speculative_video_id(&media_type, &id, target_episode.as_ref(), &self.library);
+
+        // Synchronous 0ms Detail hydration if already cached in memory
+        if let Some(cached_detail) = StremioClient::cached_meta_detail(&media_type, &id) {
+            if let Some((s, e, ref ep_id)) = target_episode {
+                spec_season = s;
+                spec_episode = Some((s, e));
+                if ep_id.trim().is_empty() {
+                    spec_video_id = cached_detail
+                        .episodes
+                        .iter()
+                        .find(|ep| ep.season == s && ep.episode == e)
+                        .map(|ep| ep.id.clone())
+                        .unwrap_or_else(|| format!("{}:{}:{}", cached_detail.id, s, e));
+                } else {
+                    spec_video_id = ep_id.clone();
+                }
+            } else if cached_detail.media_type == "series" && !cached_detail.episodes.is_empty() {
+                let saved = self.library.get(&cached_detail.id);
+                let picked = saved
+                    .and_then(|e| Some((e.last_season?, e.last_episode_num?)))
+                    .and_then(|(s, e)| {
+                        cached_detail
+                            .episodes
+                            .iter()
+                            .find(|ep| ep.season == s && ep.episode == e)
+                    })
+                    .or_else(|| {
+                        cached_detail
+                            .episodes
+                            .iter()
+                            .find(|ep| ep.season > 0 && ep.episode > 0)
+                    })
+                    .or_else(|| cached_detail.episodes.first());
+                if let Some(ep) = picked {
+                    spec_season = ep.season;
+                    spec_episode = Some((ep.season, ep.episode));
+                    spec_video_id = ep.id.clone();
+                } else {
+                    spec_video_id = cached_detail.id.clone();
+                }
+            } else {
+                spec_video_id = cached_detail.id.clone();
+            }
+
+            self.selected_season = spec_season;
+            self.selected_episode = spec_episode;
+            self.selected_video_id = Some(spec_video_id.clone());
+            self.detail_loading = false;
+            self.queue_detail_translations(&cached_detail, spec_season, cx);
+            self.fetch_detail_similar_titles(&cached_detail, cx);
+            self.detail_meta = Some(cached_detail);
+        } else {
+            self.selected_season = spec_season;
+            self.selected_episode = spec_episode;
+            self.selected_video_id = Some(spec_video_id.clone());
+            self.detail_meta = None;
+            self.detail_loading = true;
+        }
+
+        // Lazy pre-warm: local streaming server + hidden idle libmpv session (ZERO torrent download)
+        if !self
+            .server_health
+            .as_ref()
+            .map(|h| h.online)
+            .unwrap_or(false)
+        {
+            self.ensure_streaming_server_ready(cx);
+        }
+        if self.libmpv_available && !self.mpv.is_initialized() {
+            let mpv_warm = self.mpv.clone();
+            crate::tokio_handle().spawn_blocking(move || {
+                let _ = mpv_warm.ensure_session();
+            });
+        }
+
         self.fetch_reviews_for_id(id.clone(), cx);
-        cx.notify();
+        // Fire speculative stream scan IN PARALLEL with `fetch_meta_detail_fast` at T=0!
+        let spec_video_id_for_check = spec_video_id.clone();
+        self.load_streams_for_target(media_type.clone(), spec_video_id, false, cx);
 
         let client = self.client.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let res = crate::tokio_handle()
-                .spawn(async move { client.fetch_meta_detail(&media_type, &id).await })
+                .spawn(async move { client.fetch_meta_detail_fast(&media_type, &id).await })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
@@ -6294,7 +7003,7 @@ impl AetherApp {
                 app.detail_loading = false;
                 match res {
                     Ok(Ok(detail)) => {
-                        if app.library.upsert_metadata_from_detail(&detail) {
+                        if !app.demo_showcase && app.library.upsert_metadata_from_detail(&detail) {
                             app.persist_library_async();
                             app.refresh_taste_recommendations(cx);
                         }
@@ -6341,21 +7050,47 @@ impl AetherApp {
                             detail.id.clone()
                         };
 
-                        app.selected_video_id = Some(initial_video_id);
+                        let media_type_canon = detail.media_type.clone();
+                        app.selected_video_id = Some(initial_video_id.clone());
                         app.queue_detail_translations(&detail, app.selected_season, cx);
                         app.fetch_reviews_for_id(detail.id.clone(), cx);
                         app.fetch_detail_similar_titles(&detail, cx);
                         app.detail_meta = Some(detail);
-                        app.reload_streams(cx);
+
+                        if initial_video_id == spec_video_id_for_check {
+                            // Speculative T=0 stream fetch matched canonical video_id — keep it live!
+                            if app.pending_autoplay_streams
+                                && (!app.streams_loading || app.stream_report.tier0_complete)
+                            {
+                                if let Some(best) = app.stream_rank.best.clone() {
+                                    app.pending_autoplay_streams = false;
+                                    app.play_ranked_stream(best, true, cx);
+                                    return;
+                                }
+                            }
+                            cx.notify();
+                        } else {
+                            // Canonical episode differed from speculative guess — load exact target
+                            app.load_streams_for_target(
+                                media_type_canon,
+                                initial_video_id,
+                                false,
+                                cx,
+                            );
+                        }
                     }
                     Ok(Err(err)) => {
-                        app.detail_error = Some(err.to_string());
-                        app.streams_loading = false;
+                        if app.detail_meta.is_none() {
+                            app.detail_error = Some(err.to_string());
+                            app.streams_loading = false;
+                        }
                         cx.notify();
                     }
                     Err(err) => {
-                        app.detail_error = Some(err.to_string());
-                        app.streams_loading = false;
+                        if app.detail_meta.is_none() {
+                            app.detail_error = Some(err.to_string());
+                            app.streams_loading = false;
+                        }
                         cx.notify();
                     }
                 }
@@ -6484,6 +7219,7 @@ impl AetherApp {
         self.prefetched_next_episode = None;
         self.prefetch_in_flight_key = None;
         self.prefetch_attempted_key = None;
+        self.stream_ram_cache.clear();
     }
 
     fn maybe_prefetch_next_episode_streams(&mut self, cx: &mut Context<Self>) {
@@ -6687,11 +7423,20 @@ impl AetherApp {
         }
     }
 
-    /// Manual `Yenile` click: clears dead-addon circuit breaker cooldowns so every addon is retried.
+    /// Manual `Yenile` click: clears dead-addon circuit breaker cooldowns & RAM stream cache
+    /// so every addon is freshly retried.
     pub fn reload_streams_manual(&mut self, cx: &mut Context<Self>) {
         reset_addon_circuit_breaker();
         self.invalidate_next_episode_prefetch();
-        self.reload_streams(cx);
+        let Some(meta) = self.detail_meta.as_ref() else {
+            return;
+        };
+        let media_type = meta.media_type.clone();
+        let video_id = self
+            .selected_video_id
+            .clone()
+            .unwrap_or_else(|| meta.id.clone());
+        self.load_streams_for_target(media_type, video_id, true, cx);
     }
 
     pub fn reload_streams(&mut self, cx: &mut Context<Self>) {
@@ -6703,10 +7448,50 @@ impl AetherApp {
             .selected_video_id
             .clone()
             .unwrap_or_else(|| meta.id.clone());
+        self.load_streams_for_target(media_type, video_id, false, cx);
+    }
+
+    /// Loads ranked streams for `(media_type, video_id)` with 5-min 40-entry RAM cache,
+    /// Two-Wave progressive updates, and instant Wave-0 (`tier0_complete`) autoplay trigger.
+    pub fn load_streams_for_target(
+        &mut self,
+        media_type: String,
+        video_id: String,
+        bypass_cache: bool,
+        cx: &mut Context<Self>,
+    ) {
         let addons = self.session.stream_addons();
         let profile = self.config.stream_profile;
         let lang = self.config.preferred_lang;
         let include_debrid = self.config.has_debrid;
+        let cache_key = StreamCacheKey {
+            media_type: media_type.clone(),
+            video_id: video_id.clone(),
+            has_debrid: include_debrid,
+            stream_profile: profile,
+            preferred_lang: lang,
+        };
+
+        if !bypass_cache {
+            if let Some((cached_report, cached_rank)) =
+                stream_ram_cache_get(&mut self.stream_ram_cache, &cache_key, Instant::now())
+            {
+                self.stream_gen = self.stream_gen.wrapping_add(1);
+                self.streams_loading = false;
+                self.stream_report = cached_report;
+                self.stream_rank = cached_rank;
+                self.stream_data_version = self.stream_data_version.wrapping_add(1);
+                if self.pending_autoplay_streams && self.detail_meta.is_some() {
+                    if let Some(best) = self.stream_rank.best.clone() {
+                        self.pending_autoplay_streams = false;
+                        self.play_ranked_stream(best, true, cx);
+                        return;
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
 
         self.stream_gen = self.stream_gen.wrapping_add(1);
         let gen = self.stream_gen;
@@ -6751,17 +7536,36 @@ impl AetherApp {
                         if app.stream_gen != gen {
                             return false;
                         }
+                        let tier0_done = report.tier0_complete;
                         app.stream_report = report;
                         app.stream_rank = ranked;
                         app.stream_data_version = app.stream_data_version.wrapping_add(1);
                         if is_final {
                             app.streams_loading = false;
-                            if app.pending_autoplay_streams {
+                            if !app.stream_report.streams.is_empty() {
+                                stream_ram_cache_insert(
+                                    &mut app.stream_ram_cache,
+                                    cache_key.clone(),
+                                    app.stream_report.clone(),
+                                    app.stream_rank.clone(),
+                                    Instant::now(),
+                                );
+                            }
+                        }
+
+                        // Wave-0 Jet-Start Autoplay: fire immediately on `tier0_complete` (~100-400ms)
+                        if app.pending_autoplay_streams
+                            && (tier0_done || is_final)
+                            && app.detail_meta.is_some()
+                        {
+                            if let Some(best) = app.stream_rank.best.clone() {
                                 app.pending_autoplay_streams = false;
-                                if let Some(best) = app.stream_rank.best.clone() {
-                                    app.play_ranked_stream(best, true, cx);
-                                    return false;
-                                } else if matches!(app.route, Route::Player) {
+                                app.play_ranked_stream(best, true, cx);
+                                // Keep draining Wave-1 quietly to hydrate Sources drawer & RAM cache
+                                return !is_final;
+                            } else if is_final {
+                                app.pending_autoplay_streams = false;
+                                if matches!(app.route, Route::Player) {
                                     app.show_player_osd(
                                         "Bu bölüm için oynatılabilir kaynak bulunamadı",
                                         cx,
@@ -6769,6 +7573,7 @@ impl AetherApp {
                                 }
                             }
                         }
+
                         cx.notify();
                         !is_final
                     })
@@ -6846,9 +7651,15 @@ impl AetherApp {
 
     pub fn play_best_stream(&mut self, cx: &mut Context<Self>) {
         if let Some(best) = self.stream_rank.best.clone() {
+            self.pending_autoplay_streams = false;
             self.play_ranked_stream(best, true, cx);
-        } else if !self.streams_loading {
-            self.reload_streams(cx);
+        } else {
+            self.pending_autoplay_streams = true;
+            if !self.streams_loading {
+                self.reload_streams(cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -7070,6 +7881,7 @@ impl AetherApp {
         let _ = self.mpv.attach_gpui_window();
         self.route = Route::Player;
         self.active_input = ActiveInput::None;
+        self.input_select_all = false;
         self.up_next_dismissed = false;
         self.hud_visible = true;
         self.wake_player_hud(cx);
@@ -7122,9 +7934,11 @@ impl AetherApp {
 
         if stop_playback {
             self.reset_ai_subtitle_state();
+            self.mpv.cancel_failover();
             let _ = self.mpv.stop();
             self.mpv.clear_frame();
-            self.mpv.close_window();
+            self.active_failover_streams.clear();
+            self.last_failover_osd_idx = None;
             self.evict_active_video_frame(window_opt.as_deref_mut(), cx);
             self.player_bar_expanded = false;
         }
@@ -7136,6 +7950,11 @@ impl AetherApp {
         };
         self.disarm_hover_for_route();
         self.route = target;
+        if matches!(self.route, Route::Search) {
+            self.prepare_enter_search_route(window_opt, cx);
+        } else {
+            self.clear_top_search_focus();
+        }
         cx.notify();
     }
 
@@ -7636,6 +8455,135 @@ impl AetherApp {
         cx.notify();
     }
 
+    /// Seeds realistic Fallout S01E01 (`"The End"`) metadata + 3 English / 0 Turkish subtitle
+    /// candidates for AI Subtitle Studio demos and `--demo-showcase --demo-ai-sub` captures.
+    fn seed_demo_ai_sub_fallout_overlay(&mut self) {
+        let fallout_ep = EpisodeInfo {
+            id: "tt12637874:1:1".to_string(),
+            season: 1,
+            episode: 1,
+            title: "The End".to_string(),
+            overview: Some(
+                "In a future, post-apocalyptic Los Angeles brought about by nuclear decimation, citizens must live in underground bunkers to protect themselves from radiation, mutants and bandits."
+                    .to_string(),
+            ),
+            thumbnail: Some(
+                "https://episodes.metahub.space/tt12637874/1/1/w780.jpg".to_string(),
+            ),
+            released: Some("2024-04-10".to_string()),
+        };
+        let demo_meta = MetaDetail {
+            id: "tt12637874".to_string(),
+            media_type: "series".to_string(),
+            name: "Fallout".to_string(),
+            poster: Some(
+                "https://live.metahub.space/poster/medium/tt12637874/img".to_string(),
+            ),
+            background: Some(
+                "https://live.metahub.space/background/medium/tt12637874/img".to_string(),
+            ),
+            logo: None,
+            description: fallout_ep.overview.clone(),
+            release_info: Some("2024".to_string()),
+            year: Some("2024".to_string()),
+            runtime: Some("74 min".to_string()),
+            imdb_rating: Some("8.4".to_string()),
+            genres: vec![
+                "Sci-Fi".to_string(),
+                "Action".to_string(),
+                "Adventure".to_string(),
+            ],
+            director: vec!["Jonathan Nolan".to_string()],
+            writer: Vec::new(),
+            cast: vec![
+                CastMember::from_name("Ella Purnell", Some("Lucy MacLean".to_string())),
+                CastMember::from_name("Aaron Moten", Some("Maximus".to_string())),
+                CastMember::from_name("Walton Goggins", Some("The Ghoul".to_string())),
+            ],
+            episodes: vec![fallout_ep.clone()],
+            seasons: vec![1],
+            trailer_yt_id: None,
+            trailers: Vec::new(),
+        };
+        self.now_playing_meta = Some(demo_meta);
+        self.now_playing_episode = Some(fallout_ep);
+        self.skip_segments.clear();
+        self.sub_candidates = vec![
+            SubtitleCandidate {
+                id: "demo-ai-en-1".to_string(),
+                url: "https://opensubtitles-v3.strem.io/demo-fallout-s01e01-flux.en.srt"
+                    .to_string(),
+                lang: "eng".to_string(),
+                lang_code: "en".to_string(),
+                label: "English · WEB-DL.2160p".to_string(),
+                source: "OpenSubtitles v3".to_string(),
+                movie_release_name: Some(
+                    "Fallout.S01E01.2160p.AMZN.WEB-DL.DDP5.1.H.265-FLUX".to_string(),
+                ),
+                subtitle_file_name: Some(
+                    "Fallout.S01E01.2160p.AMZN.WEB-DL.FLUX.en.srt".to_string(),
+                ),
+                release_group: Some("FLUX".to_string()),
+                encoding: Some("UTF-8".to_string()),
+                downloads: 64120,
+                hearing_impaired: false,
+                season: Some(1),
+                episode: Some(1),
+                match_score: 96,
+                match_tier: MatchTier::Exact,
+                match_reasons: vec!["Sürüm grubu eşleşmesi (FLUX)".to_string()],
+                is_forced: false,
+                is_sdh: false,
+            },
+            SubtitleCandidate {
+                id: "demo-ai-en-2".to_string(),
+                url: "https://opensubtitles-v3.strem.io/demo-fallout-s01e01-ethel.en.srt"
+                    .to_string(),
+                lang: "eng".to_string(),
+                lang_code: "en".to_string(),
+                label: "English · WEB.1080p".to_string(),
+                source: "OpenSubtitles v3".to_string(),
+                movie_release_name: Some("Fallout.S01E01.1080p.WEB.h264-ETHEL".to_string()),
+                subtitle_file_name: Some("Fallout.S01E01.1080p.ETHEL.en.srt".to_string()),
+                release_group: Some("ETHEL".to_string()),
+                encoding: Some("UTF-8".to_string()),
+                downloads: 31850,
+                hearing_impaired: false,
+                season: Some(1),
+                episode: Some(1),
+                match_score: 88,
+                match_tier: MatchTier::High,
+                match_reasons: vec!["Yüksek indirme · S01E01".to_string()],
+                is_forced: false,
+                is_sdh: false,
+            },
+            SubtitleCandidate {
+                id: "demo-ai-en-3".to_string(),
+                url: "https://thesubtitledb.example/demo-fallout-s01e01.en.srt".to_string(),
+                lang: "eng".to_string(),
+                lang_code: "en".to_string(),
+                label: "English · The.End.WEB-DL".to_string(),
+                source: "TheSubtitleDB".to_string(),
+                movie_release_name: Some("Fallout.S01E01.The.End.WEB-DL".to_string()),
+                subtitle_file_name: Some("Fallout.S01E01.The.End.en.srt".to_string()),
+                release_group: None,
+                encoding: Some("UTF-8".to_string()),
+                downloads: 14200,
+                hearing_impaired: false,
+                season: Some(1),
+                episode: Some(1),
+                match_score: 82,
+                match_tier: MatchTier::Mid,
+                match_reasons: vec!["Bölüm eşleşmesi".to_string()],
+                is_forced: false,
+                is_sdh: false,
+            },
+        ];
+        self.sub_active_index = Some(0);
+        self.sub_status_msg =
+            Some("Türkçe altyazı yok · 3 İngilizce kaynak AI çeviriye hazır".to_string());
+    }
+
     /// Launches straight into Full-Window `Route::Player` with real live `vo=libmpv` BGRA frames
     /// and realistic cinema metadata for `--demo-player` / `--demo-player=subtitles` / `--demo-player=xray`.
     pub fn start_demo_player(
@@ -7652,132 +8600,7 @@ impl AetherApp {
         self.reset_ai_subtitle_state();
 
         if matches!(mode, DemoPlayerMode::AiSub) {
-            // Populate Fallout S01E01 with 3 English candidates and 0 Turkish candidates
-            // so QA can visually verify the AI CTA banner & per-row "AI -> TR" actions.
-            let fallout_ep = EpisodeInfo {
-                id: "tt12637874:1:1".to_string(),
-                season: 1,
-                episode: 1,
-                title: "The End".to_string(),
-                overview: Some(
-                    "In a future, post-apocalyptic Los Angeles brought about by nuclear decimation, citizens must live in underground bunkers to protect themselves from radiation, mutants and bandits."
-                        .to_string(),
-                ),
-                thumbnail: Some(
-                    "https://episodes.metahub.space/tt12637874/1/1/w780.jpg".to_string(),
-                ),
-                released: Some("2024-04-10".to_string()),
-            };
-            let demo_meta = MetaDetail {
-                id: "tt12637874".to_string(),
-                media_type: "series".to_string(),
-                name: "Fallout".to_string(),
-                poster: Some(
-                    "https://live.metahub.space/poster/medium/tt12637874/img".to_string(),
-                ),
-                background: Some(
-                    "https://live.metahub.space/background/medium/tt12637874/img".to_string(),
-                ),
-                logo: None,
-                description: fallout_ep.overview.clone(),
-                release_info: Some("2024".to_string()),
-                year: Some("2024".to_string()),
-                runtime: Some("74 min".to_string()),
-                imdb_rating: Some("8.4".to_string()),
-                genres: vec![
-                    "Sci-Fi".to_string(),
-                    "Action".to_string(),
-                    "Adventure".to_string(),
-                ],
-                director: vec!["Jonathan Nolan".to_string()],
-                writer: Vec::new(),
-                cast: vec![
-                    CastMember::from_name("Ella Purnell", Some("Lucy MacLean".to_string())),
-                    CastMember::from_name("Aaron Moten", Some("Maximus".to_string())),
-                    CastMember::from_name("Walton Goggins", Some("The Ghoul".to_string())),
-                ],
-                episodes: vec![fallout_ep.clone()],
-                seasons: vec![1],
-                trailer_yt_id: None,
-                trailers: Vec::new(),
-            };
-            self.now_playing_meta = Some(demo_meta);
-            self.now_playing_episode = Some(fallout_ep);
-            self.skip_segments.clear();
-            self.sub_candidates = vec![
-                SubtitleCandidate {
-                    id: "demo-ai-en-1".to_string(),
-                    url: "https://opensubtitles-v3.strem.io/demo-fallout-s01e01-flux.en.srt"
-                        .to_string(),
-                    lang: "eng".to_string(),
-                    lang_code: "en".to_string(),
-                    label: "English · WEB-DL.2160p".to_string(),
-                    source: "OpenSubtitles v3".to_string(),
-                    movie_release_name: Some(
-                        "Fallout.S01E01.2160p.AMZN.WEB-DL.DDP5.1.H.265-FLUX".to_string(),
-                    ),
-                    subtitle_file_name: Some(
-                        "Fallout.S01E01.2160p.AMZN.WEB-DL.FLUX.en.srt".to_string(),
-                    ),
-                    release_group: Some("FLUX".to_string()),
-                    encoding: Some("UTF-8".to_string()),
-                    downloads: 64120,
-                    hearing_impaired: false,
-                    season: Some(1),
-                    episode: Some(1),
-                    match_score: 96,
-                    match_tier: MatchTier::Exact,
-                    match_reasons: vec!["Sürüm grubu eşleşmesi (FLUX)".to_string()],
-                    is_forced: false,
-                    is_sdh: false,
-                },
-                SubtitleCandidate {
-                    id: "demo-ai-en-2".to_string(),
-                    url: "https://opensubtitles-v3.strem.io/demo-fallout-s01e01-ethel.en.srt"
-                        .to_string(),
-                    lang: "eng".to_string(),
-                    lang_code: "en".to_string(),
-                    label: "English · WEB.1080p".to_string(),
-                    source: "OpenSubtitles v3".to_string(),
-                    movie_release_name: Some("Fallout.S01E01.1080p.WEB.h264-ETHEL".to_string()),
-                    subtitle_file_name: Some("Fallout.S01E01.1080p.ETHEL.en.srt".to_string()),
-                    release_group: Some("ETHEL".to_string()),
-                    encoding: Some("UTF-8".to_string()),
-                    downloads: 31850,
-                    hearing_impaired: false,
-                    season: Some(1),
-                    episode: Some(1),
-                    match_score: 88,
-                    match_tier: MatchTier::High,
-                    match_reasons: vec!["Yüksek indirme · S01E01".to_string()],
-                    is_forced: false,
-                    is_sdh: false,
-                },
-                SubtitleCandidate {
-                    id: "demo-ai-en-3".to_string(),
-                    url: "https://thesubtitledb.example/demo-fallout-s01e01.en.srt".to_string(),
-                    lang: "eng".to_string(),
-                    lang_code: "en".to_string(),
-                    label: "English · The.End.WEB-DL".to_string(),
-                    source: "TheSubtitleDB".to_string(),
-                    movie_release_name: Some("Fallout.S01E01.The.End.WEB-DL".to_string()),
-                    subtitle_file_name: Some("Fallout.S01E01.The.End.en.srt".to_string()),
-                    release_group: None,
-                    encoding: Some("UTF-8".to_string()),
-                    downloads: 14200,
-                    hearing_impaired: false,
-                    season: Some(1),
-                    episode: Some(1),
-                    match_score: 82,
-                    match_tier: MatchTier::Mid,
-                    match_reasons: vec!["Bölüm eşleşmesi".to_string()],
-                    is_forced: false,
-                    is_sdh: false,
-                },
-            ];
-            self.sub_active_index = Some(0);
-            self.sub_status_msg =
-                Some("Türkçe altyazı yok · 3 İngilizce kaynak AI çeviriye hazır".to_string());
+            self.seed_demo_ai_sub_fallout_overlay();
         } else {
             // Populate rich cinema metadata (Dune: Part Two) for top scrim & X-Ray overlay
             let demo_meta = MetaDetail {
@@ -8363,12 +9186,16 @@ impl AetherApp {
         self.trailer_gen = self.trailer_gen.wrapping_add(1);
         let gen = self.trailer_gen;
         self.trailer_loading = true;
-        self.show_toast(format!("{} — Fragman hazırlanıyor...", meta.name), false, cx);
+        if !self.demo_showcase {
+            self.show_toast(format!("{} — Fragman hazırlanıyor...", meta.name), false, cx);
+        }
 
         let imdb_id = meta.id.clone();
         let title = meta.name.clone();
         let yt_ids_req = yt_ids.clone();
         let mpv = self.mpv.clone();
+        let is_demo_showcase = self.demo_showcase;
+        let showcase_seek_sec = self.showcase_trailer_seek_sec;
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let resolve_res = crate::tokio_handle()
@@ -8401,11 +9228,8 @@ impl AetherApp {
                             app.now_playing_meta = Some(hydrated_meta);
                             app.now_playing_episode = None;
                             app.now_playing_stream = None;
-                            app.playing_trailer = true;
-                            app.trailer_source_label = Some(resolved.source_label.clone());
                             app.player_bar_expanded = true;
                             app.demo_player_mode = None;
-                            app.hud_pinned_for_demo = false;
                             app.up_next_dismissed = true;
                             app.last_auto_skip_id = None;
                             app.skip_segments.clear();
@@ -8413,7 +9237,26 @@ impl AetherApp {
                             app.sub_active_index = None;
                             app.reset_ai_subtitle_state();
                             app.close_player_popovers(cx);
-                            app.enter_player_route(None, cx);
+
+                            if app.demo_showcase {
+                                // Showcase capture mode: real 1080p cinema frame + full Cinema HUD
+                                app.hud_pinned_for_demo = true;
+                                app.hud_visible = true;
+                                app.playing_trailer = false;
+                                app.trailer_source_label = None;
+                                app.enter_player_route(None, cx);
+                                if app.showcase_cinema_overlay == Some(DemoPlayerMode::AiSub) {
+                                    app.seed_demo_ai_sub_fallout_overlay();
+                                    app.sub_studio_open = true;
+                                    app.sub_studio_tab = SubStudioTab::Subtitles;
+                                    cx.notify();
+                                }
+                            } else {
+                                app.playing_trailer = true;
+                                app.trailer_source_label = Some(resolved.source_label.clone());
+                                app.hud_pinned_for_demo = false;
+                                app.enter_player_route(None, cx);
+                            }
                             true
                         })
                         .unwrap_or(false);
@@ -8432,6 +9275,22 @@ impl AetherApp {
                         .spawn_blocking(move || -> anyhow::Result<()> {
                             mpv.play_url_with_headers(&stream_url, Some(&trailer_title), &headers)?;
                             let _ = mpv.apply_shader_profile(ShaderProfile::Off);
+                            if is_demo_showcase {
+                                if !mpv.state().muted {
+                                    let _ = mpv.toggle_mute();
+                                }
+                                if showcase_seek_sec > 0.5 {
+                                    for _ in 0..60 {
+                                        std::thread::sleep(Duration::from_millis(100));
+                                        let st = mpv.state();
+                                        if !st.idle && st.duration > showcase_seek_sec {
+                                            let _ = mpv.seek_absolute(showcase_seek_sec);
+                                            std::thread::sleep(Duration::from_millis(250));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             Ok(())
                         })
                         .await;
@@ -8442,7 +9301,11 @@ impl AetherApp {
                         }
                         match play_res {
                             Ok(Ok(())) => {
-                                app.show_player_osd(format!("Fragman · {source_label}"), cx);
+                                if !app.demo_showcase {
+                                    app.show_player_osd(format!("Fragman · {source_label}"), cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }
                             Ok(Err(err)) => {
                                 app.playing_trailer = false;
@@ -8584,24 +9447,27 @@ impl AetherApp {
         };
 
         // Mark title as Watching in LibraryStore (and sync to Stremio Cloud if authenticated)
-        if let Some(entry) = self.library.update_playback_progress(
-            &meta.id,
-            &meta.media_type,
-            &meta.name,
-            meta.poster.clone(),
-            meta.background.clone(),
-            ep_info.as_ref().map(|e| e.season),
-            ep_info.as_ref().map(|e| e.episode),
-            0.0,
-            0.0,
-        ) {
-            self.persist_library_async();
-            self.push_entry_to_stremio_cloud(&entry, false);
+        if !self.demo_showcase {
+            if let Some(entry) = self.library.update_playback_progress(
+                &meta.id,
+                &meta.media_type,
+                &meta.name,
+                meta.poster.clone(),
+                meta.background.clone(),
+                ep_info.as_ref().map(|e| e.season),
+                ep_info.as_ref().map(|e| e.episode),
+                0.0,
+                0.0,
+            ) {
+                self.persist_library_async();
+                self.push_entry_to_stremio_cloud(&entry, false);
+            }
         }
 
         self.now_playing_meta = Some(meta.clone());
         self.now_playing_episode = ep_info.clone();
         self.now_playing_stream = Some(ranked.clone());
+        self.last_failover_osd_idx = None;
         self.player_bar_expanded = true;
         self.demo_player_mode = None;
         self.demo_chapters_override = None;
@@ -8647,11 +9513,12 @@ impl AetherApp {
                 } else {
                     label
                 };
-                prepared_candidates.push((resolved, display_label, tracker_sources));
+                prepared_candidates.push((cand.clone(), resolved, display_label, tracker_sources));
             }
         }
 
         if prepared_candidates.is_empty() {
+            self.active_failover_streams.clear();
             self.show_toast("Seçilen kaynak doğrudan oynatılamıyor", true, cx);
             if matches!(self.route, Route::Player) && !self.has_active_player_video() {
                 self.exit_player_to_previous(None, false, cx);
@@ -8664,7 +9531,7 @@ impl AetherApp {
 
         let needs_server = prepared_candidates
             .iter()
-            .any(|(resolved, _, _)| resolved.requires_server);
+            .any(|(_, resolved, _, _)| resolved.requires_server);
         let server_known_online = self
             .server_health
             .as_ref()
@@ -8766,22 +9633,20 @@ impl AetherApp {
                 return;
             }
 
-            // Warm-register the primary torrent engine + trackers via POST /{infoHash}/create.
+            // Fire-and-forget non-blocking P2P warmup (0ms wait before launching libmpv!)
             if needs_server && server_online {
-                if let Some((primary_resolved, _, primary_sources)) = prepared_candidates
+                if let Some((_, primary_resolved, _, primary_sources)) = prepared_candidates
                     .iter()
-                    .find(|(r, _, _)| r.requires_server && r.info_hash.is_some())
+                    .find(|(_, r, _, _)| r.requires_server && r.info_hash.is_some())
                 {
                     if let Some(hash) = primary_resolved.info_hash.clone() {
                         let sources_clone = primary_sources.clone();
                         let bridge_warm = bridge.clone();
-                        let _ = crate::tokio_handle()
-                            .spawn(async move {
-                                bridge_warm
-                                    .warm_register_torrent_async(&hash, &sources_clone)
-                                    .await
-                            })
-                            .await;
+                        crate::tokio_handle().spawn(async move {
+                            let _ = bridge_warm
+                                .warm_register_torrent_async(&hash, &sources_clone)
+                                .await;
+                        });
                     }
                 }
             }
@@ -8793,11 +9658,17 @@ impl AetherApp {
                 return;
             }
 
-            let resolved_list: Vec<(crate::player::ResolvedStream, String)> = prepared_candidates
-                .into_iter()
-                .filter(|(resolved, _, _)| !resolved.requires_server || server_online)
-                .map(|(resolved, label, _)| (resolved, label))
-                .collect();
+            let mut active_streams: Vec<RankedStream> = Vec::new();
+            let mut resolved_list: Vec<(crate::player::ResolvedStream, String)> = Vec::new();
+            for (cand, resolved, label, _) in prepared_candidates {
+                if !resolved.requires_server || server_online {
+                    active_streams.push(cand);
+                    resolved_list.push((resolved, label));
+                    if resolved_list.len() >= FAILOVER_MAX_CANDIDATES {
+                        break;
+                    }
+                }
+            }
 
             if resolved_list.is_empty() {
                 let err_msg = if needs_server && !server_online {
@@ -8823,6 +9694,7 @@ impl AetherApp {
                     if app.play_gen != gen {
                         return;
                     }
+                    app.active_failover_streams.clear();
                     app.show_toast(err_msg, true, cx);
                     if matches!(app.route, Route::Player) && !app.has_active_player_video() {
                         app.exit_player_to_previous(None, false, cx);
@@ -8831,14 +9703,25 @@ impl AetherApp {
                 return;
             }
 
-            // 2. Hand the verified stream list to native libmpv.
+            let _ = this.update(cx, |app, _| {
+                if app.play_gen == gen {
+                    if let Some(first_stream) = active_streams.first().cloned() {
+                        app.now_playing_stream = Some(first_stream);
+                    }
+                    app.active_failover_streams = active_streams;
+                    app.last_failover_osd_idx = None;
+                }
+            });
+
+            // 2. Hand the verified stream list to native libmpv (adaptive 5s HTTP / 9s P2P via `0`).
+            let mpv_for_resume = mpv.clone();
             let launch_res = crate::tokio_handle()
                 .spawn_blocking(move || -> anyhow::Result<String> {
                     if resolved_list.len() > 1 {
                         mpv.start_with_resolved_failover(
                             resolved_list,
                             Some(&playback_title),
-                            14,
+                            0,
                         )?;
                     } else {
                         mpv.play_resolved(&resolved_list[0].0, Some(&playback_title))?;
@@ -8851,21 +9734,6 @@ impl AetherApp {
                     if auto_shader {
                         let _ = mpv.apply_shader_profile(recommended_shader);
                     }
-                    if let Some(pos) = resume_pos {
-                        if pos > 3.0 {
-                            for _ in 0..30 {
-                                std::thread::sleep(Duration::from_millis(120));
-                                let st = mpv.state();
-                                if st.duration > 10.0 && !st.idle && !st.buffering {
-                                    let target = pos.min((st.duration - 5.0).max(0.0));
-                                    if target > 3.0 {
-                                        let _ = mpv.seek_absolute(target);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
                     Ok(title_for_toast)
                 })
                 .await;
@@ -8877,11 +9745,40 @@ impl AetherApp {
                 match launch_res {
                     Ok(Ok(title)) => {
                         app.show_feedback(format!("Oynatılıyor · {title}"), false, cx);
+                        // Fire skip-segments and subtitle auto-match immediately at T=0!
                         if skip_enabled {
                             app.load_skip_segments_for_now_playing(cx);
                         }
                         if auto_load_sub {
                             app.search_and_auto_match_subtitles(true, cx);
+                        }
+                        // Decoupled background resume-position seek (never blocks T=0 subs/skip!)
+                        if let Some(pos) = resume_pos.filter(|&p| p > 3.0) {
+                            let mpv_seek = mpv_for_resume.clone();
+                            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                                for _ in 0..30 {
+                                    let _ = crate::tokio_handle()
+                                        .spawn(async {
+                                            tokio::time::sleep(Duration::from_millis(120)).await;
+                                        })
+                                        .await;
+                                    let still_same = this
+                                        .update(cx, |app, _| app.play_gen == gen)
+                                        .unwrap_or(false);
+                                    if !still_same {
+                                        return;
+                                    }
+                                    let st = mpv_seek.state();
+                                    if st.duration > 10.0 && !st.idle && !st.buffering {
+                                        let target = pos.min((st.duration - 5.0).max(0.0));
+                                        if target > 3.0 {
+                                            let _ = mpv_seek.seek_absolute(target);
+                                        }
+                                        return;
+                                    }
+                                }
+                            })
+                            .detach();
                         }
                     }
                     Ok(Err(err)) => {
@@ -9287,10 +10184,12 @@ impl AetherApp {
 
     pub fn mpv_stop(&mut self, cx: &mut Context<Self>) {
         self.reset_ai_subtitle_state();
+        self.mpv.cancel_failover();
         let _ = self.mpv.stop();
         self.mpv.clear_frame();
-        self.mpv.close_window();
         self.mpv.set_video_host_visible(false);
+        self.active_failover_streams.clear();
+        self.last_failover_osd_idx = None;
         self.evict_active_video_frame(None, cx);
         self.xray_open = false;
         self.audio_popover_open = false;
@@ -10524,7 +11423,7 @@ impl AetherApp {
     /// Two-Way Sync helper: pushes a library add/remove/progress change to Stremio Cloud
     /// (`datastorePut`) silently in background when the user is authenticated.
     fn push_entry_to_stremio_cloud(&self, entry: &LibraryEntry, removed: bool) {
-        if !self.session.is_authenticated() {
+        if self.demo_showcase || !self.session.is_authenticated() {
             return;
         }
         let auth_key = self.session.auth_key.clone();
@@ -10842,7 +11741,58 @@ impl AetherApp {
             self.persist_config_async();
         }
         self.active_input = target;
+        self.input_select_all = false;
         window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Clears the text field for `target` while keeping focus on that field (used by
+    /// `render_pro_text_input`'s circular `X` button).
+    pub fn clear_input_field(
+        &mut self,
+        target: ActiveInput,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_select_all = false;
+        match target {
+            ActiveInput::TopSearch => {
+                self.clear_search(cx);
+                self.active_input = ActiveInput::TopSearch;
+                if let Some(w) = window {
+                    w.focus(&self.focus_handle, cx);
+                }
+                cx.notify();
+                return;
+            }
+            ActiveInput::DiscoverTopic => self.discover_custom_topic.clear(),
+            ActiveInput::CommandPalette => {
+                self.palette_query.clear();
+                self.palette_selected = 0;
+            }
+            ActiveInput::NewCollection => self.new_collection_input.clear(),
+            ActiveInput::LoginEmail => self.login_email.clear(),
+            ActiveInput::LoginPassword => self.login_password.clear(),
+            ActiveInput::CustomAddonUrl => self.custom_addon_url.clear(),
+            ActiveInput::LibrarySearch => self.library_filter.query.clear(),
+            ActiveInput::AiApiKey => {
+                self.config.ai_sub.api_key.clear();
+                self.sync_ai_config_after_edit(false);
+            }
+            ActiveInput::AiModel => {
+                self.config.ai_sub.model.clear();
+                self.sync_ai_config_after_edit(false);
+            }
+            ActiveInput::AiBaseUrl => {
+                self.config.ai_sub.base_url.clear();
+                self.sync_ai_config_after_edit(false);
+            }
+            ActiveInput::None => return,
+        }
+        self.active_input = target;
+        if let Some(w) = window {
+            w.focus(&self.focus_handle, cx);
+        }
         cx.notify();
     }
 
@@ -10856,6 +11806,7 @@ impl AetherApp {
             self.palette_query.clear();
             self.palette_selected = 0;
             self.active_input = ActiveInput::CommandPalette;
+            self.input_select_all = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -10865,6 +11816,7 @@ impl AetherApp {
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.input_select_all = false;
         if self.active_input == ActiveInput::CommandPalette {
             self.active_input = ActiveInput::None;
         }
@@ -10894,6 +11846,207 @@ impl AetherApp {
         .detach();
     }
 
+    fn on_active_input_edited(&mut self, sanitize_ai_url: bool, cx: &mut Context<Self>) {
+        if Self::is_ai_config_input(self.active_input) {
+            self.sync_ai_config_after_edit(sanitize_ai_url);
+        }
+        if self.active_input == ActiveInput::TopSearch {
+            self.search_selected_idx = None;
+            self.trigger_search(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn handle_active_text_input_key(
+        &mut self,
+        event: &KeyDownEvent,
+        ctrl_shortcut: bool,
+        allow_printable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+
+        if key == "tab" {
+            self.input_select_all = false;
+            if Self::is_ai_config_input(self.active_input) {
+                self.config.ai_sub.sanitize();
+                self.persist_config_async();
+            }
+            match self.active_input {
+                ActiveInput::LoginEmail => self.active_input = ActiveInput::LoginPassword,
+                ActiveInput::LoginPassword => self.active_input = ActiveInput::LoginEmail,
+                ActiveInput::AiModel => {
+                    self.active_input =
+                        if self.config.ai_sub.provider == AiSubtitleProvider::Ollama {
+                            ActiveInput::AiBaseUrl
+                        } else {
+                            ActiveInput::AiApiKey
+                        };
+                }
+                ActiveInput::AiApiKey => {
+                    self.active_input = if matches!(
+                        self.config.ai_sub.provider,
+                        AiSubtitleProvider::Ollama
+                            | AiSubtitleProvider::OpenAiCompatible
+                            | AiSubtitleProvider::Auto
+                    ) {
+                        ActiveInput::AiBaseUrl
+                    } else {
+                        ActiveInput::AiModel
+                    };
+                }
+                ActiveInput::AiBaseUrl => self.active_input = ActiveInput::AiModel,
+                _ => {}
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // Keyboard result navigation on `Route::Search` (`Up` / `Down`)
+        if self.active_input == ActiveInput::TopSearch
+            && matches!(self.route, Route::Search)
+            && !ctrl_shortcut
+            && (key == "down" || key == "up")
+        {
+            self.ensure_view_caches();
+            let len = self.cached_search_filtered.len();
+            if len > 0 {
+                self.search_selected_idx = Some(match (key, self.search_selected_idx) {
+                    ("down", None) => 0,
+                    ("down", Some(i)) => (i + 1) % len,
+                    ("up", None) | ("up", Some(0)) => len - 1,
+                    ("up", Some(i)) => i - 1,
+                    _ => 0,
+                });
+                self.input_select_all = false;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "enter" {
+            self.input_select_all = false;
+            match self.active_input {
+                ActiveInput::TopSearch => {
+                    self.ensure_view_caches();
+                    if let Some(idx) = self.search_selected_idx {
+                        if let Some(item) = self.cached_search_filtered.get(idx).cloned() {
+                            self.search_selected_idx = None;
+                            self.open_detail(item.media_type, item.id, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    self.trigger_search_immediate(cx);
+                }
+                ActiveInput::DiscoverTopic => self.apply_discover_custom_topic(cx),
+                ActiveInput::NewCollection => self.create_library_collection(cx),
+                ActiveInput::LoginEmail => {
+                    self.active_input = ActiveInput::LoginPassword;
+                    cx.notify();
+                }
+                ActiveInput::LoginPassword => self.submit_stremio_login(cx),
+                ActiveInput::CustomAddonUrl => self.install_custom_addon(cx),
+                ActiveInput::LibrarySearch => {
+                    self.active_input = ActiveInput::None;
+                    cx.notify();
+                }
+                ActiveInput::AiApiKey | ActiveInput::AiModel | ActiveInput::AiBaseUrl => {
+                    self.sync_ai_config_after_edit(true);
+                    self.active_input = ActiveInput::None;
+                    cx.notify();
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if ctrl_shortcut && key.eq_ignore_ascii_case("a") {
+            if !self.active_input_text().is_empty() {
+                self.input_select_all = true;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if ctrl_shortcut && key.eq_ignore_ascii_case("c") {
+            let text = self.active_input_text().to_string();
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if ctrl_shortcut && key.eq_ignore_ascii_case("x") {
+            let text = self.active_input_text().to_string();
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.active_input_mut().clear();
+                self.input_select_all = false;
+                self.on_active_input_edited(true, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if ctrl_shortcut && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                if self.input_select_all {
+                    self.active_input_mut().clear();
+                    self.input_select_all = false;
+                }
+                self.active_input_mut().push_str(&clean);
+                self.on_active_input_edited(true, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "backspace" {
+            if self.input_select_all {
+                self.active_input_mut().clear();
+                self.input_select_all = false;
+            } else if ctrl_shortcut {
+                delete_prev_word(self.active_input_mut());
+            } else {
+                self.active_input_mut().pop();
+            }
+            self.on_active_input_edited(false, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "delete" {
+            if self.input_select_all {
+                self.active_input_mut().clear();
+                self.input_select_all = false;
+                self.on_active_input_edited(false, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if allow_printable {
+            if let Some(ch) = extract_printable_input(ks) {
+                if self.input_select_all {
+                    self.active_input_mut().clear();
+                    self.input_select_all = false;
+                }
+                self.active_input_mut().push_str(&ch);
+                self.on_active_input_edited(false, cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -10902,11 +12055,16 @@ impl AetherApp {
     ) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
-        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        // Turkish / European Windows AltGr sends `control && alt && !platform`.
+        // Separate AltGr from genuine Ctrl shortcuts so `@, #, $, ₺, €, [, ], {, }, \, |, ~` always type!
+        let is_altgr = ks.modifiers.control && ks.modifiers.alt && !ks.modifiers.platform;
+        let ctrl_shortcut = (ks.modifiers.control && !ks.modifiers.alt) || ks.modifiers.platform;
+        let allow_printable = event.prefer_character_input || is_altgr || !ctrl_shortcut;
 
         // Global Ctrl+K Command Palette toggle
-        if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
+        if ctrl_shortcut && key.eq_ignore_ascii_case("k") {
             self.toggle_palette(window, cx);
+            cx.stop_propagation();
             return;
         }
 
@@ -10921,12 +12079,23 @@ impl AetherApp {
             } else if self.open_dropdown != OpenDropdown::None {
                 self.close_dropdown(cx);
             } else if self.active_input != ActiveInput::None {
+                if self.active_input == ActiveInput::TopSearch
+                    && matches!(self.route, Route::Search)
+                    && !self.search_query.is_empty()
+                {
+                    // First Escape clears the search query while keeping Search input ready!
+                    self.clear_search(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if Self::is_ai_config_input(self.active_input) {
                     self.config.ai_sub.sanitize();
                     self.persist_config_async();
                 }
                 self.active_input = ActiveInput::None;
+                self.input_select_all = false;
                 self.creating_collection = false;
+                cx.stop_propagation();
                 cx.notify();
             } else if self.hover_stage_summary.is_some() || self.hover_stage_detail.is_some() {
                 self.close_hover_stage(cx);
@@ -10964,7 +12133,7 @@ impl AetherApp {
         }
 
         // Alt+Left / Alt+Right browser-style Back / Forward history on browse routes
-        if ks.modifiers.alt && !ctrl_or_cmd && !matches!(self.route, Route::Player) {
+        if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform && !matches!(self.route, Route::Player) {
             if key == "left" {
                 self.go_back(cx);
                 return;
@@ -10987,6 +12156,7 @@ impl AetherApp {
                         };
                         cx.notify();
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "down" => {
@@ -10994,6 +12164,7 @@ impl AetherApp {
                         self.palette_selected = (self.palette_selected + 1) % items.len();
                         cx.notify();
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "enter" => {
@@ -11003,32 +12174,43 @@ impl AetherApp {
                         .cloned()
                     {
                         execute_palette_action(self, item.action, cx);
+                        if matches!(self.route, Route::Search) {
+                            window.focus(&self.focus_handle, cx);
+                        }
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "backspace" => {
-                    self.palette_query.pop();
+                    if ctrl_shortcut {
+                        delete_prev_word(&mut self.palette_query);
+                    } else {
+                        self.palette_query.pop();
+                    }
                     self.palette_selected = 0;
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 _ => {}
             }
 
-            if ctrl_or_cmd && key.eq_ignore_ascii_case("v") {
+            if ctrl_shortcut && key.eq_ignore_ascii_case("v") {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     self.palette_query.push_str(&clean);
                     self.palette_selected = 0;
                     cx.notify();
                 }
+                cx.stop_propagation();
                 return;
             }
 
-            if !ctrl_or_cmd {
+            if allow_printable {
                 if let Some(ch) = extract_printable_input(ks) {
                     self.palette_query.push_str(&ch);
                     self.palette_selected = 0;
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }
@@ -11037,126 +12219,49 @@ impl AetherApp {
 
         // Active text field input handling
         if self.active_input != ActiveInput::None {
-            if key == "tab" {
-                if Self::is_ai_config_input(self.active_input) {
-                    self.config.ai_sub.sanitize();
-                    self.persist_config_async();
-                }
-                match self.active_input {
-                    ActiveInput::LoginEmail => self.active_input = ActiveInput::LoginPassword,
-                    ActiveInput::LoginPassword => self.active_input = ActiveInput::LoginEmail,
-                    ActiveInput::AiModel => {
-                        self.active_input =
-                            if self.config.ai_sub.provider == AiSubtitleProvider::Ollama {
-                                ActiveInput::AiBaseUrl
-                            } else {
-                                ActiveInput::AiApiKey
-                            };
-                    }
-                    ActiveInput::AiApiKey => {
-                        self.active_input = if matches!(
-                            self.config.ai_sub.provider,
-                            AiSubtitleProvider::Ollama
-                                | AiSubtitleProvider::OpenAiCompatible
-                                | AiSubtitleProvider::Auto
-                        ) {
-                            ActiveInput::AiBaseUrl
-                        } else {
-                            ActiveInput::AiModel
-                        };
-                    }
-                    ActiveInput::AiBaseUrl => self.active_input = ActiveInput::AiModel,
-                    _ => {}
-                }
-                cx.notify();
-                return;
-            }
-
-            if key == "enter" {
-                match self.active_input {
-                    ActiveInput::TopSearch => self.trigger_search(cx),
-                    ActiveInput::DiscoverTopic => self.apply_discover_custom_topic(cx),
-                    ActiveInput::NewCollection => self.create_library_collection(cx),
-                    ActiveInput::LoginEmail => {
-                        self.active_input = ActiveInput::LoginPassword;
-                        cx.notify();
-                    }
-                    ActiveInput::LoginPassword => self.submit_stremio_login(cx),
-                    ActiveInput::CustomAddonUrl => self.install_custom_addon(cx),
-                    ActiveInput::LibrarySearch => {
-                        self.active_input = ActiveInput::None;
-                        cx.notify();
-                    }
-                    ActiveInput::AiApiKey | ActiveInput::AiModel | ActiveInput::AiBaseUrl => {
-                        self.sync_ai_config_after_edit(true);
-                        self.active_input = ActiveInput::None;
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-                return;
-            }
-
-            if key == "backspace" {
-                if ctrl_or_cmd {
-                    self.active_input_mut().clear();
-                } else {
-                    self.active_input_mut().pop();
-                }
-                if Self::is_ai_config_input(self.active_input) {
-                    self.sync_ai_config_after_edit(false);
-                }
-                if self.active_input == ActiveInput::TopSearch {
-                    self.trigger_search(cx);
-                } else {
-                    cx.notify();
-                }
-                return;
-            }
-
-            if ctrl_or_cmd && key.eq_ignore_ascii_case("v") {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                    self.active_input_mut().push_str(&clean);
-                    if Self::is_ai_config_input(self.active_input) {
-                        self.sync_ai_config_after_edit(true);
-                    }
-                    if self.active_input == ActiveInput::TopSearch {
-                        self.trigger_search(cx);
-                    } else {
-                        cx.notify();
-                    }
-                }
-                return;
-            }
-
-            if !ctrl_or_cmd {
-                if let Some(ch) = extract_printable_input(ks) {
-                    self.active_input_mut().push_str(&ch);
-                    if Self::is_ai_config_input(self.active_input) {
-                        self.sync_ai_config_after_edit(false);
-                    }
-                    if self.active_input == ActiveInput::TopSearch {
-                        self.trigger_search(cx);
-                    } else {
-                        cx.notify();
-                    }
-                }
-            }
+            self.handle_active_text_input_key(event, ctrl_shortcut, allow_printable, cx);
             return;
         }
 
         // Quick `/` shortcut opens Search Hub cleanly on browse routes
-        if !ctrl_or_cmd
+        if !ctrl_shortcut
+            && !ks.modifiers.alt
             && !matches!(self.route, Route::Player)
             && (key == "/" || ks.key_char.as_deref() == Some("/"))
         {
             self.open_search_route(Some(window), cx);
+            cx.stop_propagation();
             return;
         }
 
-        // Ctrl-modified Cinema Player shortcuts (MUST sit BEFORE the `!ctrl_or_cmd` block!)
-        if matches!(self.route, Route::Player) && ctrl_or_cmd && !ks.modifiers.alt {
+        // Auto-capture typing on `Route::Search` whenever no modal blocks input (zero dead-keyboard states!)
+        let modal_blocking_search = self.palette_open
+            || self.person_drawer_open
+            || self.libmpv_guide_open
+            || self.open_dropdown == OpenDropdown::StremioEmailModal
+            || self.open_dropdown == OpenDropdown::LibraryStatsModal
+            || self.creating_collection;
+        if matches!(self.route, Route::Search)
+            && self.active_input == ActiveInput::None
+            && !modal_blocking_search
+        {
+            let should_capture = (allow_printable && extract_printable_input(ks).is_some())
+                || (key == "backspace" && !self.search_query.is_empty())
+                || (ctrl_shortcut && key.eq_ignore_ascii_case("v"))
+                || ((key == "down" || key == "up") && !self.search_results.is_empty())
+                || (key == "enter" && !self.search_query.trim().is_empty());
+            if should_capture {
+                self.open_dropdown = OpenDropdown::None;
+                self.active_input = ActiveInput::TopSearch;
+                self.input_select_all = false;
+                window.focus(&self.focus_handle, cx);
+                self.handle_active_text_input_key(event, ctrl_shortcut, allow_printable, cx);
+                return;
+            }
+        }
+
+        // Ctrl-modified Cinema Player shortcuts (MUST sit BEFORE the `!ctrl_shortcut` block!)
+        if matches!(self.route, Route::Player) && ctrl_shortcut && !ks.modifiers.alt {
             if ks.modifiers.shift && key.eq_ignore_ascii_case("s") {
                 self.mpv_capture_screenshot(ScreenshotMode::Video, cx);
                 return;
@@ -11172,10 +12277,10 @@ impl AetherApp {
         }
 
         // Full Player Keyboard Shortcuts (Route::Player or active playback)
-        if !ctrl_or_cmd
+        if !ctrl_shortcut
             && !ks.modifiers.alt
             && (matches!(self.route, Route::Player)
-                || self.mpv_state.window_open
+                || self.has_active_playback_session()
                 || self.player_bar_expanded)
         {
             let lower_key = key.to_ascii_lowercase();
@@ -11306,6 +12411,23 @@ impl AetherApp {
         }
     }
 
+    fn active_input_text(&self) -> &str {
+        match self.active_input {
+            ActiveInput::TopSearch => &self.search_query,
+            ActiveInput::DiscoverTopic => &self.discover_custom_topic,
+            ActiveInput::CommandPalette => &self.palette_query,
+            ActiveInput::NewCollection => &self.new_collection_input,
+            ActiveInput::LoginEmail => &self.login_email,
+            ActiveInput::LoginPassword => &self.login_password,
+            ActiveInput::CustomAddonUrl => &self.custom_addon_url,
+            ActiveInput::LibrarySearch => &self.library_filter.query,
+            ActiveInput::AiApiKey => &self.config.ai_sub.api_key,
+            ActiveInput::AiModel => &self.config.ai_sub.model,
+            ActiveInput::AiBaseUrl => &self.config.ai_sub.base_url,
+            ActiveInput::None => "",
+        }
+    }
+
     fn active_input_mut(&mut self) -> &mut String {
         match self.active_input {
             ActiveInput::TopSearch => &mut self.search_query,
@@ -11359,6 +12481,10 @@ fn extract_printable_input(ks: &gpui::Keystroke) -> Option<String> {
             return Some(kc.clone());
         }
     }
+    // Never synthesize raw key names when Alt / AltGr produced no character
+    if ks.modifiers.alt {
+        return None;
+    }
     if ks.key == "space" {
         return Some(" ".to_string());
     }
@@ -11393,6 +12519,10 @@ impl Render for AetherApp {
             self.cancel_pending_hover_dwell();
         }
         self.window_active = win_active;
+        // GPUI root dispatch focus recovery (guards against Alt-Tab / OS dialog focus drops)
+        if win_active && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
 
         let desired_title = compute_window_title(
             &self.route,
@@ -11846,6 +12976,12 @@ pub fn launch(app: Application) {
     let args: Vec<String> = std::env::args().collect();
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
     let windowed = args.iter().any(|a| a == "--windowed");
+    let demo_showcase = args.iter().any(|a| a == "--demo-showcase");
+    let trailer_seek_arg = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--trailer-seek="))
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
     let start_route = args
         .iter()
         .find_map(|a| a.strip_prefix("--route="))
@@ -11940,29 +13076,40 @@ pub fn launch(app: Application) {
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
 
-    // Load AppConfig ONCE and pre-load disk stores + translation/reviews caches on a parallel
-    // background thread BEFORE `app.run(...)` initializes D3D11/WindowsPlatform (~50-90ms overlap).
-    let initial_config = AppConfig::load();
+    // Load AppConfig ONCE (or use zero-PII default in `--demo-showcase` mode) and pre-load
+    // disk stores + translation/reviews caches in parallel BEFORE `app.run(...)` initializes D3D11.
+    let initial_config = if demo_showcase {
+        AppConfig::default()
+    } else {
+        AppConfig::load()
+    };
     let launch_maximized = initial_config.start_maximized && !windowed && !smoke_test;
     let preload_handle = std::thread::Builder::new()
         .name("aether-startup-preload".to_string())
-        .spawn(|| {
-            let session_h = std::thread::spawn(StremioSession::load);
-            let library_h = std::thread::spawn(LibraryStore::load);
-            let catalog_h = std::thread::spawn(CatalogCache::load);
+        .spawn(move || {
             let tr_h = std::thread::spawn(crate::core::translate::warm_cache);
             let rev_h = std::thread::spawn(crate::api::reviews::warm_cache);
+            let data = if demo_showcase {
+                PreloadedStartupData::demo_showcase()
+            } else {
+                let session_h = std::thread::spawn(StremioSession::load);
+                let library_h = std::thread::spawn(LibraryStore::load);
+                let catalog_h = std::thread::spawn(CatalogCache::load);
 
-            let session = session_h.join().unwrap_or_else(|_| StremioSession::load());
-            let library = library_h.join().unwrap_or_else(|_| LibraryStore::load());
-            let catalog_cache = catalog_h.join().unwrap_or_else(|_| CatalogCache::load());
+                let session = session_h.join().unwrap_or_else(|_| StremioSession::load());
+                let library = library_h.join().unwrap_or_else(|_| LibraryStore::load());
+                let catalog_cache = catalog_h.join().unwrap_or_else(|_| CatalogCache::load());
+                PreloadedStartupData {
+                    config: None,
+                    session,
+                    library,
+                    catalog_cache,
+                    demo_showcase: false,
+                }
+            };
             let _ = tr_h.join();
             let _ = rev_h.join();
-            PreloadedStartupData {
-                session,
-                library,
-                catalog_cache,
-            }
+            data
         })
         .ok();
 
@@ -12011,13 +13158,26 @@ pub fn launch(app: Application) {
                             view.config.theme = tid;
                         }
                     }
-                    let effective_demo_player = demo_player.or_else(|| {
-                        if demo_player_popover.is_some() || demo_player_chapters {
-                            Some(DemoPlayerMode::Default)
-                        } else {
-                            None
-                        }
-                    });
+                    let showcase_live_trailer = demo_showcase && start_trailer.is_some();
+                    if showcase_live_trailer {
+                        view.showcase_cinema_overlay =
+                            demo_player.or(Some(DemoPlayerMode::Default));
+                        view.showcase_trailer_seek_sec = trailer_seek_arg.unwrap_or(22.0);
+                    } else if let Some(seek_s) = trailer_seek_arg {
+                        view.showcase_trailer_seek_sec = seek_s;
+                    }
+
+                    let effective_demo_player = if showcase_live_trailer {
+                        None
+                    } else {
+                        demo_player.or_else(|| {
+                            if demo_player_popover.is_some() || demo_player_chapters {
+                                Some(DemoPlayerMode::Default)
+                            } else {
+                                None
+                            }
+                        })
+                    };
                     if let Some(demo_mode) = effective_demo_player {
                         view.start_demo_player(demo_mode, window, cx);
                         if let Some(pop) = demo_player_popover {
@@ -12198,6 +13358,7 @@ pub fn launch(app: Application) {
 
 impl Drop for AetherApp {
     fn drop(&mut self) {
+        self.mpv.close_window();
         shutdown_managed_streaming_server();
     }
 }
@@ -12876,6 +14037,204 @@ mod tests {
         assert!(!is_safe_release_download_url(
             "https://github.com/TReaperTR/aether-player/releases&calc"
         ));
+    }
+
+    #[test]
+    fn demo_showcase_startup_data_is_strictly_zero_pii() {
+        let data = PreloadedStartupData::demo_showcase();
+        assert!(data.demo_showcase);
+        assert!(
+            !data.session.is_authenticated(),
+            "demo_showcase must never be authenticated"
+        );
+        assert!(data.session.email.is_empty());
+        assert!(data.session.username.is_none());
+        assert!(data.session.user_id.is_none());
+        assert!(data.library.entries.is_empty());
+        assert!(data.library.collections.is_empty());
+        let cfg = data
+            .config
+            .as_ref()
+            .expect("demo_showcase must provide default AppConfig");
+        assert!(cfg.ai_sub.api_key.is_empty());
+        assert_eq!(cfg.theme, ThemeId::Fusion);
+    }
+
+    #[test]
+    fn delete_prev_word_handles_spaces_and_unicode() {
+        let mut s = "Breaking Bad   ".to_string();
+        delete_prev_word(&mut s);
+        assert_eq!(s, "Breaking ");
+        delete_prev_word(&mut s);
+        assert_eq!(s, "");
+        delete_prev_word(&mut s);
+        assert_eq!(s, "");
+
+        let mut tr = "kış uykusu".to_string();
+        delete_prev_word(&mut tr);
+        assert_eq!(tr, "kış ");
+    }
+
+    #[test]
+    fn turkish_windows_altgr_extracts_printable_and_does_not_trigger_ctrl_shortcut() {
+        let ks = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control: true,
+                alt: true,
+                shift: false,
+                platform: false,
+                function: false,
+            },
+            key: "q".to_string(),
+            key_char: Some("@".to_string()),
+        };
+        let is_altgr = ks.modifiers.control && ks.modifiers.alt && !ks.modifiers.platform;
+        let ctrl_shortcut = (ks.modifiers.control && !ks.modifiers.alt) || ks.modifiers.platform;
+        assert!(is_altgr);
+        assert!(!ctrl_shortcut);
+        assert_eq!(extract_printable_input(&ks).as_deref(), Some("@"));
+
+        // Plain Alt+q with no key_char must NOT synthesize a raw letter
+        let plain_alt = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control: false,
+                alt: true,
+                shift: false,
+                platform: false,
+                function: false,
+            },
+            key: "q".to_string(),
+            key_char: None,
+        };
+        assert_eq!(extract_printable_input(&plain_alt), None);
+    }
+
+    #[test]
+    fn stream_ram_cache_enforces_300s_ttl_and_40_entry_oldest_eviction() {
+        let mut cache: HashMap<StreamCacheKey, CachedStreamEntry> = HashMap::new();
+        let base = Instant::now();
+        let mk_key = |i: usize| StreamCacheKey {
+            media_type: "movie".to_string(),
+            video_id: format!("tt{i:07}"),
+            has_debrid: false,
+            stream_profile: StreamProfile::Balanced,
+            preferred_lang: PreferredLang::default(),
+        };
+
+        for i in 0..45 {
+            stream_ram_cache_insert(
+                &mut cache,
+                mk_key(i),
+                AddonStreamFetchReport::default(),
+                StreamRankResult::default(),
+                base + Duration::from_secs(i as u64),
+            );
+        }
+        assert_eq!(cache.len(), STREAM_RAM_CACHE_MAX_ENTRIES);
+        // Oldest 5 entries (0..5) must have been evicted
+        for i in 0..5 {
+            assert!(stream_ram_cache_get(&mut cache, &mk_key(i), base + Duration::from_secs(60)).is_none());
+        }
+        // Recent entry hits within TTL
+        assert!(stream_ram_cache_get(&mut cache, &mk_key(44), base + Duration::from_secs(100)).is_some());
+        // Expires at >= 300s
+        assert!(stream_ram_cache_get(&mut cache, &mk_key(44), base + Duration::from_secs(344)).is_none());
+    }
+
+    #[test]
+    fn speculative_video_id_matches_movie_resume_and_s1e1_defaults() {
+        let mut lib = LibraryStore {
+            version: 1,
+            entries: HashMap::new(),
+            collections: Vec::new(),
+        };
+        assert_eq!(
+            compute_speculative_video_id("movie", "tt15239678", None, &lib),
+            (1, None, "tt15239678".to_string())
+        );
+        assert_eq!(
+            compute_speculative_video_id("series", "tt12637874", None, &lib),
+            (1, Some((1, 1)), "tt12637874:1:1".to_string())
+        );
+        lib.update_playback_progress(
+            "tt12637874",
+            "series",
+            "Fallout",
+            None,
+            None,
+            Some(1),
+            Some(4),
+            120.0,
+            3600.0,
+        );
+        assert_eq!(
+            compute_speculative_video_id("series", "tt12637874", None, &lib),
+            (1, Some((1, 4)), "tt12637874:1:4".to_string())
+        );
+        assert_eq!(
+            compute_speculative_video_id(
+                "series",
+                "tt12637874",
+                Some(&(2, 3, "tt12637874:2:3".to_string())),
+                &lib
+            ),
+            (2, Some((2, 3)), "tt12637874:2:3".to_string())
+        );
+    }
+
+    #[test]
+    fn merge_search_items_dedup_enriches_primary_hits_without_duplicates() {
+        let primary = vec![MetaSummary {
+            id: "tt15239678".to_string(),
+            media_type: "movie".to_string(),
+            name: "Dune: Part Two".to_string(),
+            poster: Some("https://imdb.example/poster.jpg".to_string()),
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2024".to_string()),
+            imdb_rating: None,
+            genres: Vec::new(),
+            runtime: None,
+        }];
+        let secondary = vec![
+            MetaSummary {
+                id: "tt15239678".to_string(),
+                media_type: "movie".to_string(),
+                name: "Dune: Part Two".to_string(),
+                poster: Some("https://cm.example/poster.jpg".to_string()),
+                background: Some("https://cm.example/bg.jpg".to_string()),
+                logo: None,
+                description: Some("Epic sci-fi".to_string()),
+                release_info: Some("2024".to_string()),
+                imdb_rating: Some("8.5".to_string()),
+                genres: vec!["Sci-Fi".to_string()],
+                runtime: Some("166 min".to_string()),
+            },
+            MetaSummary {
+                id: "tt1160419".to_string(),
+                media_type: "movie".to_string(),
+                name: "Dune".to_string(),
+                poster: None,
+                background: None,
+                logo: None,
+                description: None,
+                release_info: Some("2021".to_string()),
+                imdb_rating: Some("8.0".to_string()),
+                genres: Vec::new(),
+                runtime: None,
+            },
+        ];
+        let merged = merge_search_items_dedup(&primary, &secondary);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "tt15239678");
+        assert_eq!(
+            merged[0].poster.as_deref(),
+            Some("https://imdb.example/poster.jpg")
+        );
+        assert_eq!(merged[0].imdb_rating.as_deref(), Some("8.5"));
+        assert_eq!(merged[0].description.as_deref(), Some("Epic sci-fi"));
+        assert_eq!(merged[1].id, "tt1160419");
     }
 
     #[test]

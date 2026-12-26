@@ -6,10 +6,10 @@ use crate::app::{ActiveInput, AetherApp, DiscoverCatalogSource, OpenDropdown};
 use crate::ui::home::render_skeleton_row_responsive;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    compute_responsive_poster_card_size, format_tr_number, icon_close, icon_search_glass,
-    icon_shuffle, render_active_filter_chip, render_cinema_poster_card_sized,
-    render_dropdown_trigger, render_popover_item, render_popover_menu, render_text_tab,
-    truncate_words,
+    compute_responsive_poster_card_size, format_tr_number, icon_search_glass, icon_shuffle,
+    render_active_filter_chip, render_cinema_poster_card_sized, render_dropdown_trigger,
+    render_popover_item, render_popover_menu, render_pro_text_input, render_text_tab,
+    truncate_words, ProTextInputSpec,
 };
 
 /// 17 curated Turkish genres mapped cleanly to verified Cinemeta v3 & IMDb genre names.
@@ -149,7 +149,7 @@ pub fn render_discover(
                 .h(t.s(48.0))
                 .px(t.s(28.0))
                 .border_b_1()
-                .border_color(t.border_subtle)
+                .border_color(t.border_hairline)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -836,18 +836,6 @@ fn render_discover_theme_popover(
     let cta_hover = t.cta_bg_hover;
     let hover_bg = t.bg_surface_hover;
 
-    let input_display = if app.discover_custom_topic.is_empty() {
-        if topic_focused {
-            "Örn. post-apokaliptik, zaman yolculuğu...|".to_string()
-        } else {
-            "Örn. post-apokaliptik, zaman yolculuğu...".to_string()
-        }
-    } else if topic_focused {
-        format!("{}|", app.discover_custom_topic)
-    } else {
-        app.discover_custom_topic.clone()
-    };
-
     let body = div()
         .p(px(4.0))
         .flex()
@@ -861,79 +849,37 @@ fn render_discover_theme_popover(
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    div()
-                        .id("pop-disc-topic-input")
-                        .flex_1()
-                        .min_w_0()
-                        .h(t.s(34.0))
-                        .px(t.s(10.0))
-                        .rounded(px(8.0))
-                        .bg(t.bg_base)
-                        .border_1()
-                        .border_color(if topic_focused {
-                            t.border_focus
-                        } else {
-                            t.border_subtle
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.focus_input(ActiveInput::DiscoverTopic, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(icon_search_glass(
-                                    t.s(12.5),
-                                    if topic_focused {
-                                        t.text_primary
-                                    } else {
-                                        t.text_muted
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(t.s(12.0))
-                                        .text_color(if app.discover_custom_topic.is_empty() {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
-                                        })
-                                        .child(input_display),
-                                ),
+                    render_pro_text_input(
+                        ProTextInputSpec::new(
+                            "pop-disc-topic-input",
+                            ActiveInput::DiscoverTopic,
+                            &app.discover_custom_topic,
+                            "Örn. post-apokaliptik, zaman yolculuğu...",
+                            app,
+                            t,
                         )
-                        .when(topic_has_text, |el| {
-                            el.child(
-                                div()
-                                    .id("pop-disc-topic-clear")
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.discover_custom_topic.clear();
-                                        cx.notify();
-                                    }))
-                                    .child(icon_close(t.s(9.5), t.text_muted)),
-                            )
-                        }),
+                        .height(t.s(34.0))
+                        .radius(px(8.0))
+                        .font_size(t.s(12.0))
+                        .px_pad(t.s(10.0))
+                        .bg(t.bg_base)
+                        .bg_focused(t.bg_base)
+                        .border(t.border_subtle)
+                        .leading_icon(icon_search_glass(
+                            t.s(12.5),
+                            if topic_focused {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            },
+                        ))
+                        .show_clear_button(true)
+                        .close_dropdown_on_focus(false),
+                        t,
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w_0(),
                 )
                 .child(
                     div()

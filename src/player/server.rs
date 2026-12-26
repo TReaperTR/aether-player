@@ -22,6 +22,26 @@ pub const DEFAULT_STREAMING_SERVER_PORT: u16 = 11470;
 const AUTO_START_POLL_INTERVAL_MS: u64 = 150;
 const AUTO_START_TIMEOUT_SECS: u64 = 10;
 const WARM_CREATE_TIMEOUT_MS: u64 = 1800;
+const MAX_MERGED_TRACKERS: usize = 28;
+
+/// Empirically live-verified public BitTorrent trackers (12 fast BEP-15 UDP + 2 reliable HTTP/S)
+/// merged into every torrent stream so `server.js` never falls back to DHT-only peer discovery.
+pub const VERIFIED_PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.edkj.club:6969/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "udp://tracker.ixuexi.click:6969/announce",
+    "udp://tracker.t-rb.org:6969/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.corpscorp.online:80/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "http://tracker.gbitt.info:80/announce",
+];
 
 /// Discovered local Stremio Streaming Server executable & launch configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -807,40 +827,14 @@ impl StreamingBridge {
     /// Best-effort pre-registration of a torrent's trackers & DHT via
     /// `POST {base_url}/{infoHash}/create` before `libmpv` opens `GET /{infoHash}/{fileIdx}`.
     ///
-    /// Returns `true` if the streaming server confirmed metadata readiness within the short
-    /// warm-up window, or `false` if the request timed out (the engine and its trackers remain
-    /// registered on `server.js` either way so playback proceeds without extra delay).
+    /// Always merges [`VERIFIED_PUBLIC_TRACKERS`] + `dht:{infoHash}` into both `torrent.announce`
+    /// and `peerSearch.sources` (`min: 60`, `max: 200`) so `/create` never overwrites `server.js`
+    /// `defaultTrackers` with empty/DHT-only sources.
     pub async fn warm_register_torrent_async(&self, info_hash: &str, sources: &[String]) -> bool {
         let Ok(normalized) = normalize_info_hash(info_hash) else {
             return false;
         };
-        let trackers = extract_tracker_urls(sources);
-        let mut peer_sources: Vec<String> = trackers
-            .iter()
-            .map(|t| format!("tracker:{t}"))
-            .collect();
-        for src in sources {
-            let trimmed = src.trim();
-            if trimmed.starts_with("dht:") && !peer_sources.iter().any(|s| s == trimmed) {
-                peer_sources.push(trimmed.to_string());
-            }
-        }
-        let default_dht = format!("dht:{normalized}");
-        if !peer_sources.iter().any(|s| s == &default_dht) {
-            peer_sources.push(default_dht);
-        }
-
-        let payload = json!({
-            "torrent": {
-                "infoHash": normalized,
-                "announce": trackers,
-            },
-            "peerSearch": {
-                "min": 40,
-                "max": 150,
-                "sources": peer_sources,
-            }
-        });
+        let payload = build_warm_create_payload(&normalized, sources);
 
         let url = format!("{}/{}/create", self.base_url, normalized);
         match self
@@ -857,7 +851,10 @@ impl StreamingBridge {
     }
 
     /// Resolves a torrent `infoHash` + optional `fileIdx` into a playable
-    /// `http://127.0.0.1:11470/{infoHash}/{fileIdx}` URL (with optional tracker query params).
+    /// `http://127.0.0.1:11470/{infoHash}/{fileIdx}?tr=tracker%3A...&tr=dht%3A{hash}` URL.
+    ///
+    /// Keeps the `tracker:` prefix on every `?tr=` entry and appends `dht:{infoHash}` because
+    /// Stremio `server.js` `PeerSearch` matches `^tracker:` and drops bare URLs as `void 0`.
     pub fn resolve_torrent_url(
         &self,
         info_hash: &str,
@@ -868,17 +865,20 @@ impl StreamingBridge {
         let idx = file_idx.unwrap_or(-1);
         let mut url = format!("{}/{}/{}", self.base_url, normalized_hash, idx);
 
-        let trackers = extract_tracker_urls(sources);
+        let trackers = merge_tracker_urls(Some(sources));
+        let mut peer_sources: Vec<String> = trackers
+            .iter()
+            .map(|tr| format!("tracker:{tr}"))
+            .collect();
+        peer_sources.push(format!("dht:{normalized_hash}"));
 
-        if !trackers.is_empty() {
-            let query = trackers
-                .iter()
-                .map(|tr| format!("tr={}", urlencoding::encode(tr)))
-                .collect::<Vec<_>>()
-                .join("&");
-            url.push('?');
-            url.push_str(&query);
-        }
+        let query = peer_sources
+            .iter()
+            .map(|src| format!("tr={}", urlencoding::encode(src)))
+            .collect::<Vec<_>>()
+            .join("&");
+        url.push('?');
+        url.push_str(&query);
 
         Ok(url)
     }
@@ -1055,33 +1055,110 @@ impl Default for StreamingBridge {
 // Parsing & Normalization Helpers
 // ============================================================================
 
-fn extract_tracker_urls(sources: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for src in sources {
-        let trimmed = src.trim();
-        let candidate = if let Some(rest) = trimmed.strip_prefix("tracker:") {
-            let t = rest.trim();
-            if !t.is_empty() {
-                Some(t)
-            } else {
-                None
-            }
-        } else if trimmed.starts_with("udp://")
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("wss://")
-        {
-            Some(trimmed)
-        } else {
-            None
-        };
-        if let Some(tr) = candidate {
-            if !out.iter().any(|existing| existing == tr) {
-                out.push(tr.to_string());
+fn normalize_tracker_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("tracker:") {
+        trimmed[8..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if lower.starts_with("udp://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("wss://")
+    {
+        Some(stripped.to_string())
+    } else {
+        None
+    }
+}
+
+/// Merges normalized stream tracker URLs with [`VERIFIED_PUBLIC_TRACKERS`],
+/// deduplicated case-insensitively and capped at 28 trackers.
+pub fn merge_tracker_urls(sources: Option<&[String]>) -> Vec<String> {
+    let mut stream_trackers: Vec<String> = Vec::new();
+    if let Some(srcs) = sources {
+        for src in srcs {
+            if let Some(tr) = normalize_tracker_url(src) {
+                if !stream_trackers
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&tr))
+                {
+                    stream_trackers.push(tr);
+                }
             }
         }
     }
+
+    let mut out: Vec<String> = Vec::with_capacity(MAX_MERGED_TRACKERS);
+    let reserved_for_verified = VERIFIED_PUBLIC_TRACKERS.len().min(MAX_MERGED_TRACKERS);
+    let primary_stream_budget = MAX_MERGED_TRACKERS.saturating_sub(reserved_for_verified);
+
+    // 1. Add up to `primary_stream_budget` stream-provided trackers first
+    let mut overflow_stream: Vec<String> = Vec::new();
+    for tr in stream_trackers {
+        if out.len() < primary_stream_budget {
+            out.push(tr);
+        } else {
+            overflow_stream.push(tr);
+        }
+    }
+
+    // 2. Always guarantee all empirically live-verified public trackers are present
+    for &verified in VERIFIED_PUBLIC_TRACKERS {
+        if out.len() >= MAX_MERGED_TRACKERS {
+            break;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(verified))
+        {
+            out.push(verified.to_string());
+        }
+    }
+
+    // 3. Backfill any remaining slots (up to 28) with overflow stream trackers
+    for tr in overflow_stream {
+        if out.len() >= MAX_MERGED_TRACKERS {
+            break;
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&tr)) {
+            out.push(tr);
+        }
+    }
+
     out
+}
+
+fn build_warm_create_payload(normalized_hash: &str, sources: &[String]) -> Value {
+    let trackers = merge_tracker_urls(Some(sources));
+    let mut peer_sources: Vec<String> = trackers
+        .iter()
+        .map(|t| format!("tracker:{t}"))
+        .collect();
+    let default_dht = format!("dht:{normalized_hash}");
+    if !peer_sources
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&default_dht))
+    {
+        peer_sources.push(default_dht);
+    }
+
+    json!({
+        "torrent": {
+            "infoHash": normalized_hash,
+            "announce": trackers,
+        },
+        "peerSearch": {
+            "min": 60,
+            "max": 200,
+            "sources": peer_sources,
+        }
+    })
 }
 
 fn normalize_info_hash(raw: &str) -> Result<String> {
@@ -1225,10 +1302,15 @@ mod tests {
 
         assert_eq!(resolved.kind, StreamKind::TorrentServer);
         assert!(resolved.requires_server);
-        assert_eq!(
-            resolved.url,
-            format!("http://127.0.0.1:11470/{SAMPLE_HASH}/3")
+        assert!(
+            resolved
+                .url
+                .starts_with(&format!("http://127.0.0.1:11470/{SAMPLE_HASH}/3?tr=")),
+            "expected torrent URL with tracker query params, got {}",
+            resolved.url
         );
+        assert!(resolved.url.contains("tr=tracker%3A"));
+        assert!(resolved.url.contains(&format!("tr=dht%3A{SAMPLE_HASH}")));
         assert_eq!(resolved.info_hash.as_deref(), Some(SAMPLE_HASH));
         assert_eq!(resolved.file_idx, Some(3));
     }
@@ -1240,10 +1322,15 @@ mod tests {
             .resolve_stream(&StreamInput::torrent(SAMPLE_HASH, None))
             .expect("should resolve torrent stream with auto idx");
 
-        assert_eq!(
-            resolved.url,
-            format!("http://127.0.0.1:11470/{SAMPLE_HASH}/-1")
+        assert!(
+            resolved
+                .url
+                .starts_with(&format!("http://127.0.0.1:11470/{SAMPLE_HASH}/-1?tr=")),
+            "expected auto idx torrent URL with trackers, got {}",
+            resolved.url
         );
+        assert!(resolved.url.contains("tr=tracker%3A"));
+        assert!(resolved.url.contains(&format!("tr=dht%3A{SAMPLE_HASH}")));
     }
 
     #[test]
@@ -1251,14 +1338,79 @@ mod tests {
         let bridge = StreamingBridge::with_base_url("http://127.0.0.1:11470");
         let input = StreamInput::torrent(SAMPLE_HASH, Some(0)).with_sources(vec![
             "tracker:udp://tracker.opentrackr.org:1337/announce".to_string(),
+            "tracker:udp://custom.example.org:6969/announce".to_string(),
             "dht:ignored_entry".to_string(),
         ]);
         let resolved = bridge.resolve_stream(&input).expect("resolve with trackers");
         assert!(resolved
             .url
             .starts_with(&format!("http://127.0.0.1:11470/{SAMPLE_HASH}/0?tr=")));
-        assert!(resolved.url.contains("tracker.opentrackr.org"));
+        assert!(resolved
+            .url
+            .contains("tr=tracker%3Audp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
+        assert!(resolved
+            .url
+            .contains("tr=tracker%3Audp%3A%2F%2Fcustom.example.org%3A6969%2Fannounce"));
+        assert!(resolved
+            .url
+            .contains("tr=tracker%3Audp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce"));
+        assert!(resolved.url.contains(&format!("tr=dht%3A{SAMPLE_HASH}")));
         assert!(!resolved.url.contains("ignored_entry"));
+    }
+
+    #[test]
+    fn verified_public_trackers_merge_dedups_caps_and_excludes_dead_hosts() {
+        assert_eq!(VERIFIED_PUBLIC_TRACKERS.len(), 14);
+        for dead in [
+            "tiny-vps",
+            "moeking",
+            "openbittorrent",
+            "opentracker.io",
+            "arenabg",
+        ] {
+            assert!(
+                VERIFIED_PUBLIC_TRACKERS.iter().all(|t| !t.contains(dead)),
+                "VERIFIED_PUBLIC_TRACKERS must never include dead tracker '{dead}'"
+            );
+        }
+
+        // Empty sources -> all 14 verified trackers
+        let empty_merged = merge_tracker_urls(None);
+        assert_eq!(empty_merged.len(), 14);
+        assert_eq!(empty_merged[0], "udp://tracker.torrent.eu.org:451/announce");
+
+        // Duplicates across stream + verified trackers are collapsed, capped at 28
+        let mut many_sources: Vec<String> = (0..40)
+            .map(|i| format!("tracker:udp://extra{i}.tracker.example:6969/announce"))
+            .collect();
+        many_sources.push("UDP://TRACKER.TORRENT.EU.ORG:451/announce".to_string());
+        many_sources.push("dht:abc".to_string());
+        let merged = merge_tracker_urls(Some(&many_sources));
+        assert_eq!(merged.len(), 28);
+        // Every verified tracker must be guaranteed present despite 40 stream trackers
+        for &v in VERIFIED_PUBLIC_TRACKERS {
+            assert!(
+                merged.iter().any(|t| t.eq_ignore_ascii_case(v)),
+                "expected verified tracker {v} in merged list"
+            );
+        }
+
+        // /create warm payload carries merged announce + peerSearch { min: 60, max: 200, sources }
+        let payload = build_warm_create_payload(SAMPLE_HASH, &[]);
+        let announce = payload["torrent"]["announce"].as_array().unwrap();
+        assert_eq!(announce.len(), 14);
+        assert_eq!(payload["peerSearch"]["min"].as_u64(), Some(60));
+        assert_eq!(payload["peerSearch"]["max"].as_u64(), Some(200));
+        let ps_sources = payload["peerSearch"]["sources"].as_array().unwrap();
+        assert_eq!(ps_sources.len(), 15);
+        assert!(ps_sources
+            .iter()
+            .take(14)
+            .all(|v| v.as_str().unwrap().starts_with("tracker:")));
+        assert_eq!(
+            ps_sources.last().and_then(Value::as_str),
+            Some(format!("dht:{SAMPLE_HASH}").as_str())
+        );
     }
 
     #[test]
@@ -1357,10 +1509,15 @@ mod tests {
             .resolve_stream(&StreamInput::torrent(base32_hash, Some(2)))
             .expect("32-char base32 hash");
         assert_eq!(resolved.kind, StreamKind::TorrentServer);
-        assert_eq!(
-            resolved.url,
-            format!("http://127.0.0.1:11470/{}/2", base32_hash.to_ascii_lowercase())
+        let lower_hash = base32_hash.to_ascii_lowercase();
+        assert!(
+            resolved
+                .url
+                .starts_with(&format!("http://127.0.0.1:11470/{lower_hash}/2?tr=")),
+            "expected base32 torrent URL with tracker params, got {}",
+            resolved.url
         );
+        assert!(resolved.url.contains(&format!("tr=dht%3A{lower_hash}")));
     }
 
     #[test]
@@ -1410,10 +1567,15 @@ mod tests {
             .resolve_addon_stream(&raw)
             .expect("RawAddonStream should resolve cleanly");
         assert_eq!(resolved.kind, StreamKind::TorrentServer);
-        assert_eq!(
-            resolved.url,
-            format!("http://127.0.0.1:11470/{SAMPLE_HASH}/1")
+        assert!(
+            resolved
+                .url
+                .starts_with(&format!("http://127.0.0.1:11470/{SAMPLE_HASH}/1?tr=")),
+            "expected RawAddonStream torrent URL with tracker params, got {}",
+            resolved.url
         );
+        assert!(resolved.url.contains("tr=tracker%3A"));
+        assert!(resolved.url.contains(&format!("tr=dht%3A{SAMPLE_HASH}")));
         assert_eq!(
             resolved.filename.as_deref(),
             Some("Tulsa.King.S04E08.2160p.mkv")

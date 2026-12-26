@@ -4,11 +4,12 @@ use gpui::{
 };
 
 use crate::api::stremio::{
-    metahub_background_url, DiscoverSort, DiscoverYearRange, MetaSummary,
+    metahub_background_url, metahub_logo_url, DiscoverSort, DiscoverYearRange, MetaSummary,
 };
 use crate::app::{AetherApp, TASTE_RAIL_ID};
 use crate::core::library::{LibraryEntry, LibraryFilterTab};
 use crate::core::taste::TasteProfile;
+use crate::core::translate::decode_html_entities;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_grid_columns, compute_responsive_poster_card_size, format_runtime_tr,
@@ -411,6 +412,12 @@ fn render_hero_billboard(
         .clone()
         .or_else(|| metahub_background_url(&hero.id))
         .or_else(|| hero.poster.clone());
+    let logo_url = hero
+        .logo
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| metahub_logo_url(&hero.id));
+    let decoded_title = decode_html_entities(&hero.name);
 
     let mut facts: Vec<String> = Vec::new();
     facts.push(if hero.media_type == "series" {
@@ -477,13 +484,51 @@ fn render_hero_billboard(
     let in_library = app.is_in_library(&hero.id);
 
     let bg_base = t.bg_base;
-    let bg_base_0 = t.bg_base.alpha(0.0);
-    let bg_base_top = t.bg_base.alpha(0.65);
-    let bg_base_left = t.bg_base.alpha(0.92);
-    let bg_base_left_mid = t.bg_base.alpha(0.10);
     let cta_hover = t.cta_bg_hover;
     let glass_hover = t.bg_surface_hover;
     let fallback_bg = t.bg_elevated;
+    let text_primary = t.text_primary;
+
+    let title_sz = t.s(42.0);
+    let title_lh = t.s(46.0);
+    let logo_element: AnyElement = if let Some(url) = logo_url {
+        let loading_title = decoded_title.clone();
+        let fallback_title = decoded_title.clone();
+        img(url)
+            .h(t.s(72.0))
+            .max_w(t.s(440.0))
+            .object_fit(ObjectFit::Contain)
+            .with_loading(move || {
+                div()
+                    .text_size(title_sz)
+                    .line_height(title_lh)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .line_clamp(2)
+                    .child(loading_title.clone())
+                    .into_any_element()
+            })
+            .with_fallback(move || {
+                div()
+                    .text_size(title_sz)
+                    .line_height(title_lh)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .line_clamp(2)
+                    .child(fallback_title.clone())
+                    .into_any_element()
+            })
+            .into_any_element()
+    } else {
+        div()
+            .text_size(title_sz)
+            .line_height(title_lh)
+            .font_weight(FontWeight::BOLD)
+            .text_color(text_primary)
+            .line_clamp(2)
+            .child(decoded_title)
+            .into_any_element()
+    };
 
     div()
         .id("home-hero-stage")
@@ -519,34 +564,54 @@ fn render_hero_billboard(
                 ),
             )
         })
-        // Bottom-to-top OLED dissolve scrim flowing directly into rails
+        // 3-Layer OLED Cinema Vignette (parity with `detail.rs`, leaving top-right art luminous)
+        // Layer 1a + 1b: Smooth multi-stop bottom upward dissolve into `t.bg_base`
         .child(
-            div().absolute().inset_0().bg(linear_gradient(
-                180.0,
-                linear_color_stop(bg_base_0, 0.14),
-                linear_color_stop(bg_base, 0.99),
-            )),
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(gpui::relative(0.68))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_base.alpha(0.0), 0.0),
+                    linear_color_stop(bg_base.alpha(0.84), 0.74),
+                )),
         )
-        // Left-to-right editorial contrast scrim
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(gpui::relative(0.32))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_base.alpha(0.0), 0.0),
+                    linear_color_stop(bg_base, 0.99),
+                )),
+        )
+        // Layer 2: Deep left horizontal readability scrim (90 deg: 0.86 -> 0.0 at 58%)
         .child(
             div().absolute().inset_0().bg(linear_gradient(
                 90.0,
-                linear_color_stop(bg_base_left, 0.0),
-                linear_color_stop(bg_base_left_mid, 0.64),
+                linear_color_stop(bg_base.alpha(0.86), 0.0),
+                linear_color_stop(bg_base.alpha(0.0), 0.58),
             )),
         )
-        // Subtle top vignette
+        // Layer 3: Subtle top atmospheric feather (60px: 0.48 -> 0.0)
         .child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px(56.0))
+                .h(t.s(60.0))
                 .bg(linear_gradient(
                     180.0,
-                    linear_color_stop(bg_base_top, 0.0),
-                    linear_color_stop(bg_base_0, 1.0),
+                    linear_color_stop(bg_base.alpha(0.48), 0.0),
+                    linear_color_stop(bg_base.alpha(0.0), 1.0),
                 )),
         )
         // Editorial Foreground Content + Quiet Bottom-Right Slide Nav
@@ -563,9 +628,11 @@ fn render_hero_billboard(
                 .gap(t.s(24.0))
                 .child(
                     div()
+                        .w_full()
                         .max_w(hero_copy_max_w)
                         .flex()
                         .flex_col()
+                        .items_start()
                         .gap(t.s(10.0))
                         .child(
                             div()
@@ -592,15 +659,7 @@ fn render_hero_billboard(
                                         )),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_size(t.s(42.0))
-                                .line_height(t.s(46.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.text_primary)
-                                .line_clamp(2)
-                                .child(hero.name.clone()),
-                        )
+                        .child(logo_element)
                         .child(
                             div()
                                 .text_size(t.s(13.0))
@@ -610,9 +669,10 @@ fn render_hero_billboard(
                         )
                         .child(
                             div()
+                                .w_full()
                                 .text_size(t.s(13.5))
                                 .line_height(t.s(20.0))
-                                .text_color(t.text_secondary)
+                                .text_color(rgba(0xf5f5f7dc))
                                 .child(synopsis),
                         )
                         // Action Row: Pure-white Detail-first İncele + Frosted Fragman + Önizle + Circular `+`

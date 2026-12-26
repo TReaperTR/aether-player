@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -222,9 +223,16 @@ fn materialize_shader_file(dir: &Path, filename: &str, content: &str) -> Result<
     Ok(path)
 }
 
+static BUNDLED_SHADERS_ONCE: OnceLock<BundledShaderPaths> = OnceLock::new();
+
 /// Materializes all bundled MPV GLSL shaders into `%APPDATA%\aether-gpui\shaders\`
-/// (updating files only when missing or changed) and ensures the shader cache directory exists.
+/// once per process (updating files only when missing or changed) and ensures the shader
+/// cache directory exists.
 pub fn ensure_bundled_shaders() -> Result<BundledShaderPaths> {
+    if let Some(cached) = BUNDLED_SHADERS_ONCE.get() {
+        return Ok(cached.clone());
+    }
+
     let dir = bundled_shader_dir();
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create shader directory {}", dir.display()))?;
@@ -235,12 +243,14 @@ pub fn ensure_bundled_shaders() -> Result<BundledShaderPaths> {
         materialize_shader_file(&dir, SHADER_CINEMA_CLARITY_NAME, SHADER_CINEMA_CLARITY_SRC)?;
     let anime_crisp = materialize_shader_file(&dir, SHADER_ANIME_CRISP_NAME, SHADER_ANIME_CRISP_SRC)?;
 
-    Ok(BundledShaderPaths {
+    let paths = BundledShaderPaths {
         dir,
         cas_sharpen,
         cinema_clarity,
         anime_crisp,
-    })
+    };
+    let _ = BUNDLED_SHADERS_ONCE.set(paths.clone());
+    Ok(paths)
 }
 
 /// Returns the ordered materialized `.glsl` shader file paths for a [`ShaderProfile`].

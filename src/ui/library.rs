@@ -10,7 +10,8 @@ use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_poster_card_size, format_relative_time_tr, icon_close, icon_plus,
     icon_search_glass, render_active_filter_chip, render_cinema_poster_card_sized,
-    render_dropdown_trigger, render_popover_item, render_popover_menu, render_text_tab,
+    render_dropdown_trigger, render_popover_item, render_popover_menu, render_pro_text_input,
+    render_text_tab, ProTextInputSpec,
 };
 
 /// Clean 7-tab Library navigation bar (borderless text tabs — ZERO pill soup!).
@@ -98,7 +99,6 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
     let visible_entries = &entries[..visible_count];
     let has_more_entries = visible_count < total_entries;
     let is_auth = app.session.is_authenticated();
-    let new_col_focused = app.active_input == ActiveInput::NewCollection;
 
     let type_open = app.open_dropdown == OpenDropdown::LibraryType;
     let col_open = app.open_dropdown == OpenDropdown::LibraryCollection;
@@ -393,67 +393,29 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                                             .gap(px(6.0))
                                                             .px(px(4.0))
                                                             .child(
-                                                                div()
-                                                                    .id("lib-new-col-input")
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .h(t.s(30.0))
-                                                                    .px(t.s(9.0))
-                                                                    .rounded(px(7.0))
-                                                                    .bg(t.bg_base)
-                                                                    .border_1()
-                                                                    .border_color(
-                                                                        if new_col_focused {
-                                                                            t.border_focus
-                                                                        } else {
-                                                                            t.border_subtle
-                                                                        },
+                                                                render_pro_text_input(
+                                                                    ProTextInputSpec::new(
+                                                                        "lib-new-col-input",
+                                                                        ActiveInput::NewCollection,
+                                                                        &app.new_collection_input,
+                                                                        "Liste adı...",
+                                                                        app,
+                                                                        t,
                                                                     )
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .cursor_pointer()
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, window, cx| {
-                                                                            this.focus_input(
-                                                                                ActiveInput::NewCollection,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(t.s(11.5))
-                                                                            .text_color(
-                                                                                if app
-                                                                                    .new_collection_input
-                                                                                    .is_empty()
-                                                                                {
-                                                                                    t.text_muted
-                                                                                } else {
-                                                                                    t.text_primary
-                                                                                },
-                                                                            )
-                                                                            .truncate()
-                                                                            .child(
-                                                                                if app
-                                                                                    .new_collection_input
-                                                                                    .is_empty()
-                                                                                {
-                                                                                    "Liste adı..."
-                                                                                        .to_string()
-                                                                                } else if new_col_focused
-                                                                                {
-                                                                                    format!(
-                                                                                        "{}|",
-                                                                                        app.new_collection_input
-                                                                                    )
-                                                                                } else {
-                                                                                    app.new_collection_input
-                                                                                        .clone()
-                                                                                },
-                                                                            ),
-                                                                    ),
+                                                                    .height(t.s(30.0))
+                                                                    .radius(px(7.0))
+                                                                    .font_size(t.s(11.5))
+                                                                    .px_pad(t.s(9.0))
+                                                                    .bg(t.bg_base)
+                                                                    .bg_focused(t.bg_base)
+                                                                    .border(t.border_subtle)
+                                                                    .show_clear_button(false)
+                                                                    .close_dropdown_on_focus(false),
+                                                                    t,
+                                                                    cx,
+                                                                )
+                                                                .flex_1()
+                                                                .min_w_0(),
                                                             )
                                                             .child(
                                                                 div()
@@ -984,33 +946,48 @@ fn render_slim_guest_connect_bar(
         .items_center()
         .justify_between()
         .gap(t.s(16.0))
-        // Left: Quiet single-line prompt
+        // Left: Standardized 19px Semibold title + quiet single-line Stremio connect prompt
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(t.s(10.0))
+                .gap(t.s(12.0))
                 .flex_1()
                 .min_w_0()
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.accent))
                 .child(
                     div()
-                        .text_size(t.s(13.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .flex_shrink_0()
+                        .text_size(t.s(19.0))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
-                        .truncate()
-                        .child("Stremio kütüphaneni ve eklentilerini eşitle"),
+                        .child("Kütüphane"),
                 )
-                .when_some(app.link_status_msg.as_ref(), |el, msg| {
-                    el.child(
-                        div()
-                            .text_size(t.s(11.5))
-                            .text_color(t.text_muted)
-                            .truncate()
-                            .child(format!("· {msg}")),
-                    )
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.accent))
+                        .child(
+                            div()
+                                .text_size(t.s(12.0))
+                                .text_color(t.text_secondary)
+                                .truncate()
+                                .child("Stremio ile eşitle"),
+                        )
+                        .when_some(app.link_status_msg.as_ref(), |el, msg| {
+                            el.child(
+                                div()
+                                    .text_size(t.s(11.5))
+                                    .text_color(t.text_muted)
+                                    .truncate()
+                                    .child(format!("· {msg}")),
+                            )
+                        }),
+                ),
         )
         // Right: Inline Filter Input + Optional Quiet `İstatistikler` + Pure-white `Tarayıcı ile Bağlan` + frosted `E-posta ile Giriş`
         .child(
@@ -1093,66 +1070,38 @@ fn render_library_search_input(
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
     let search_focused = app.active_input == ActiveInput::LibrarySearch;
-    let hover_control = t.bg_control_hover;
 
-    div()
-        .id("lib-search-input")
-        .w(width)
-        .h(height)
-        .px(t.s(10.0))
-        .rounded(px(8.0))
-        .bg(t.bg_control)
-        .border_1()
-        .border_color(if search_focused {
-            t.border_focus
-        } else {
-            t.border_hairline
-        })
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_control))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.close_dropdown(cx);
-            this.focus_input(ActiveInput::LibrarySearch, window, cx);
-        }))
-        .child(icon_search_glass(t.s(12.5), t.text_secondary))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(t.s(12.0))
-                .text_color(if app.library_filter.query.is_empty() {
-                    t.text_secondary
-                } else {
-                    t.text_primary
-                })
-                .truncate()
-                .child(if app.library_filter.query.is_empty() {
-                    "Filtrele...".to_string()
-                } else if search_focused {
-                    format!("{}|", app.library_filter.query)
-                } else {
-                    app.library_filter.query.clone()
-                }),
+    render_pro_text_input(
+        ProTextInputSpec::new(
+            "lib-search-input",
+            ActiveInput::LibrarySearch,
+            &app.library_filter.query,
+            "Filtrele...",
+            app,
+            t,
         )
-        .when(!app.library_filter.query.is_empty(), |el| {
-            el.child(
-                div()
-                    .id("lib-search-clear")
-                    .p(px(2.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.library_filter.query.clear();
-                        cx.notify();
-                    }))
-                    .child(icon_close(t.s(9.5), t.text_muted)),
-            )
-        })
-        .into_any_element()
+        .height(height)
+        .radius(px(8.0))
+        .font_size(t.s(12.0))
+        .px_pad(t.s(10.0))
+        .bg(t.bg_control)
+        .bg_focused(t.bg_elevated)
+        .border(t.border_hairline)
+        .leading_icon(icon_search_glass(
+            t.s(12.5),
+            if search_focused {
+                t.text_primary
+            } else {
+                t.text_secondary
+            },
+        ))
+        .show_clear_button(true)
+        .close_dropdown_on_focus(true),
+        t,
+        cx,
+    )
+    .w(width)
+    .into_any_element()
 }
 
 /// Compact header status + inline filter + quiet `İstatistikler` + `Eşitle` action when logged into Stremio Cloud.
@@ -1191,7 +1140,7 @@ fn render_authenticated_account_bar(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(t.s(18.0))
+                        .text_size(t.s(19.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .child("Kütüphane"),
@@ -1282,9 +1231,6 @@ pub fn render_stremio_email_modal(
         return None;
     }
 
-    let email_focused = app.active_input == ActiveInput::LoginEmail;
-    let pass_focused = app.active_input == ActiveInput::LoginPassword;
-    let masked_pw: String = "*".repeat(app.login_password.chars().count());
     let cta_hover = t.cta_bg_hover;
     let hover_surface = t.bg_surface_hover;
 
@@ -1388,46 +1334,28 @@ pub fn render_stremio_email_modal(
                                             .child("E-posta"),
                                     )
                                     .child(
-                                        div()
-                                            .id("lib-login-email-input")
-                                            .w_full()
-                                            .h(t.s(38.0))
-                                            .px(t.s(12.0))
-                                            .rounded(px(8.0))
+                                        render_pro_text_input(
+                                            ProTextInputSpec::new(
+                                                "lib-login-email-input",
+                                                ActiveInput::LoginEmail,
+                                                &app.login_email,
+                                                "ornek@eposta.com",
+                                                app,
+                                                t,
+                                            )
+                                            .height(t.s(38.0))
+                                            .radius(px(8.0))
+                                            .font_size(t.s(12.5))
+                                            .px_pad(t.s(12.0))
                                             .bg(t.bg_base)
-                                            .border_1()
-                                            .border_color(if email_focused {
-                                                t.border_focus
-                                            } else {
-                                                t.border_subtle
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.focus_input(
-                                                    ActiveInput::LoginEmail,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(t.s(12.5))
-                                                    .text_color(if app.login_email.is_empty() {
-                                                        t.text_muted
-                                                    } else {
-                                                        t.text_primary
-                                                    })
-                                                    .truncate()
-                                                    .child(if app.login_email.is_empty() {
-                                                        "ornek@eposta.com".to_string()
-                                                    } else if email_focused {
-                                                        format!("{}|", app.login_email)
-                                                    } else {
-                                                        app.login_email.clone()
-                                                    }),
-                                            ),
+                                            .bg_focused(t.bg_base)
+                                            .border(t.border_subtle)
+                                            .show_clear_button(true)
+                                            .close_dropdown_on_focus(false),
+                                            t,
+                                            cx,
+                                        )
+                                        .w_full(),
                                     ),
                             )
                             .child(
@@ -1456,46 +1384,29 @@ pub fn render_stremio_email_modal(
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .id("lib-login-password-input")
-                                            .w_full()
-                                            .h(t.s(38.0))
-                                            .px(t.s(12.0))
-                                            .rounded(px(8.0))
+                                        render_pro_text_input(
+                                            ProTextInputSpec::new(
+                                                "lib-login-password-input",
+                                                ActiveInput::LoginPassword,
+                                                &app.login_password,
+                                                "Şifreniz...",
+                                                app,
+                                                t,
+                                            )
+                                            .height(t.s(38.0))
+                                            .radius(px(8.0))
+                                            .font_size(t.s(12.5))
+                                            .px_pad(t.s(12.0))
                                             .bg(t.bg_base)
-                                            .border_1()
-                                            .border_color(if pass_focused {
-                                                t.border_focus
-                                            } else {
-                                                t.border_subtle
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.focus_input(
-                                                    ActiveInput::LoginPassword,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(t.s(12.5))
-                                                    .text_color(if app.login_password.is_empty() {
-                                                        t.text_muted
-                                                    } else {
-                                                        t.text_primary
-                                                    })
-                                                    .truncate()
-                                                    .child(if app.login_password.is_empty() {
-                                                        "Şifreniz...".to_string()
-                                                    } else if pass_focused {
-                                                        format!("{masked_pw}|")
-                                                    } else {
-                                                        masked_pw
-                                                    }),
-                                            ),
+                                            .bg_focused(t.bg_base)
+                                            .border(t.border_subtle)
+                                            .masked(true)
+                                            .show_clear_button(true)
+                                            .close_dropdown_on_focus(false),
+                                            t,
+                                            cx,
+                                        )
+                                        .w_full(),
                                     ),
                             ),
                     )

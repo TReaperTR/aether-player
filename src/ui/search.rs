@@ -1,21 +1,23 @@
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgba, AnyElement, Context,
-    FontWeight, ObjectFit, ScrollEvent, SharedString,
+    FontWeight, MouseButton, ObjectFit, Pixels, ScrollEvent, SharedString,
 };
 
 use crate::api::discover::DiscoverTheme;
 use crate::api::stremio::{
     metahub_background_url, metahub_poster_url, DiscoverSort, DiscoverYearRange, MetaSummary,
+    SearchPersonHit,
 };
 use crate::app::{ActiveInput, AetherApp, OpenDropdown};
+use crate::core::translate::decode_html_entities;
 use crate::ui::home::render_skeleton_row_responsive;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_grid_columns, compute_responsive_poster_card_size, format_runtime_tr,
     icon_arrow_right, icon_check, icon_chevron, icon_close, icon_film_reel, icon_plus,
     icon_search_glass, localize_genre_tr, render_cinema_poster_card_sized, render_dropdown_trigger,
-    render_horizontal_scroll_rail, render_popover_item, render_popover_menu,
-    sanitize_synopsis_source, truncate_words,
+    render_horizontal_scroll_rail, render_popover_item, render_popover_menu, render_pro_text_input,
+    sanitize_synopsis_source, truncate_words, ProTextInputSpec,
 };
 
 enum QuickExploreAction {
@@ -128,17 +130,20 @@ fn compute_shortcut_card_width(viewport_w: f32, t: &ThemeTokens) -> gpui::Pixels
         .max(260.0))
 }
 
-/// Renders the Apple TV+ x Raycast Concept-Aware `Arama` experience (`Route::Search`):
-/// - Single clean search input with concept-aware placeholder
-/// - Quiet 1-line inline filter dropdowns (`Tip ▾`, `IMDb ▾`, `Sırala ▾`) outside scroll
-/// - Zero-state: calm recent searches + 3×2 responsive curated theme/discovery cards + flush trending row
-/// - Live results: subtle Concept Editorial Header Bar + Spotlight #1 match + O(1) memoized poster grids!
+/// Renders the Apple TV+ x Linear x Raycast Instant Search Hub (`Route::Search`):
+/// - 52px Raycast x Apple TV+ Hero Search Bar via `render_pro_text_input` + `Ara` submit CTA
+/// - Quiet 1-line inline filter dropdowns (`Tip`, `IMDb`, `Sırala`) + non-blocking Stage-2 hint
+/// - Zero-state: 1-click Recent Search chips + 3x2 responsive discovery cards + flush trending row
+/// - Live results: Concept bar + `Kişiler` strip + 3-layer OLED Spotlight #1 + keyboard-navigable grids
 pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let query = app.search_query.trim();
+    let has_query = !query.is_empty();
     let search_focused = app.active_input == ActiveInput::TopSearch;
-    let text_primary = t.text_primary;
+    let cta_hover = t.cta_bg_hover;
+    let hover_control = t.bg_control_hover;
+    let text_secondary = t.text_secondary;
 
-    let filtered = if query.is_empty() {
+    let filtered = if !has_query {
         &[][..]
     } else {
         app.filtered_search_items()
@@ -162,6 +167,72 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
         other => other.label_tr(),
     };
 
+    let hero_search_bar = render_pro_text_input(
+        ProTextInputSpec::new(
+            "search-hub-input-box",
+            ActiveInput::TopSearch,
+            &app.search_query,
+            "Film, dizi, oyuncu veya konu ara...",
+            app,
+            t,
+        )
+        .height(t.s(52.0))
+        .radius(px(12.0))
+        .font_size(t.s(15.0))
+        .px_pad(t.s(16.0))
+        .bg(t.bg_elevated)
+        .bg_focused(t.bg_surface)
+        .leading_icon(icon_search_glass(
+            t.s(16.0),
+            if search_focused {
+                t.text_primary
+            } else {
+                t.text_muted
+            },
+        ))
+        .show_clear_button(true)
+        .close_dropdown_on_focus(true),
+        t,
+        cx,
+    )
+    .w_full()
+    .pr(t.s(9.0))
+    .child(
+        div()
+            .id("search-hub-submit-btn")
+            .flex_shrink_0()
+            .h(t.s(34.0))
+            .px(t.s(15.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(t.s(12.5))
+            .cursor_pointer()
+            .when(has_query, |el| {
+                el.bg(t.cta_bg)
+                    .text_color(t.cta_text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(move |s| s.bg(cta_hover))
+            })
+            .when(!has_query, |el| {
+                el.bg(t.bg_control)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .text_color(t.text_muted)
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(move |s| s.bg(hover_control).text_color(text_secondary))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.trigger_search_immediate(cx);
+                }),
+            )
+            .child("Ara"),
+    );
+
     div()
         .flex_1()
         .min_h_0()
@@ -169,104 +240,32 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Sticky Single Search Header + Quiet 1-Line Dropdown Controls (OUTSIDE scroll so menus never clip)
+        // Sticky 52px Hero Search Header + Quiet 1-Line Dropdown Controls (OUTSIDE scroll so menus never clip)
         .child(
             div()
                 .flex_shrink_0()
                 .w_full()
                 .px(t.s(28.0))
-                .pt(t.s(18.0))
+                .pt(t.s(16.0))
                 .pb(t.s(12.0))
                 .border_b_1()
                 .border_color(t.border_hairline)
                 .flex()
                 .flex_col()
                 .gap(t.s(12.0))
-                // Clean Single Search Input
-                .child(
-                    div()
-                        .id("search-hub-input-box")
-                        .w_full()
-                        .h(t.s(46.0))
-                        .px(t.s(16.0))
-                        .rounded(px(10.0))
-                        .bg(t.bg_elevated)
-                        .border_1()
-                        .border_color(if search_focused {
-                            t.border_focus
-                        } else {
-                            t.border_subtle
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(t.s(12.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_dropdown(cx);
-                            this.focus_input(ActiveInput::TopSearch, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(t.s(12.0))
-                                .child(icon_search_glass(
-                                    t.s(16.0),
-                                    if search_focused {
-                                        t.text_primary
-                                    } else {
-                                        t.text_muted
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(t.s(15.0))
-                                        .text_color(if app.search_query.is_empty() {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
-                                        })
-                                        .child(if app.search_query.is_empty() {
-                                            if search_focused {
-                                                "Film, dizi, konu (örn. post-apokaliptik) veya IMDb ara...|".to_string()
-                                            } else {
-                                                "Film, dizi, konu (örn. post-apokaliptik) veya IMDb ara...".to_string()
-                                            }
-                                        } else if search_focused {
-                                            format!("{}|", app.search_query)
-                                        } else {
-                                            app.search_query.clone()
-                                        }),
-                                ),
-                        )
-                        .when(!app.search_query.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .id("search-hub-clear-btn")
-                                    .px(t.s(8.0))
-                                    .py(px(4.0))
-                                    .text_size(t.s(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text_muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.text_color(text_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_search(cx);
-                                    }))
-                                    .child("Temizle"),
-                            )
-                        }),
-                )
+                .child(hero_search_bar)
                 // Quiet 1-line Filter Dropdowns (ONLY when searching — ZERO enclosing box!)
-                .when(!query.is_empty(), |el| {
+                .when(has_query, |el| {
+                    let show_bg_status = app.search_stage2_loading
+                        || (app.search_loading
+                            && (!filtered.is_empty() || !app.search_people.is_empty()));
+                    let status_label = if app.search_stage2_loading {
+                        "Ek kaynaklar taranıyor..."
+                    } else {
+                        "Güncelleniyor..."
+                    };
+                    let total_hits = filtered.len() + app.search_people.len();
+
                     el.child(
                         div()
                             .flex()
@@ -466,13 +465,42 @@ pub fn render_search(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                             )
                             .child(
                                 div()
-                                    .text_size(t.s(12.0))
-                                    .text_color(t.text_muted)
-                                    .child(if app.search_loading {
-                                        "Aranıyor...".to_string()
-                                    } else {
-                                        format!("{} sonuç", filtered.len())
-                                    }),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s(10.0))
+                                    .when(show_bg_status, |sel| {
+                                        sel.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(5.0))
+                                                        .h(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(t.accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(11.5))
+                                                        .text_color(t.text_muted)
+                                                        .child(status_label),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(t.s(12.0))
+                                            .text_color(t.text_muted)
+                                            .child(if app.search_loading && total_hits == 0 {
+                                                "Aranıyor...".to_string()
+                                            } else {
+                                                format!("{} sonuç", filtered.len())
+                                            }),
+                                    ),
                             ),
                     )
                 }),
@@ -532,13 +560,13 @@ fn render_search_zero_state(
         .flex()
         .flex_col()
         .gap(t.s(28.0))
-        // 1. Calm Recent Searches List (inline quiet items, ZERO pill soup)
+        // 1. Calm 1-Click Recent Search Chips (keeps ActiveInput::TopSearch active + inline X delete)
         .when(!app.config.recent_searches.is_empty(), |el| {
             el.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(t.s(8.0))
+                    .gap(t.s(10.0))
                     .child(
                         div()
                             .flex()
@@ -547,7 +575,7 @@ fn render_search_zero_state(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(t.s(12.0))
+                                    .text_size(t.s(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
                                     .child("SON ARAMALAR"),
@@ -559,72 +587,87 @@ fn render_search_zero_state(
                                     .text_color(t.text_muted)
                                     .cursor_pointer()
                                     .hover(move |s| s.text_color(text_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_recent_searches(cx);
-                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_recent_searches(cx);
+                                        }),
+                                    )
                                     .child("Temizle"),
                             ),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .children(app.config.recent_searches.iter().take(6).enumerate().map(
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(t.s(8.0))
+                            .children(app.config.recent_searches.iter().take(8).enumerate().map(
                                 |(idx, term)| {
                                     let q_run = term.clone();
-                                    let q_del = term.clone();
+                                    let recent_q = term.clone();
                                     div()
-                                        .w_full()
-                                        .h(t.s(36.0))
-                                        .px(t.s(8.0))
-                                        .rounded(px(7.0))
-                                        .border_b_1()
+                                        .id(SharedString::from(format!("search-recent-{idx}")))
+                                        .h(t.s(34.0))
+                                        .pl(t.s(11.0))
+                                        .pr(t.s(6.0))
+                                        .rounded(px(9.0))
+                                        .bg(t.bg_elevated)
+                                        .border_1()
                                         .border_color(t.border_hairline)
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .justify_between()
-                                        .hover(move |s| s.bg(hover_bg))
+                                        .gap(t.s(8.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(hover_bg).border_color(hover_border)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.run_quick_search(q_run.clone(), cx);
+                                                this.focus_input(
+                                                    ActiveInput::TopSearch,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(icon_search_glass(t.s(12.0), t.text_muted))
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "search-recent-{idx}"
-                                                )))
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(t.s(10.0))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.run_quick_search(q_run.clone(), cx);
-                                                }))
-                                                .child(icon_search_glass(t.s(13.0), t.text_muted))
-                                                .child(
-                                                    div()
-                                                        .text_size(t.s(13.0))
-                                                        .text_color(t.text_primary)
-                                                        .truncate()
-                                                        .child(term.clone()),
-                                                ),
+                                                .max_w(t.s(220.0))
+                                                .text_size(t.s(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .truncate()
+                                                .child(term.clone()),
                                         )
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!(
                                                     "search-recent-del-{idx}"
                                                 )))
-                                                .w(px(24.0))
-                                                .h(px(24.0))
-                                                .rounded(px(5.0))
+                                                .flex_shrink_0()
+                                                .w(t.s(20.0))
+                                                .h(t.s(20.0))
+                                                .rounded_full()
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.remove_recent_search(q_del.clone(), cx);
-                                                }))
-                                                .child(icon_close(t.s(10.0), t.text_muted)),
+                                                .hover(|s| s.bg(rgba(0xffffff1a)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.remove_recent_search(&recent_q, cx);
+                                                    }),
+                                                )
+                                                .child(icon_close(t.s(9.5), t.text_muted)),
                                         )
                                 },
                             )),
@@ -769,8 +812,246 @@ fn render_search_zero_state(
         .into_any_element()
 }
 
+/// Extracts 1–2 crisp uppercase initials for circular person portrait fallbacks.
+fn person_initials(name: &str) -> String {
+    let parts: Vec<&str> = name.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => "?".to_string(),
+        [single] => single.chars().take(2).collect::<String>().to_uppercase(),
+        [first, .., last] => {
+            let mut out = String::new();
+            if let Some(c) = first.chars().find(|c| c.is_alphanumeric()) {
+                out.push(c);
+            }
+            if let Some(c) = last.chars().find(|c| c.is_alphanumeric()) {
+                out.push(c);
+            }
+            if out.is_empty() {
+                "?".to_string()
+            } else {
+                out.to_uppercase()
+            }
+        }
+    }
+}
+
+/// Renders the `Kişiler` (People) horizontal strip of `248px x 58px` hairline chips
+/// with `44x44` circular portrait (or crisp initials fallback) opening `open_person_drawer`.
+fn render_search_people_strip(
+    people: &[SearchPersonHit],
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let hover_bg = t.bg_surface_hover;
+    let hover_border = t.border_strong;
+    let fallback_bg = t.bg_surface;
+    let fallback_fg = t.text_secondary;
+    let initials_sz = t.s(13.5);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(t.s(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .text_size(t.s(15.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child("Kişiler"),
+                )
+                .child(
+                    div()
+                        .text_size(t.s(11.5))
+                        .text_color(t.text_muted)
+                        .child(people.len().to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(t.s(10.0))
+                .children(people.iter().take(8).enumerate().map(|(idx, person)| {
+                    let person_name = decode_html_entities(person.name.trim());
+                    let display_name = person_name.clone();
+                    let initials = person_initials(&person_name);
+                    let loading_initials = initials.clone();
+                    let fallback_initials = initials.clone();
+                    let subline = person
+                        .known_for
+                        .as_deref()
+                        .map(|s| decode_html_entities(s.trim()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Oyuncu · Filmografi".to_string());
+
+                    let avatar: AnyElement = if let Some(ref url) = person.portrait {
+                        img(url.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .with_loading(move || {
+                                div()
+                                    .size_full()
+                                    .bg(fallback_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(initials_sz)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fallback_fg)
+                                    .child(loading_initials.clone())
+                                    .into_any_element()
+                            })
+                            .with_fallback(move || {
+                                div()
+                                    .size_full()
+                                    .bg(fallback_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(initials_sz)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fallback_fg)
+                                    .child(fallback_initials.clone())
+                                    .into_any_element()
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_full()
+                            .bg(fallback_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(initials_sz)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fallback_fg)
+                            .child(initials)
+                            .into_any_element()
+                    };
+
+                    div()
+                        .id(SharedString::from(format!(
+                            "search-person-{idx}-{}",
+                            person.id
+                        )))
+                        .flex_shrink_0()
+                        .w(t.s(248.0))
+                        .h(t.s(58.0))
+                        .px(t.s(8.0))
+                        .rounded(px(12.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_person_drawer(person_name.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .w(t.s(44.0))
+                                .h(t.s(44.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(t.bg_surface)
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .child(avatar),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(13.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text_primary)
+                                        .truncate()
+                                        .child(display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.5))
+                                        .text_color(t.text_muted)
+                                        .truncate()
+                                        .child(subline),
+                                ),
+                        )
+                        .child(icon_chevron(t.s(11.0), t.text_muted, true))
+                })),
+        )
+        .into_any_element()
+}
+
+/// Renders a poster card in Search results with optional tactile keyboard-selection highlight
+/// (`t.border_focus` + `t.accent_soft` outline) while keeping exact `card_w` grid width.
+#[allow(clippy::too_many_arguments)]
+fn render_selectable_search_card(
+    element_id: &str,
+    item: &MetaSummary,
+    progress_ratio: Option<f32>,
+    is_selected: bool,
+    card_w: Pixels,
+    poster_h: Pixels,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    if !is_selected {
+        return render_cinema_poster_card_sized(
+            element_id,
+            item,
+            progress_ratio,
+            None,
+            card_w,
+            poster_h,
+            t,
+            cx,
+        );
+    }
+
+    let inner_w_f = (card_w.as_f32() - 8.0).max(120.0);
+    let inner_h_f = (inner_w_f * 1.486).round();
+
+    div()
+        .flex_shrink_0()
+        .w(card_w)
+        .p(px(3.0))
+        .rounded(px(t.radius_card + 4.0))
+        .bg(t.accent_soft)
+        .border_1()
+        .border_color(t.border_focus)
+        .shadow(t.card_shadow())
+        .child(render_cinema_poster_card_sized(
+            element_id,
+            item,
+            progress_ratio,
+            None,
+            px(inner_w_f),
+            px(inner_h_f),
+            t,
+            cx,
+        ))
+        .into_any_element()
+}
+
 /// Live Concept-Aware Multi-Source Search Results:
-/// Concept Header Bar + Spotlight #1 Card + Compact Library Strip + O(1) Memoized Responsive Poster Grids.
+/// Concept Header Bar + `Kişiler` Strip + Elevated Spotlight #1 + Library Strip + Keyboard-Navigable Grids.
 fn render_search_live_results(
     app: &AetherApp,
     query: &str,
@@ -784,6 +1065,11 @@ fn render_search_live_results(
     let series = app.filtered_search_series();
     let (card_w, poster_h) = compute_responsive_poster_card_size(app.viewport_width_px, t);
     let text_primary = t.text_primary;
+    let selected_item_key: Option<(&str, &str)> = app
+        .search_selected_idx
+        .and_then(|idx| filtered.get(idx))
+        .map(|item| (item.id.as_str(), item.media_type.as_str()));
+    let spotlight_selected = app.search_selected_idx == Some(0);
 
     div()
         .flex()
@@ -855,9 +1141,19 @@ fn render_search_live_results(
                     ),
             )
         })
+        // Kişiler (People) Strip from IMDb Suggestion nm* matches
+        .when(!app.search_people.is_empty(), |el| {
+            el.child(render_search_people_strip(&app.search_people, t, cx))
+        })
         // Spotlight Top Match Hero Card (#1 match)
         .when_some(spotlight, |el, top| {
-            el.child(render_spotlight_match_card(app, top, t, cx))
+            el.child(render_spotlight_match_card(
+                app,
+                top,
+                spotlight_selected,
+                t,
+                cx,
+            ))
         })
         // Compact Kütüphanemde Bulunanlar strip (smooth mouse-scrollable rail)
         .when(!local_matches.is_empty(), |el| {
@@ -997,142 +1293,154 @@ fn render_search_live_results(
             )
         })
         // Loading Skeleton OR Empty State OR Clean Movies & Series Grids
-        .child(if app.search_loading && filtered.is_empty() {
-            render_skeleton_row_responsive(app.viewport_width_px, t)
-        } else if filtered.is_empty() && local_matches.is_empty() {
-            div()
-                .py(t.s(56.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(t.s(8.0))
-                .child(
-                    div()
-                        .text_size(t.s(15.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(format!("\"{query}\" için sonuç bulunamadı")),
-                )
-                .child(
-                    div()
-                        .text_size(t.s(12.5))
-                        .text_color(t.text_muted)
-                        .child("Farklı bir başlık, konu (örn. post-apokaliptik) veya IMDb kodu (tt15239678) girebilirsiniz."),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(t.s(28.0))
-                .when(!movies.is_empty(), |el| {
-                    el.child(
+        .child(
+            if (app.search_loading || app.search_stage2_loading)
+                && filtered.is_empty()
+                && app.search_people.is_empty()
+            {
+                render_skeleton_row_responsive(app.viewport_width_px, t)
+            } else if filtered.is_empty()
+                && local_matches.is_empty()
+                && app.search_people.is_empty()
+            {
+                div()
+                    .py(t.s(56.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(t.s(8.0))
+                    .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(t.s(14.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap(t.s(10.0))
-                                    .child(
-                                        div()
-                                            .text_size(t.s(17.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_primary)
-                                            .child("Filmler"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(t.s(11.5))
-                                            .text_color(t.text_muted)
-                                            .child(format!("{}", movies.len())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_x(t.s(16.0))
-                                    .gap_y(t.s(24.0))
-                                    .children(movies.iter().enumerate().map(|(idx, item)| {
-                                        let prog = app
-                                            .library
-                                            .get(&item.id)
-                                            .map(|e| e.progress_ratio())
-                                            .filter(|&r| r > 0.02 && r < 0.96);
-                                        render_cinema_poster_card_sized(
-                                            &format!("search-mov-{idx}-{}", item.id),
-                                            item,
-                                            prog,
-                                            None,
-                                            card_w,
-                                            poster_h,
-                                            t,
-                                            cx,
-                                        )
-                                    })),
-                            ),
+                            .text_size(t.s(15.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(format!("\"{query}\" için sonuç bulunamadı")),
                     )
-                })
-                .when(!series.is_empty(), |el| {
-                    el.child(
+                    .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(t.s(14.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap(t.s(10.0))
-                                    .child(
-                                        div()
-                                            .text_size(t.s(17.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_primary)
-                                            .child("Diziler"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(t.s(11.5))
-                                            .text_color(t.text_muted)
-                                            .child(format!("{}", series.len())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_x(t.s(16.0))
-                                    .gap_y(t.s(24.0))
-                                    .children(series.iter().enumerate().map(|(idx, item)| {
-                                        let prog = app
-                                            .library
-                                            .get(&item.id)
-                                            .map(|e| e.progress_ratio())
-                                            .filter(|&r| r > 0.02 && r < 0.96);
-                                        render_cinema_poster_card_sized(
-                                            &format!("search-ser-{idx}-{}", item.id),
-                                            item,
-                                            prog,
-                                            None,
-                                            card_w,
-                                            poster_h,
-                                            t,
-                                            cx,
-                                        )
-                                    })),
-                            ),
+                            .text_size(t.s(12.5))
+                            .text_color(t.text_muted)
+                            .child("Farklı bir başlık, oyuncu, konu (örn. post-apokaliptik) veya IMDb kodu (tt15239678) girebilirsiniz."),
                     )
-                })
-                .into_any_element()
-        })
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(t.s(28.0))
+                    .when(!movies.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(t.s(14.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(t.s(10.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(17.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child("Filmler"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .text_color(t.text_muted)
+                                                .child(format!("{}", movies.len())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_x(t.s(16.0))
+                                        .gap_y(t.s(24.0))
+                                        .children(movies.iter().enumerate().map(|(idx, item)| {
+                                            let prog = app
+                                                .library
+                                                .get(&item.id)
+                                                .map(|e| e.progress_ratio())
+                                                .filter(|&r| r > 0.02 && r < 0.96);
+                                            let is_selected = selected_item_key
+                                                == Some((item.id.as_str(), item.media_type.as_str()));
+                                            render_selectable_search_card(
+                                                &format!("search-mov-{idx}-{}", item.id),
+                                                item,
+                                                prog,
+                                                is_selected,
+                                                card_w,
+                                                poster_h,
+                                                t,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!series.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(t.s(14.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(t.s(10.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(17.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child("Diziler"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .text_color(t.text_muted)
+                                                .child(format!("{}", series.len())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_x(t.s(16.0))
+                                        .gap_y(t.s(24.0))
+                                        .children(series.iter().enumerate().map(|(idx, item)| {
+                                            let prog = app
+                                                .library
+                                                .get(&item.id)
+                                                .map(|e| e.progress_ratio())
+                                                .filter(|&r| r > 0.02 && r < 0.96);
+                                            let is_selected = selected_item_key
+                                                == Some((item.id.as_str(), item.media_type.as_str()));
+                                            render_selectable_search_card(
+                                                &format!("search-ser-{idx}-{}", item.id),
+                                                item,
+                                                prog,
+                                                is_selected,
+                                                card_w,
+                                                poster_h,
+                                                t,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            },
+        )
         .into_any_element()
 }
 
@@ -1216,10 +1524,13 @@ fn hydrate_spotlight_meta(app: &AetherApp, raw: &MetaSummary) -> MetaSummary {
     item
 }
 
-/// Sleek Spotlight #1 Match Card with Detail-first `Sayfaya Git`, `Fragman`, `Önizle`, and circular `+`.
+/// Elevated Spotlight #1 Match Card with 3-layer OLED cinema vignette (matching `detail.rs`),
+/// Metahub ClearLogo transparent PNG (`h(44px)` with `24px` bold title fallback), hydrated metadata,
+/// Turkish synopsis, and Detail-first `Sayfaya Git`, `Fragman`, `Önizle`, and circular `+` controls.
 fn render_spotlight_match_card(
     app: &AetherApp,
     raw_item: &MetaSummary,
+    is_selected: bool,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
@@ -1233,6 +1544,8 @@ fn render_spotlight_match_card(
         .poster
         .clone()
         .or_else(|| metahub_poster_url(&item.id));
+    let logo_url = crate::api::metahub_logo_url(&item.id);
+    let decoded_title = decode_html_entities(item.name.trim());
 
     let mut facts = vec![if item.media_type == "series" {
         "Dizi".to_string()
@@ -1270,7 +1583,7 @@ fn render_spotlight_match_card(
     let detail_id = item.id.clone();
     let tr_mt = item.media_type.clone();
     let tr_id = item.id.clone();
-    let tr_title = item.name.clone();
+    let tr_title = decoded_title.clone();
     let prev_mt = item.media_type.clone();
     let prev_id = item.id.clone();
     let list_item = item.clone();
@@ -1280,24 +1593,70 @@ fn render_spotlight_match_card(
     let cta_hover = t.cta_bg_hover;
     let glass_hover = t.bg_surface_hover;
     let bg_elev = t.bg_elevated;
+    let text_primary = t.text_primary;
+    let title_sz = t.s(24.0);
+    let title_lh = t.s(28.0);
+
+    let logo_or_title: AnyElement = if let Some(url) = logo_url {
+        let loading_title = decoded_title.clone();
+        let fallback_title = decoded_title.clone();
+        img(url)
+            .h(t.s(44.0))
+            .max_w(t.s(300.0))
+            .object_fit(ObjectFit::Contain)
+            .with_loading(move || {
+                div()
+                    .text_size(title_sz)
+                    .line_height(title_lh)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .truncate()
+                    .child(loading_title.clone())
+                    .into_any_element()
+            })
+            .with_fallback(move || {
+                div()
+                    .text_size(title_sz)
+                    .line_height(title_lh)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .truncate()
+                    .child(fallback_title.clone())
+                    .into_any_element()
+            })
+            .into_any_element()
+    } else {
+        div()
+            .text_size(title_sz)
+            .line_height(title_lh)
+            .font_weight(FontWeight::BOLD)
+            .text_color(text_primary)
+            .truncate()
+            .child(decoded_title)
+            .into_any_element()
+    };
 
     div()
         .relative()
         .w_full()
-        .min_h(t.s(172.0))
+        .min_h(t.s(204.0))
         .rounded(t.panel_radius())
         .bg(t.bg_elevated)
         .border_1()
-        .border_color(t.border_hairline)
+        .border_color(if is_selected {
+            t.border_focus
+        } else {
+            t.border_hairline
+        })
         .overflow_hidden()
         .shadow(t.card_shadow())
+        // Full-bleed widescreen backdrop artwork so top-right breathes brightly
         .when_some(bg_url, |el, url| {
             el.child(
                 div().absolute().inset_0().child(
                     img(url)
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .opacity(0.42)
                         .with_loading(move || div().size_full().bg(fallback_bg).into_any_element())
                         .with_fallback(move || {
                             div().size_full().bg(fallback_bg).into_any_element()
@@ -1305,28 +1664,87 @@ fn render_spotlight_match_card(
                 ),
             )
         })
+        // 3-Layer OLED Cinema Vignette (matching detail.rs: luminous top-right, 100% legible bottom-left)
+        // Layer 1a + 1b: Smooth multi-stop bottom upward scrim
         .child(
-            div().absolute().inset_0().bg(linear_gradient(
-                90.0,
-                linear_color_stop(bg_elev.alpha(0.95), 0.0),
-                linear_color_stop(bg_elev.alpha(0.50), 0.85),
-            )),
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(gpui::relative(0.72))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_elev.alpha(0.0), 0.0),
+                    linear_color_stop(bg_elev.alpha(0.84), 0.74),
+                )),
         )
         .child(
             div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(gpui::relative(0.36))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_elev.alpha(0.0), 0.0),
+                    linear_color_stop(bg_elev.alpha(0.96), 0.99),
+                )),
+        )
+        // Layer 2: Left horizontal readability scrim
+        .child(
+            div().absolute().inset_0().bg(linear_gradient(
+                90.0,
+                linear_color_stop(bg_elev.alpha(0.92), 0.0),
+                linear_color_stop(bg_elev.alpha(0.0), 0.64),
+            )),
+        )
+        // Layer 3: Subtle top edge fade
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(t.s(44.0))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(bg_elev.alpha(0.42), 0.0),
+                    linear_color_stop(bg_elev.alpha(0.0), 1.0),
+                )),
+        )
+        // Subtle left accent rail when highlighted by keyboard navigation
+        .when(is_selected, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.0))
+                    .bg(t.accent),
+            )
+        })
+        .child(
+            div()
                 .relative()
-                .p(t.s(18.0))
+                .w_full()
+                .min_h(t.s(204.0))
+                .p(t.s(20.0))
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_end()
                 .gap(t.s(18.0))
                 .child(
                     div()
-                        .w(t.s(92.0))
-                        .h(t.s(136.0))
+                        .w(t.s(102.0))
+                        .h(t.s(152.0))
                         .flex_shrink_0()
                         .rounded(t.card_radius())
                         .bg(t.bg_surface)
+                        .border_1()
+                        .border_color(t.border_hairline)
                         .overflow_hidden()
                         .shadow(t.card_shadow())
                         .when_some(poster_url, |el, url| {
@@ -1349,23 +1767,38 @@ fn render_spotlight_match_card(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(t.s(6.0))
+                        .items_start()
+                        .gap(t.s(7.0))
                         .child(
                             div()
-                                .text_size(t.s(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_muted)
-                                .child("EN İYİ EŞLEŞME"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(8.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child("EN İYİ EŞLEŞME"),
+                                )
+                                .when(is_selected, |sel| {
+                                    sel.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(t.accent_soft)
+                                            .border_1()
+                                            .border_color(t.border_focus)
+                                            .text_size(t.s(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child("Enter"),
+                                    )
+                                }),
                         )
-                        .child(
-                            div()
-                                .text_size(t.s(23.0))
-                                .line_height(t.s(26.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.text_primary)
-                                .truncate()
-                                .child(item.name.clone()),
-                        )
+                        .child(logo_or_title)
                         .child(
                             div()
                                 .text_size(t.s(12.5))
@@ -1376,7 +1809,7 @@ fn render_spotlight_match_card(
                         .when_some(synopsis, |el, plot| {
                             el.child(
                                 div()
-                                    .max_w(t.s(760.0))
+                                    .max_w(t.s(680.0))
                                     .text_size(t.s(12.5))
                                     .line_height(t.s(18.0))
                                     .text_color(t.text_secondary)

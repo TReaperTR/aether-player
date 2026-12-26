@@ -576,6 +576,7 @@ pub struct MpvState {
     pub initialized: bool,
     pub window_open: bool,
     pub playing: bool,
+    pub first_frame_ready: bool,
     pub paused: bool,
     pub buffering: bool,
     pub idle: bool,
@@ -634,6 +635,7 @@ impl Default for MpvState {
             initialized: false,
             window_open: false,
             playing: false,
+            first_frame_ready: false,
             paused: false,
             buffering: false,
             idle: true,
@@ -1479,6 +1481,9 @@ struct TelemetryThrottle {
     last_fps_at: Instant,
     vo_dropped: i64,
     decoder_dropped: i64,
+    file_loaded_seen: bool,
+    core_idle: bool,
+    paused_for_cache: bool,
 }
 
 impl Default for TelemetryThrottle {
@@ -1493,6 +1498,9 @@ impl Default for TelemetryThrottle {
             last_fps_at: past,
             vo_dropped: 0,
             decoder_dropped: 0,
+            file_loaded_seen: false,
+            core_idle: true,
+            paused_for_cache: false,
         }
     }
 }
@@ -1502,9 +1510,65 @@ impl TelemetryThrottle {
         self.last_time_pos_sent = -1.0;
     }
 
+    fn reset_readiness(&mut self) {
+        self.file_loaded_seen = false;
+        self.core_idle = true;
+        self.paused_for_cache = false;
+    }
+
     fn reset_all(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Pure predicate determining whether a loaded stream has reached true first-frame playback.
+///
+/// Returns `true` ONLY when `time_pos > 0.05` OR
+/// (`file_loaded_seen && !core_idle && !paused_for_cache && width > 0 && duration > 0.0`).
+pub fn evaluate_first_frame_ready(
+    time_pos: f64,
+    file_loaded_seen: bool,
+    core_idle: bool,
+    paused_for_cache: bool,
+    width: i64,
+    duration: f64,
+) -> bool {
+    (time_pos.is_finite() && time_pos > 0.05)
+        || (file_loaded_seen
+            && !core_idle
+            && !paused_for_cache
+            && width > 0
+            && duration.is_finite()
+            && duration > 0.0)
+}
+
+/// Maximum number of deduplicated candidates attempted by automatic failover.
+pub const FAILOVER_MAX_CANDIDATES: usize = 3;
+/// Per-candidate failover timeout in seconds for direct HTTP/HTTPS streams.
+pub const FAILOVER_HTTP_TIMEOUT_SECS: u64 = 5;
+/// Per-candidate failover timeout in seconds for local P2P Stremio server streams.
+pub const FAILOVER_P2P_TIMEOUT_SECS: u64 = 9;
+
+/// Returns `true` when `url` routes through the local Stremio P2P streaming server.
+pub fn is_local_p2p_stream_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("127.0.0.1:11470") || lower.contains("localhost:11470")
+}
+
+/// Computes the adaptive per-candidate failover timeout:
+/// `5s` for direct HTTP streams, `9s` for local P2P torrent streams (honoring shorter caller caps).
+pub fn adaptive_candidate_timeout(url: &str, requested_timeout_secs: u64) -> Duration {
+    let adaptive_secs = if is_local_p2p_stream_url(url) {
+        FAILOVER_P2P_TIMEOUT_SECS
+    } else {
+        FAILOVER_HTTP_TIMEOUT_SECS
+    };
+    let effective = if requested_timeout_secs == 0 {
+        adaptive_secs
+    } else {
+        adaptive_secs.min(requested_timeout_secs.max(1))
+    };
+    Duration::from_secs(effective)
 }
 
 struct MpvControllerInner {
@@ -1932,6 +1996,7 @@ impl MpvController {
                     s.idle = false;
                     s.paused = false;
                     s.eof_reached = false;
+                    s.first_frame_ready = true;
                     s.error = None;
                     s.recompute_playing();
                 });
@@ -1943,6 +2008,11 @@ impl MpvController {
     /// Checks whether `libmpv-2.dll` is present on this system without creating a window.
     pub fn is_dll_available(&self) -> bool {
         self.inner.lib_override.is_some() || discover_libmpv_path().is_some()
+    }
+
+    /// Returns `true` when an active `libmpv` session is already initialized (useful for lazy pre-warming).
+    pub fn is_initialized(&self) -> bool {
+        self.inner.state.read().initialized
     }
 
     /// Ensures a live `libmpv` session and its background event thread are running.
@@ -2202,6 +2272,7 @@ impl MpvController {
         let _ = raw.set_property_f64("audio-delay", 0.0);
 
         *self.inner.last_load_started.lock() = Some(Instant::now());
+        self.inner.telemetry_throttle.lock().reset_readiness();
 
         let url_owned = trimmed.to_string();
         let title_owned = display_title.to_string();
@@ -2209,12 +2280,15 @@ impl MpvController {
             s.active_url = Some(url_owned);
             s.media_title = Some(title_owned);
             s.buffering = true;
+            s.first_frame_ready = false;
             s.eof_reached = false;
             s.idle = false;
             s.paused = false;
             s.audio_delay = 0.0;
             s.time_pos = 0.0;
             s.duration = 0.0;
+            s.width = 0;
+            s.height = 0;
             s.chapters.clear();
             s.current_chapter = None;
             s.error = None;
@@ -2229,12 +2303,14 @@ impl MpvController {
     pub fn stop(&self) -> Result<()> {
         self.cancel_failover();
         self.clear_frame();
+        self.inner.telemetry_throttle.lock().reset_readiness();
         if let Some(raw) = self.current_raw() {
             let _ = raw.set_property_f64("audio-delay", 0.0);
             raw.command_async(0, &["stop"])?;
         }
         self.mutate_state(|s| {
             s.playing = false;
+            s.first_frame_ready = false;
             s.buffering = false;
             s.idle = true;
             s.active_url = None;
@@ -2817,22 +2893,23 @@ impl MpvController {
     // Automatic Failover & Stall Detection Engine
     // ------------------------------------------------------------------------
 
-    /// Starts playback across a prioritized list of [`FailoverCandidate`] streams.
+    /// Starts playback across up to 3 prioritized [`FailoverCandidate`] streams.
     ///
-    /// If the active candidate errors (`MPV_EVENT_END_FILE` error) or stalls past
-    /// `timeout_secs` without loading playback metadata, the controller automatically
-    /// advances to the next candidate and emits [`MpvPlaybackEvent::FailoverSwitching`].
+    /// Waits for genuine first-frame playback (`MpvState::first_frame_ready == true`) with
+    /// adaptive per-candidate timeouts (`5s` direct HTTP, `9s` local P2P torrent server).
+    /// If the active candidate errors or stalls without rendering a real frame, advances
+    /// automatically to the next candidate and emits [`MpvPlaybackEvent::FailoverSwitching`].
     pub fn start_with_failover(
         &self,
-        candidates: Vec<FailoverCandidate>,
+        mut candidates: Vec<FailoverCandidate>,
         timeout_secs: u64,
     ) -> Result<()> {
         if candidates.is_empty() {
             bail!("failover candidate queue is empty");
         }
+        candidates.truncate(FAILOVER_MAX_CANDIDATES);
 
         let gen = self.inner.failover_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let timeout = Duration::from_secs(timeout_secs.clamp(4, 90));
         let total = candidates.len();
 
         let first = &candidates[0];
@@ -2880,6 +2957,9 @@ impl MpvController {
                         return;
                     }
 
+                    let candidate_timeout =
+                        adaptive_candidate_timeout(&candidates[idx].url, timeout_secs);
+
                     let failure_reason: Option<String> = if let Some(err) = immediate_error.take() {
                         Some(err)
                     } else {
@@ -2888,7 +2968,7 @@ impl MpvController {
                             &mut events_rx,
                             gen,
                             &candidates[idx].url,
-                            timeout,
+                            candidate_timeout,
                         )
                     };
 
@@ -3076,6 +3156,7 @@ impl MpvController {
             s.initialized = false;
             s.window_open = false;
             s.playing = false;
+            s.first_frame_ready = false;
             s.buffering = false;
             s.idle = true;
             s.active_url = None;
@@ -3132,8 +3213,9 @@ fn urls_roughly_match(observed: Option<&str>, expected: &str) -> bool {
     norm_obs.eq_ignore_ascii_case(&norm_exp)
 }
 
-/// Blocks inside the failover monitor thread until the active candidate either loads
-/// (`None` = success) or fails/stalls (`Some(reason)` = trigger next candidate).
+/// Blocks inside the failover monitor thread until the active candidate reaches true
+/// first-frame readiness (`MpvState::first_frame_ready == true`, returning `None`) or
+/// fails/stalls (`Some(reason)` = trigger next candidate).
 fn wait_for_candidate_outcome(
     controller: &MpvController,
     events_rx: &mut broadcast::Receiver<MpvPlaybackEvent>,
@@ -3147,13 +3229,11 @@ fn wait_for_candidate_outcome(
             return None;
         }
 
-        // Fast-path check if FileLoaded already transitioned state before we entered loop
+        // Wait ONLY for true first-frame readiness — NEVER exit early on premature `s.playing`
+        // or header-only `FileLoaded` stuck at 0:00 while waiting on stalled peers/cache.
         {
             let st = controller.inner.state.read();
-            if urls_roughly_match(st.active_url.as_deref(), expected_url)
-                && !st.buffering
-                && (st.duration > 0.0 || st.width > 0 || st.playing)
-            {
+            if urls_roughly_match(st.active_url.as_deref(), expected_url) && st.first_frame_ready {
                 return None;
             }
         }
@@ -3161,11 +3241,6 @@ fn wait_for_candidate_outcome(
         // Drain any pending broadcast events without busy-spinning
         loop {
             match events_rx.try_recv() {
-                Ok(MpvPlaybackEvent::FileLoaded { url, .. }) => {
-                    if urls_roughly_match(url.as_deref(), expected_url) {
-                        return None;
-                    }
-                }
                 Ok(MpvPlaybackEvent::PlaybackError { url, reason }) => {
                     if urls_roughly_match(url.as_deref(), expected_url) {
                         return Some(reason);
@@ -3194,7 +3269,7 @@ fn wait_for_candidate_outcome(
             return Some(format!("stream timed out after {elapsed_secs}s"));
         }
 
-        let sleep_for = (deadline - now).min(Duration::from_millis(100));
+        let sleep_for = (deadline - now).min(Duration::from_millis(50));
         thread::sleep(sleep_for);
     }
 }
@@ -3203,19 +3278,24 @@ fn wait_for_candidate_outcome(
 // libmpv Option Configuration, Presets & Event Thread
 // ============================================================================
 
-/// Best-effort libmpv low-latency seeking & stream resilience options applied on startup.
+/// Empirically verified `libmpv` API-2.7 (`rc=0`) fast-open, low-latency seeking &
+/// stream resilience options applied on startup.
 ///
 /// Each option is applied individually and logged at `debug` level if unsupported by an
 /// older libmpv build, ensuring startup never fails.
 pub const MPV_STREAM_TUNING_OPTIONS: &[(&str, &str)] = &[
+    ("demuxer-thread", "yes"),
     ("demuxer-readahead-secs", "30"),
+    ("demuxer-lavf-probesize", "5000000"),
+    ("demuxer-lavf-analyzeduration", "2"),
     ("hr-seek", "yes"),
     ("hr-seek-framedrop", "yes"),
     ("cache-pause-initial", "yes"),
-    ("cache-pause-wait", "1"),
+    ("cache-pause-wait", "0.5"),
+    ("initial-audio-sync", "yes"),
     (
         "stream-lavf-o",
-        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3,rw_timeout=10000000",
     ),
 ];
 
@@ -3229,6 +3309,12 @@ fn configure_common_mpv_options(raw: &RawMpv) {
     let _ = raw.set_option_string("config", "no");
     let _ = raw.set_option_string("terminal", "no");
     let _ = raw.set_option_string("ytdl", "no");
+    set_best_effort_option(raw, "load-scripts", "no");
+    set_best_effort_option(raw, "load-stats-overlay", "no");
+    set_best_effort_option(raw, "load-osd-console", "no");
+    set_best_effort_option(raw, "load-auto-profiles", "no");
+    set_best_effort_option(raw, "load-select", "no");
+    set_best_effort_option(raw, "audio-client-name", "AetherPlayer");
     let _ = raw.set_option_string("keep-open", "yes");
     let _ = raw.set_option_string("sub-auto", "no");
     let _ = raw.set_option_string("volume-max", "200");
@@ -3238,7 +3324,7 @@ fn configure_common_mpv_options(raw: &RawMpv) {
     let _ = raw.set_option_string("cache-pause", "yes");
     let _ = raw.set_option_string("demuxer-max-bytes", "150MiB");
     let _ = raw.set_option_string("demuxer-max-back-bytes", "50MiB");
-    let _ = raw.set_option_string("network-timeout", "15");
+    let _ = raw.set_option_string("network-timeout", "12");
     let _ = raw.set_option_string("idle", "yes");
 
     for &(name, value) in MPV_STREAM_TUNING_OPTIONS {
@@ -3568,6 +3654,7 @@ fn mpv_event_loop(
                     s.initialized = false;
                     s.window_open = false;
                     s.playing = false;
+                    s.first_frame_ready = false;
                     s.buffering = false;
                     s.idle = true;
                     s.active_url = None;
@@ -3636,6 +3723,7 @@ fn mpv_event_loop(
                     .or_else(|| inner.state.read().active_url.clone());
                 mutate_state_inner(&inner, |s| {
                     s.buffering = true;
+                    s.first_frame_ready = false;
                     s.eof_reached = false;
                     s.idle = false;
                     s.error = None;
@@ -3649,8 +3737,17 @@ fn mpv_event_loop(
             }
 
             MPV_EVENT_FILE_LOADED => {
-                inner.telemetry_throttle.lock().reset_time_pos();
                 let duration = raw.get_property_f64("duration").unwrap_or(0.0);
+                let time_pos_now = raw.get_property_f64("time-pos").unwrap_or(0.0);
+                let core_idle_now = raw.get_property_flag("core-idle").unwrap_or(true);
+                let paused_for_cache_now = raw.get_property_flag("paused-for-cache").unwrap_or(false);
+                {
+                    let mut th = inner.telemetry_throttle.lock();
+                    th.reset_time_pos();
+                    th.file_loaded_seen = true;
+                    th.core_idle = core_idle_now;
+                    th.paused_for_cache = paused_for_cache_now;
+                }
                 let width = raw.get_property_i64("width").unwrap_or(0);
                 let height = raw.get_property_i64("height").unwrap_or(0);
                 let video_codec = raw.get_property_string("video-codec").ok().flatten();
@@ -3679,12 +3776,15 @@ fn mpv_event_loop(
                     .or_else(|| inner.state.read().active_url.clone());
 
                 mutate_state_inner(&inner, |s| {
-                    s.buffering = false;
+                    s.buffering = paused_for_cache_now;
                     s.idle = false;
                     s.eof_reached = false;
                     s.error = None;
                     if duration > 0.0 {
                         s.duration = duration;
+                    }
+                    if time_pos_now.is_finite() && time_pos_now > s.time_pos {
+                        s.time_pos = time_pos_now;
                     }
                     if width > 0 {
                         s.width = width;
@@ -3718,6 +3818,18 @@ fn mpv_event_loop(
                     s.tracks = tracks.clone();
                     s.chapters = chapters;
                     s.current_chapter = current_chapter;
+                    if !s.first_frame_ready
+                        && evaluate_first_frame_ready(
+                            s.time_pos,
+                            true,
+                            core_idle_now,
+                            paused_for_cache_now,
+                            s.width,
+                            s.duration,
+                        )
+                    {
+                        s.first_frame_ready = true;
+                    }
                     s.recompute_playing();
                 });
 
@@ -3735,8 +3847,24 @@ fn mpv_event_loop(
                 let hwdec_current = raw.get_property_string("hwdec-current").ok().flatten();
                 let est_vf_fps = raw.get_property_f64("estimated-vf-fps").unwrap_or(0.0);
                 let container_fps = raw.get_property_f64("container-fps").unwrap_or(0.0);
+                let core_idle_now = raw.get_property_flag("core-idle").unwrap_or(true);
+                let paused_for_cache_now = raw.get_property_flag("paused-for-cache").unwrap_or(false);
+                let width_now = raw.get_property_i64("width").unwrap_or(0);
+                let height_now = raw.get_property_i64("height").unwrap_or(0);
+                let file_loaded_seen = {
+                    let mut th = inner.telemetry_throttle.lock();
+                    th.core_idle = core_idle_now;
+                    th.paused_for_cache = paused_for_cache_now;
+                    th.file_loaded_seen
+                };
                 mutate_state_inner(&inner, |s| {
-                    s.buffering = false;
+                    s.buffering = paused_for_cache_now;
+                    if width_now > 0 {
+                        s.width = width_now;
+                    }
+                    if height_now > 0 {
+                        s.height = height_now;
+                    }
                     if let Some(vo) = current_vo {
                         s.vo_backend = vo;
                     }
@@ -3750,6 +3878,18 @@ fn mpv_event_loop(
                     }
                     if est_vf_fps.is_finite() && est_vf_fps > 0.0 {
                         s.render_fps = est_vf_fps;
+                    }
+                    if !s.first_frame_ready
+                        && evaluate_first_frame_ready(
+                            s.time_pos,
+                            file_loaded_seen,
+                            core_idle_now,
+                            paused_for_cache_now,
+                            s.width,
+                            s.duration,
+                        )
+                    {
+                        s.first_frame_ready = true;
                     }
                     s.recompute_playing();
                 });
@@ -3770,6 +3910,7 @@ fn mpv_event_loop(
                 let url = inner.state.read().active_url.clone();
                 match reason {
                     MPV_END_FILE_REASON_ERROR => {
+                        inner.telemetry_throttle.lock().reset_readiness();
                         let msg = if err_code < 0 {
                             raw.lib().error_string(err_code)
                         } else {
@@ -3777,6 +3918,7 @@ fn mpv_event_loop(
                         };
                         mutate_state_inner(&inner, |s| {
                             s.playing = false;
+                            s.first_frame_ready = false;
                             s.buffering = false;
                             s.error = Some(msg.clone());
                         });
@@ -3896,17 +4038,51 @@ fn handle_property_change(
         }
         OBS_PAUSED_FOR_CACHE => {
             if let Some(v) = read_prop_flag(prop) {
+                let (file_loaded_seen, core_idle) = {
+                    let mut th = inner.telemetry_throttle.lock();
+                    th.paused_for_cache = v;
+                    (th.file_loaded_seen, th.core_idle)
+                };
                 mutate_state_inner(inner, |s| {
                     s.buffering = v;
+                    if !s.first_frame_ready
+                        && evaluate_first_frame_ready(
+                            s.time_pos,
+                            file_loaded_seen,
+                            core_idle,
+                            v,
+                            s.width,
+                            s.duration,
+                        )
+                    {
+                        s.first_frame_ready = true;
+                    }
                 });
             }
         }
         OBS_CORE_IDLE => {
             if let Some(core_idle) = read_prop_flag(prop) {
+                let (file_loaded_seen, paused_for_cache) = {
+                    let mut th = inner.telemetry_throttle.lock();
+                    th.core_idle = core_idle;
+                    (th.file_loaded_seen, th.paused_for_cache)
+                };
                 mutate_state_inner(inner, |s| {
                     if !core_idle {
                         s.buffering = false;
                         s.idle = false;
+                    }
+                    if !s.first_frame_ready
+                        && evaluate_first_frame_ready(
+                            s.time_pos,
+                            file_loaded_seen,
+                            core_idle,
+                            paused_for_cache,
+                            s.width,
+                            s.duration,
+                        )
+                    {
+                        s.first_frame_ready = true;
                     }
                     s.recompute_playing();
                 });
@@ -3922,30 +4098,59 @@ fn handle_property_change(
         OBS_TIME_POS => {
             if let Some(v) = read_prop_f64(prop) {
                 let clamped = v.max(0.0);
-                let should_emit = {
+                let needs_first_frame_flip =
+                    clamped > 0.05 && !inner.state.read().first_frame_ready;
+                let (should_emit, file_loaded_seen, core_idle, paused_for_cache) = {
                     let mut th = inner.telemetry_throttle.lock();
-                    if th.last_time_pos_sent < 0.0
+                    let emit = needs_first_frame_flip
+                        || th.last_time_pos_sent < 0.0
                         || (clamped - th.last_time_pos_sent).abs() >= 0.25
-                        || th.last_time_pos_at.elapsed() >= Duration::from_millis(250)
-                    {
+                        || th.last_time_pos_at.elapsed() >= Duration::from_millis(250);
+                    if emit {
                         th.last_time_pos_sent = clamped;
                         th.last_time_pos_at = Instant::now();
-                        true
-                    } else {
-                        false
                     }
+                    (emit, th.file_loaded_seen, th.core_idle, th.paused_for_cache)
                 };
                 if should_emit {
                     mutate_state_inner(inner, |s| {
                         s.time_pos = clamped;
+                        if !s.first_frame_ready
+                            && evaluate_first_frame_ready(
+                                clamped,
+                                file_loaded_seen,
+                                core_idle,
+                                paused_for_cache,
+                                s.width,
+                                s.duration,
+                            )
+                        {
+                            s.first_frame_ready = true;
+                        }
                     });
                 }
             }
         }
         OBS_DURATION => {
             if let Some(v) = read_prop_f64(prop) {
+                let (file_loaded_seen, core_idle, paused_for_cache) = {
+                    let th = inner.telemetry_throttle.lock();
+                    (th.file_loaded_seen, th.core_idle, th.paused_for_cache)
+                };
                 mutate_state_inner(inner, |s| {
                     s.duration = v.max(0.0);
+                    if !s.first_frame_ready
+                        && evaluate_first_frame_ready(
+                            s.time_pos,
+                            file_loaded_seen,
+                            core_idle,
+                            paused_for_cache,
+                            s.width,
+                            s.duration,
+                        )
+                    {
+                        s.first_frame_ready = true;
+                    }
                 });
             }
         }
@@ -4037,8 +4242,24 @@ fn handle_property_change(
         }
         OBS_WIDTH => {
             if let Some(v) = read_prop_i64(prop) {
+                let (file_loaded_seen, core_idle, paused_for_cache) = {
+                    let th = inner.telemetry_throttle.lock();
+                    (th.file_loaded_seen, th.core_idle, th.paused_for_cache)
+                };
                 mutate_state_inner(inner, |s| {
                     s.width = v;
+                    if !s.first_frame_ready
+                        && evaluate_first_frame_ready(
+                            s.time_pos,
+                            file_loaded_seen,
+                            core_idle,
+                            paused_for_cache,
+                            s.width,
+                            s.duration,
+                        )
+                    {
+                        s.first_frame_ready = true;
+                    }
                 });
             }
         }
@@ -4657,9 +4878,20 @@ mod tests {
         if should_skip_libmpv_in_ci() {
             return;
         }
-        assert_eq!(MPV_STREAM_TUNING_OPTIONS.len(), 6);
+        assert_eq!(MPV_STREAM_TUNING_OPTIONS.len(), 10);
+        // Guard against forbidden options that fail or corrupt playback on API 2.7
+        for &(name, val) in MPV_STREAM_TUNING_OPTIONS {
+            assert_ne!(name, "demuxer-lavf-o-add");
+            assert_ne!(name, "vd-lavc-fast");
+            assert!(!val.contains("nobuffer"));
+        }
+
         let ctrl = MpvController::with_config(MpvInitConfig::headless());
-        ctrl.ensure_session().expect("headless init with stream tuning options");
+        assert!(!ctrl.is_initialized());
+        ctrl.ensure_session()
+            .expect("headless init with stream tuning options");
+        assert!(ctrl.is_initialized());
+
         let raw = ctrl
             .inner
             .session
@@ -4690,6 +4922,34 @@ mod tests {
                 .as_deref(),
             Some("yes")
         );
+        assert_eq!(
+            raw.get_property_string("demuxer-thread")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            raw.get_property_string("initial-audio-sync")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            raw.get_property_string("load-scripts")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("no")
+        );
+        assert_eq!(
+            raw.get_property_string("audio-client-name")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("AetherPlayer")
+        );
         if let Ok(Some(readahead)) = raw.get_property_string("demuxer-readahead-secs") {
             let secs: f64 = readahead.parse().unwrap_or(0.0);
             assert!(
@@ -4700,10 +4960,161 @@ mod tests {
         if let Ok(Some(wait)) = raw.get_property_string("cache-pause-wait") {
             let secs: f64 = wait.parse().unwrap_or(0.0);
             assert!(
-                (secs - 1.0).abs() < 0.01,
-                "expected 1s cache-pause-wait, got {wait}"
+                (secs - 0.5).abs() < 0.01,
+                "expected 0.5s cache-pause-wait, got {wait}"
             );
         }
+        if let Ok(Some(timeout)) = raw.get_property_string("network-timeout") {
+            let secs: f64 = timeout.parse().unwrap_or(0.0);
+            assert!(
+                (secs - 12.0).abs() < 0.01,
+                "expected 12s network-timeout, got {timeout}"
+            );
+        }
+        if let Ok(Some(probesize)) = raw.get_property_string("demuxer-lavf-probesize") {
+            let bytes: i64 = probesize.parse().unwrap_or(0);
+            assert_eq!(bytes, 5_000_000, "expected 5000000 probesize, got {probesize}");
+        }
+        if let Ok(Some(analyzedur)) = raw.get_property_string("demuxer-lavf-analyzeduration") {
+            let secs: f64 = analyzedur.parse().unwrap_or(0.0);
+            assert!(
+                (secs - 2.0).abs() < 0.01,
+                "expected 2s analyzeduration, got {analyzedur}"
+            );
+        }
+
+        ctrl.shutdown();
+        assert!(!ctrl.is_initialized());
+    }
+
+    #[test]
+    fn first_frame_ready_predicate_and_adaptive_failover_timeouts_are_exact() {
+        // Header-only FileLoaded stuck at 0:00 (core_idle or paused_for_cache) MUST be false
+        assert!(!evaluate_first_frame_ready(0.0, true, true, false, 1920, 3600.0));
+        assert!(!evaluate_first_frame_ready(0.0, true, false, true, 1920, 3600.0));
+        assert!(!evaluate_first_frame_ready(0.04, false, false, false, 1920, 3600.0));
+        assert!(!evaluate_first_frame_ready(0.0, true, false, false, 0, 3600.0));
+        assert!(!evaluate_first_frame_ready(0.0, true, false, false, 1920, 0.0));
+
+        // Real playback progress (> 0.05s) OR active decoded video frame flips true
+        assert!(evaluate_first_frame_ready(0.06, false, true, true, 0, 0.0));
+        assert!(evaluate_first_frame_ready(0.0, true, false, false, 1920, 3600.0));
+
+        // Adaptive per-candidate timeouts: 5s HTTP, 9s local P2P (127.0.0.1:11470 / localhost:11470)
+        assert!(!is_local_p2p_stream_url("https://cdn.example/movie.mp4"));
+        assert!(is_local_p2p_stream_url("http://127.0.0.1:11470/abcdef/0"));
+        assert!(is_local_p2p_stream_url("http://localhost:11470/abcdef/0"));
+        assert_eq!(
+            adaptive_candidate_timeout("https://cdn.example/movie.mp4", 14),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            adaptive_candidate_timeout("http://127.0.0.1:11470/abcdef/0", 14),
+            Duration::from_secs(9)
+        );
+        assert_eq!(
+            adaptive_candidate_timeout("http://localhost:11470/abcdef/0", 0),
+            Duration::from_secs(9)
+        );
+        assert_eq!(
+            adaptive_candidate_timeout("http://127.0.0.1:11470/abcdef/0", 3),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn failover_recovers_from_stalled_http_candidate_to_live_first_frame() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        // Spawn a stalled HTTP server that accepts TCP and holds the socket open without bytes
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
+        let stall_addr = listener.local_addr().unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+        let server_thread = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut held_sockets = Vec::new();
+            while !stop_clone.load(Ordering::SeqCst) {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 256];
+                    let _ = sock.read(&mut buf);
+                    held_sockets.push(sock);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            drop(held_sockets);
+        });
+
+        let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
+        ctrl.ensure_session().expect("software_embedded init");
+        let mut ev_rx = ctrl.subscribe_events();
+
+        let candidates = vec![
+            FailoverCandidate::new(format!("http://{stall_addr}/stalled.mkv"), "Stalled #1"),
+            FailoverCandidate::new(
+                "av://lavfi:testsrc2=size=320x180:rate=30:duration=10",
+                "Working #2",
+            ),
+            FailoverCandidate::new("http://127.0.0.1:1/unused3.mkv", "Backup #3"),
+            FailoverCandidate::new("http://127.0.0.1:1/truncated4.mkv", "Truncated #4"),
+        ];
+
+        // Candidate #1 stalls -> must time out in 2s (NOT exit early on playing) and switch to #2
+        ctrl.start_with_failover(candidates, 2)
+            .expect("start_with_failover");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_switch = false;
+        let mut ready_on_second = false;
+        while Instant::now() < deadline && (!saw_switch || !ready_on_second) {
+            match ev_rx.try_recv() {
+                Ok(MpvPlaybackEvent::FailoverSwitching {
+                    from_index,
+                    to_index,
+                    label,
+                    ..
+                }) => {
+                    assert_eq!(from_index, 0);
+                    assert_eq!(to_index, 1);
+                    assert_eq!(label, "Working #2");
+                    saw_switch = true;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    let st = ctrl.state();
+                    assert_eq!(
+                        st.failover.total_candidates, FAILOVER_MAX_CANDIDATES,
+                        "failover must cap candidates to 3"
+                    );
+                    if saw_switch
+                        && st.first_frame_ready
+                        && !st.failover.active
+                        && !st.failover.exhausted
+                        && st.failover.current_index == 1
+                    {
+                        ready_on_second = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+
+        assert!(saw_switch, "stalled candidate #1 must trigger FailoverSwitching to #2");
+        assert!(
+            ready_on_second,
+            "candidate #2 must reach first_frame_ready == true and complete failover: {:?}",
+            ctrl.state()
+        );
 
         ctrl.shutdown();
     }

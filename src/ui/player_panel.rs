@@ -19,8 +19,7 @@ pub fn render_player_companion(
         return None;
     }
     let mpv = &app.mpv_state;
-    let is_active =
-        mpv.active_url.is_some() || mpv.window_open || app.has_active_player_video();
+    let is_active = app.has_active_playback_session();
     if !is_active && !app.player_bar_expanded && !app.sub_studio_open && !app.xray_open {
         return None;
     }
@@ -463,9 +462,7 @@ pub fn render_player_companion(
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.mpv_state.active_url.is_some()
-                                            || this.mpv_state.window_open
-                                        {
+                                        if this.has_active_playback_session() {
                                             this.mpv_stop(cx);
                                         } else {
                                             this.player_bar_expanded = false;

@@ -25,14 +25,28 @@ pub const CINEMETA_PAGE_SIZE: usize = 50;
 pub const STREAM_ADDON_TIMEOUT_SECS: u64 = 5;
 pub const STREAM_ADDON_TIMEOUT_MS: u64 = 4500;
 pub const STREAM_ADDON_MAX_CONCURRENCY: usize = 14;
+pub const STREAM_WAVE0_TIMEOUT_MS: u64 = 2500;
+pub const STREAM_WAVE0_HTTP1_BACKUP_DELAY_MS: u64 = 750;
+pub const STREAM_WAVE0_MAX_CONCURRENCY: usize = 16;
+pub const STREAM_WAVE1_TIMEOUT_MS: u64 = 3000;
+pub const STREAM_WAVE1_HTTP1_BACKUP_DELAY_MS: u64 = 1200;
+pub const STREAM_WAVE1_MAX_CONCURRENCY: usize = 10;
+pub const STREAM_WAVE1_DEADLINE_MS: u64 = 3500;
 pub const ADDON_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
 pub const ADDON_CIRCUIT_COOLDOWN_SECS: u64 = 10 * 60;
+pub const ADDON_CIRCUIT_HARD_COOLDOWN_SECS: u64 = 30 * 60;
+pub const ADDON_EMPTY_DEMOTE_THRESHOLD: u32 = 3;
 pub const SEARCH_ADDON_TIMEOUT_SECS: u64 = 5;
+pub const SEARCH_STAGE2_ADDON_TIMEOUT_MS: u64 = 3000;
+pub const STAGE1_SEARCH_CACHE_TTL_SECS: u64 = 15 * 60;
+pub const STAGE1_SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 pub const HEALTH_SCAN_TIMEOUT_SECS: u64 = 6;
 pub const HEALTH_SLOW_THRESHOLD_MS: u64 = 1500;
 const CATALOG_CACHE_DISK_DEBOUNCE_MS: u64 = 250;
 const CIRCUIT_BREAKER_SKIP_REASON: &str = "Devre kesici: geçici olarak atlandı (10 dk)";
+const CIRCUIT_BREAKER_SKIP_REASON_HARD: &str = "Devre kesici: geçici olarak atlandı (30 dk)";
 const AETHER_HTTP_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
+const SEARCH_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Verified Cinemeta v3 movie genres (`v3-cinemeta.strem.io` manifest v3.0.14).
 pub const CINEMETA_MOVIE_GENRES: &[&str] = &[
@@ -1114,6 +1128,34 @@ pub struct MetaSummary {
     pub runtime: Option<String>,
 }
 
+/// Alias for [`MetaSummary`] used across fast search and discovery APIs.
+pub type CatalogItem = MetaSummary;
+
+/// Person hit returned by IMDb Suggestion (`nm*`) for instant people chips in Search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPersonHit {
+    pub id: String,
+    pub name: String,
+    pub known_for: Option<String>,
+    pub portrait: Option<String>,
+}
+
+/// Parsed output of `https://v3.sg.media-imdb.com/suggestion/x/{encoded}.json`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImdbSuggestionResult {
+    pub titles: Vec<CatalogItem>,
+    pub people: Vec<SearchPersonHit>,
+    /// Lead cast names parsed from IMDb suggestion's comma-separated `s` field, keyed by title `tt*` ID.
+    pub title_casts: HashMap<String, Vec<String>>,
+}
+
+/// Cached Stage-1 instant search payload (merged IMDb Suggestion + Cinemeta titles + people).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stage1SearchResult {
+    pub titles: Vec<CatalogItem>,
+    pub people: Vec<SearchPersonHit>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CastMember {
     pub name: String,
@@ -2033,6 +2075,7 @@ pub struct AddonStreamFetchReport {
     pub streams: Vec<RawAddonStream>,
     pub addon_results: Vec<AddonQueryStatus>,
     pub skipped_debrid_addons: usize,
+    pub tier0_complete: bool,
 }
 
 impl AddonStreamFetchReport {
@@ -2047,7 +2090,14 @@ impl AddonStreamFetchReport {
     pub fn skipped_circuit_count(&self) -> usize {
         self.addon_results
             .iter()
-            .filter(|r| !r.ok && r.error.as_deref() == Some(CIRCUIT_BREAKER_SKIP_REASON))
+            .filter(|r| {
+                !r.ok
+                    && r.error.as_deref().is_some_and(|e| {
+                        e == CIRCUIT_BREAKER_SKIP_REASON
+                            || e == CIRCUIT_BREAKER_SKIP_REASON_HARD
+                            || e.starts_with("Devre kesici:")
+                    })
+            })
             .count()
     }
 }
@@ -2056,23 +2106,71 @@ impl AddonStreamFetchReport {
 // DEAD-ADDON CIRCUIT BREAKER (`FailedAddonTracker`)
 // ============================================================================
 
+/// Returns `true` when `url` points to a legacy `*.herokuapp.com` host (excluded from Tier 0
+/// and subject to 1-strike 30-minute circuit trip on HTTP 404/503).
+pub fn is_heroku_addon_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("herokuapp.com")
+}
+
+/// Detects DNS / NXDOMAIN / host-resolution errors across Windows and Unix error strings.
+pub fn is_dns_error_text(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("dns error")
+        || lower.contains("failed to lookup")
+        || lower.contains("nxdomain")
+        || lower.contains("no such host")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("getaddrinfo")
+        || lower.contains("could not resolve host")
+}
+
+/// Detects HTML error / deprecation pages (`<!doctype ...` / `<html ...`, case-insensitive)
+/// returned where JSON was expected.
+pub fn is_html_error_body(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    let prefix: String = trimmed
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    prefix.starts_with("<!doctype") || prefix.starts_with("<html")
+}
+
+/// Pure classifier for stream/catalog addon HTTP responses feeding the smarter circuit breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddonFailureKind {
+    /// 1-strike immediate 30-minute cooldown (DNS failure, HTML error body, or Heroku 404/503).
+    HardImmediate,
+    /// 2-strike 10-minute cooldown (5xx, timeout, connection reset, malformed non-HTML JSON).
+    Transient,
+    /// Responsive empty or non-Heroku 404 (tracks `consecutive_empty_or_404`, demotes to Tier 3 after 3).
+    EmptyOr404,
+}
+
 #[derive(Debug, Clone)]
 struct AddonCircuitEntry {
     consecutive_failures: u32,
+    consecutive_empty_or_404: u32,
     cooldown_until: Option<Instant>,
     last_error: Option<String>,
+    hard_trip: bool,
 }
 
 /// Thread-safe Dead-Addon Circuit Breaker:
-/// Tracks consecutive timeout / transport / HTTP 5xx failures per addon transport URL.
-/// After `failure_threshold` (default 2) consecutive failures, puts the dead addon into
-/// a 10-minute cooldown so subsequent stream fetches skip it instantaneously (`0ms`).
+/// - **1-strike (30-min cooldown)**: DNS failure, HTML body (`<!doctype`/`<html`), or
+///   `*.herokuapp.com` returning HTTP 404/503.
+/// - **2-strike (10-min cooldown)**: HTTP 5xx, timeout, connection reset, malformed JSON.
+/// - **Demotion (`consecutive_empty_or_404 >= 3`)**: demotes dead/unconfigured empty/404 addons
+///   out of Tier 0/1 to Tier 3 so Wave-0 stays ultra-fast.
 /// Call [`reset_addon_circuit_breaker`] on manual `Yenile` to force-retry all addons.
 #[derive(Debug, Clone)]
 pub struct FailedAddonTracker {
     entries: HashMap<String, AddonCircuitEntry>,
     failure_threshold: u32,
     cooldown: Duration,
+    hard_cooldown: Duration,
+    empty_demote_threshold: u32,
 }
 
 impl Default for FailedAddonTracker {
@@ -2083,17 +2181,35 @@ impl Default for FailedAddonTracker {
 
 impl FailedAddonTracker {
     pub fn new() -> Self {
-        Self::with_policy(
+        Self::with_policies(
             ADDON_CIRCUIT_FAILURE_THRESHOLD,
             Duration::from_secs(ADDON_CIRCUIT_COOLDOWN_SECS),
+            Duration::from_secs(ADDON_CIRCUIT_HARD_COOLDOWN_SECS),
+            ADDON_EMPTY_DEMOTE_THRESHOLD,
         )
     }
 
     pub fn with_policy(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self::with_policies(
+            failure_threshold,
+            cooldown,
+            Duration::from_secs(ADDON_CIRCUIT_HARD_COOLDOWN_SECS),
+            ADDON_EMPTY_DEMOTE_THRESHOLD,
+        )
+    }
+
+    pub fn with_policies(
+        failure_threshold: u32,
+        cooldown: Duration,
+        hard_cooldown: Duration,
+        empty_demote_threshold: u32,
+    ) -> Self {
         Self {
             entries: HashMap::new(),
             failure_threshold: failure_threshold.max(1),
             cooldown,
+            hard_cooldown,
+            empty_demote_threshold: empty_demote_threshold.max(1),
         }
     }
 
@@ -2125,12 +2241,39 @@ impl FailedAddonTracker {
             .unwrap_or(false)
     }
 
+    /// Returns `true` when the addon is currently in an active 1-strike 30-minute hard cooldown.
+    pub fn is_hard_open(&self, key: &str) -> bool {
+        let norm = Self::normalize_key(key);
+        let Some(entry) = self.entries.get(&norm) else {
+            return false;
+        };
+        entry.hard_trip
+            && entry
+                .cooldown_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false)
+    }
+
     pub fn consecutive_failures(&self, key: &str) -> u32 {
         let norm = Self::normalize_key(key);
         self.entries
             .get(&norm)
             .map(|e| e.consecutive_failures)
             .unwrap_or(0)
+    }
+
+    pub fn consecutive_empty_or_404(&self, key: &str) -> u32 {
+        let norm = Self::normalize_key(key);
+        self.entries
+            .get(&norm)
+            .map(|e| e.consecutive_empty_or_404)
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when `key` has returned `>= empty_demote_threshold` (default 3) consecutive
+    /// empty or 404 responses and should be demoted out of Tier 0/1 to Tier 3.
+    pub fn is_demoted(&self, key: &str) -> bool {
+        self.consecutive_empty_or_404(key) >= self.empty_demote_threshold
     }
 
     pub fn remaining_cooldown_secs(&self, key: &str) -> Option<u64> {
@@ -2149,25 +2292,66 @@ impl FailedAddonTracker {
         self.entries.remove(&norm);
     }
 
-    /// Records a transport/timeout/5xx failure for `key`.
+    /// Records a 1-strike hard failure (DNS NXDOMAIN, HTML error body, or `*.herokuapp.com` 404/503)
+    /// and immediately opens a 30-minute cooldown circuit.
+    pub fn record_hard_failure(&mut self, key: &str, err: Option<String>) -> bool {
+        let norm = Self::normalize_key(key);
+        let now = Instant::now();
+        let entry = self.entries.entry(norm).or_insert(AddonCircuitEntry {
+            consecutive_failures: 0,
+            consecutive_empty_or_404: 0,
+            cooldown_until: None,
+            last_error: None,
+            hard_trip: false,
+        });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_error = err;
+        entry.hard_trip = true;
+        entry.cooldown_until = Some(now + self.hard_cooldown);
+        true
+    }
+
+    /// Records a transport/timeout/5xx failure for `key` (2-strike, 10-minute cooldown).
     /// Returns `true` when the failure trips (or keeps open) the cooldown circuit.
     pub fn record_failure(&mut self, key: &str, err: Option<String>) -> bool {
         let norm = Self::normalize_key(key);
         let now = Instant::now();
         let entry = self.entries.entry(norm).or_insert(AddonCircuitEntry {
             consecutive_failures: 0,
+            consecutive_empty_or_404: 0,
             cooldown_until: None,
             last_error: None,
+            hard_trip: false,
         });
         // If a previous cooldown elapsed and this probe failed again, keep escalating cleanly
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_error = err;
         if entry.consecutive_failures >= self.failure_threshold {
+            entry.hard_trip = false;
             entry.cooldown_until = Some(now + self.cooldown);
             true
         } else {
             false
         }
+    }
+
+    /// Records a responsive empty stream array or non-Heroku HTTP 404 lookup.
+    /// Does NOT open the cooldown circuit; after `empty_demote_threshold` (default 3) consecutive
+    /// empty/404 lookups, returns `true` and marks the addon as demoted to Tier 3.
+    pub fn record_empty_or_404(&mut self, key: &str) -> bool {
+        let norm = Self::normalize_key(key);
+        let entry = self.entries.entry(norm).or_insert(AddonCircuitEntry {
+            consecutive_failures: 0,
+            consecutive_empty_or_404: 0,
+            cooldown_until: None,
+            last_error: None,
+            hard_trip: false,
+        });
+        entry.consecutive_failures = 0;
+        entry.cooldown_until = None;
+        entry.hard_trip = false;
+        entry.consecutive_empty_or_404 = entry.consecutive_empty_or_404.saturating_add(1);
+        entry.consecutive_empty_or_404 >= self.empty_demote_threshold
     }
 
     pub fn reset(&mut self) {
@@ -3490,7 +3674,8 @@ fn stream_addon_pooled_http2_client() -> &'static reqwest::Client {
             .pool_max_idle_per_host(12)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
+            .gzip(true)
+            .connect_timeout(Duration::from_millis(1800))
             .timeout(Duration::from_millis(STREAM_ADDON_TIMEOUT_MS))
             .user_agent(AETHER_HTTP_USER_AGENT)
             .build()
@@ -3507,7 +3692,8 @@ fn stream_addon_pooled_http1_client() -> &'static reqwest::Client {
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(3))
+            .gzip(true)
+            .connect_timeout(Duration::from_millis(1800))
             .timeout(Duration::from_millis(STREAM_ADDON_TIMEOUT_MS))
             .user_agent(AETHER_HTTP_USER_AGENT)
             .build()
@@ -3515,24 +3701,607 @@ fn stream_addon_pooled_http1_client() -> &'static reqwest::Client {
     })
 }
 
+/// Shared pooled HTTP/2+IPv4 search client for `<150ms` Stage-1 search (IMDb Suggestion + Cinemeta).
+/// Keeps idle keep-alive sockets warm (`pool_max_idle_per_host(8)`, `90s` idle, `tcp_nodelay`, `gzip`).
+pub fn pooled_search_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .gzip(true)
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2200))
+            .user_agent(SEARCH_DESKTOP_USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Shared pooled HTTP/2+IPv4 client (`3.5s` timeout) for Stage-2 third-party catalog search addons.
+pub fn pooled_stage2_search_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .gzip(true)
+            .connect_timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_millis(3500))
+            .user_agent(SEARCH_DESKTOP_USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+// ============================================================================
+// 64-QUERY 15-MINUTE RAM LRU STAGE-1 SEARCH CACHE
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct Stage1CacheEntry {
+    result: Stage1SearchResult,
+    cached_at: Instant,
+    last_access_tick: u64,
+}
+
+#[derive(Debug, Default)]
+struct Stage1SearchLruCache {
+    entries: HashMap<String, Stage1CacheEntry>,
+    tick: u64,
+}
+
+fn stage1_search_cache() -> &'static parking_lot::Mutex<Stage1SearchLruCache> {
+    static CACHE: OnceLock<parking_lot::Mutex<Stage1SearchLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(Stage1SearchLruCache::default()))
+}
+
+fn normalize_stage1_search_key(query: &str) -> String {
+    query
+        .trim()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Looks up cached Stage-1 search results (`ttl = 900s`, `max = 64` LRU entries) keyed by
+/// normalized lowercase trimmed query (`0ms` RAM hit for backspace/re-entry).
+pub fn cached_stage1_search(query: &str) -> Option<Stage1SearchResult> {
+    let key = normalize_stage1_search_key(query);
+    if key.is_empty() {
+        return None;
+    }
+    let ttl = Duration::from_secs(STAGE1_SEARCH_CACHE_TTL_SECS);
+    let mut cache = stage1_search_cache().lock();
+    let expired = cache
+        .entries
+        .get(&key)
+        .map(|e| e.cached_at.elapsed() >= ttl)
+        .unwrap_or(false);
+    if expired {
+        cache.entries.remove(&key);
+        return None;
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let next_tick = cache.tick;
+    let entry = cache.entries.get_mut(&key)?;
+    entry.last_access_tick = next_tick;
+    Some(entry.result.clone())
+}
+
+/// Stores Stage-1 search results (`titles` + `people`) in the 64-entry 15-minute RAM LRU cache.
+pub fn store_stage1_search(
+    query: &str,
+    titles: Vec<CatalogItem>,
+    people: Vec<SearchPersonHit>,
+) {
+    let key = normalize_stage1_search_key(query);
+    if key.is_empty() {
+        return;
+    }
+    let ttl = Duration::from_secs(STAGE1_SEARCH_CACHE_TTL_SECS);
+    let mut cache = stage1_search_cache().lock();
+    cache.entries.retain(|_, v| v.cached_at.elapsed() < ttl);
+    if cache.entries.len() >= STAGE1_SEARCH_CACHE_MAX_ENTRIES && !cache.entries.contains_key(&key) {
+        if let Some(lru_key) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, v)| v.last_access_tick)
+            .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&lru_key);
+        }
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    cache.entries.insert(
+        key,
+        Stage1CacheEntry {
+            result: Stage1SearchResult { titles, people },
+            cached_at: Instant::now(),
+            last_access_tick: tick,
+        },
+    );
+}
+
+/// Clears the Stage-1 RAM LRU search cache (primarily for tests / manual reset).
+pub fn clear_stage1_search_cache() {
+    let mut cache = stage1_search_cache().lock();
+    cache.entries.clear();
+    cache.tick = 0;
+}
+
+// ============================================================================
+// IMDB SUGGESTION API + POOLED FAST SEARCH (STAGE 1 & STAGE 2)
+// ============================================================================
+
+/// Builds the UTF-8 percent-encoded IMDb Suggestion URL (`https://v3.sg.media-imdb.com/suggestion/x/{encoded}.json`),
+/// safe for Turkish characters (`ı/İ/ğ/ş/ö/ç/ü`), digits, and spaces.
+pub fn build_imdb_suggestion_url(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let encoded = urlencoding::encode(trimmed);
+    Some(format!(
+        "https://v3.sg.media-imdb.com/suggestion/x/{encoded}.json"
+    ))
+}
+
+/// Pure offline parser for `https://v3.sg.media-imdb.com/suggestion/x/{encoded}.json`:
+/// - **Titles**: requires `id.starts_with("tt")` AND `qid` in
+///   `["movie", "tvSeries", "tvMiniSeries", "tvMovie", "tvSpecial", "short"]` (strictly drops
+///   `/best-of/` editorial cards, `videoGame`, `podcastSeries`, `podcastEpisode`, `musicVideo`, etc.).
+///   Maps `tvSeries`/`tvMiniSeries`/`tvSpecial` -> `"series"`, others -> `"movie"`.
+///   Resizes `i.imageUrl` to `UX380` via `resize_imdb_poster_url` with `metahub_poster_url` fallback,
+///   populates `release_info` from `yr` or `y`, and parses comma-separated `s` cast into `title_casts`.
+/// - **People**: requires `id.starts_with("nm")` -> [`SearchPersonHit`] with `UX280` portrait resize.
+pub fn parse_imdb_suggestion_json(body: &str) -> ImdbSuggestionResult {
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return ImdbSuggestionResult::default();
+    };
+    let Some(items) = root.get("d").and_then(|v| v.as_array()) else {
+        return ImdbSuggestionResult::default();
+    };
+
+    let mut out = ImdbSuggestionResult::default();
+    let mut seen_titles: HashSet<String> = HashSet::new();
+    let mut seen_people: HashSet<String> = HashSet::new();
+
+    for entry in items {
+        let Some(id) = extract_str(entry, "id") else {
+            continue;
+        };
+
+        if id.starts_with("tt")
+            && id.len() >= 4
+            && id[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let Some(qid) = extract_str(entry, "qid") else {
+                continue;
+            };
+            let media_type = match qid.as_str() {
+                "tvSeries" | "tvMiniSeries" | "tvSpecial" => "series",
+                "movie" | "tvMovie" | "short" => "movie",
+                _ => continue,
+            };
+            let Some(name) = extract_decoded_str(entry, "l") else {
+                continue;
+            };
+            let dedup_key = id.to_ascii_lowercase();
+            if !seen_titles.insert(dedup_key) {
+                continue;
+            }
+
+            let poster = entry
+                .get("i")
+                .and_then(|img| extract_str(img, "imageUrl"))
+                .map(|u| super::discover::resize_imdb_poster_url(&u))
+                .or_else(|| metahub_poster_url(&id));
+            let background = metahub_background_url(&id);
+            let logo = metahub_logo_url(&id);
+            let release_info = extract_str(entry, "yr").or_else(|| extract_str(entry, "y"));
+
+            if let Some(raw_cast) = extract_decoded_str(entry, "s") {
+                let cast: Vec<String> = raw_cast
+                    .split(',')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                if !cast.is_empty() {
+                    out.title_casts.insert(id.clone(), cast);
+                }
+            }
+
+            out.titles.push(MetaSummary {
+                id,
+                media_type: media_type.to_string(),
+                name,
+                poster,
+                background,
+                logo,
+                description: None,
+                release_info,
+                imdb_rating: None,
+                genres: Vec::new(),
+                runtime: None,
+            });
+        } else if id.starts_with("nm")
+            && id.len() >= 4
+            && id[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let Some(name) = extract_decoded_str(entry, "l") else {
+                continue;
+            };
+            let dedup_key = id.to_ascii_lowercase();
+            if !seen_people.insert(dedup_key) {
+                continue;
+            }
+            let known_for = extract_decoded_str(entry, "s");
+            let portrait = entry
+                .get("i")
+                .and_then(|img| extract_str(img, "imageUrl"))
+                .map(|u| super::person::resize_imdb_portrait_url(&u));
+
+            out.people.push(SearchPersonHit {
+                id,
+                name,
+                known_for,
+                portrait,
+            });
+        }
+    }
+
+    out
+}
+
+/// Ultra-fast pooled HTTP/2 fetch against IMDb Suggestion (`1,800ms` strict cap).
+/// Returns top matching titles + people (`nm*`) typically in `15–80ms` on a warm socket.
+pub async fn fetch_imdb_suggestions(query: &str) -> ImdbSuggestionResult {
+    let Some(url) = build_imdb_suggestion_url(query) else {
+        return ImdbSuggestionResult::default();
+    };
+    let timeout = Duration::from_millis(1800);
+    let fut = async {
+        let resp = pooled_search_client()
+            .get(&url)
+            .timeout(timeout)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        if is_html_error_body(&text) {
+            return None;
+        }
+        Some(parse_imdb_suggestion_json(&text))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+async fn fetch_pooled_search_json(
+    primary_url: &str,
+    fallback_url: Option<&str>,
+    timeout: Duration,
+) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let try_once = |url: String, budget: Duration| async move {
+        let fut = async move {
+            let resp = pooled_search_client()
+                .get(&url)
+                .timeout(budget)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<Value>().await.ok()
+        };
+        tokio::time::timeout(budget, fut).await.ok().flatten()
+    };
+
+    if let Some(val) = try_once(primary_url.to_string(), timeout).await {
+        return Some(val);
+    }
+    if let Some(fb) = fallback_url {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining >= Duration::from_millis(250) {
+            return try_once(fb.to_string(), remaining).await;
+        }
+    }
+    None
+}
+
+/// Pooled `<150ms` Stage-1 Cinemeta search:
+/// - If `query` contains a direct IMDb ID (`tt\d+`), resolves movie + series meta directly in parallel.
+/// - Otherwise runs pooled Cinemeta Movie + Series catalog searches in parallel (`2,000ms` timeout each
+///   via [`pooled_search_client`]), interleaves, deduplicates, and relevance-ranks results.
+pub async fn search_cinemeta_fast(query: &str) -> Vec<CatalogItem> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let timeout = Duration::from_millis(2000);
+
+    if let Some(imdb_id) = extract_imdb_id(q) {
+        let encoded_id = urlencoding::encode(&imdb_id);
+        let movie_primary = format!("{CINEMETA_BASE}/meta/movie/{encoded_id}.json");
+        let movie_fallback = format!("{CINEMETA_LIVE_BASE}/meta/movie/{encoded_id}.json");
+        let series_primary = format!("{CINEMETA_BASE}/meta/series/{encoded_id}.json");
+        let series_fallback = format!("{CINEMETA_LIVE_BASE}/meta/series/{encoded_id}.json");
+
+        let (m_json, s_json) = tokio::join!(
+            fetch_pooled_search_json(&movie_primary, Some(&movie_fallback), timeout),
+            fetch_pooled_search_json(&series_primary, Some(&series_fallback), timeout),
+        );
+
+        let mut hits = Vec::new();
+        if let Some(val) = m_json {
+            if let Ok(detail) = parse_cinemeta_detail(&val, "movie") {
+                put_meta_detail_mem_cache(detail.clone());
+                hits.push(detail.to_summary());
+            }
+        }
+        if let Some(val) = s_json {
+            if let Ok(detail) = parse_cinemeta_detail(&val, "series") {
+                put_meta_detail_mem_cache(detail.clone());
+                hits.push(detail.to_summary());
+            }
+        }
+        return rank_search_results(hits, q);
+    }
+
+    let encoded = urlencoding::encode(q);
+    let movie_primary = format!("{CINEMETA_BASE}/catalog/movie/top/search={encoded}.json");
+    let movie_fallback = format!("{CINEMETA_LIVE_BASE}/catalog/movie/top/search={encoded}.json");
+    let series_primary = format!("{CINEMETA_BASE}/catalog/series/top/search={encoded}.json");
+    let series_fallback = format!("{CINEMETA_LIVE_BASE}/catalog/series/top/search={encoded}.json");
+
+    let (m_json, s_json) = tokio::join!(
+        fetch_pooled_search_json(&movie_primary, Some(&movie_fallback), timeout),
+        fetch_pooled_search_json(&series_primary, Some(&series_fallback), timeout),
+    );
+
+    let movies = m_json
+        .map(|v| parse_cinemeta_catalog(&v, "movie"))
+        .unwrap_or_default();
+    let series = s_json
+        .map(|v| parse_cinemeta_catalog(&v, "series"))
+        .unwrap_or_default();
+
+    let mut combined = Vec::with_capacity(movies.len() + series.len());
+    let max_len = movies.len().max(series.len());
+    for i in 0..max_len {
+        if let Some(m) = movies.get(i) {
+            combined.push(m.clone());
+        }
+        if let Some(s) = series.get(i) {
+            combined.push(s.clone());
+        }
+    }
+
+    rank_search_results(combined, q)
+}
+
+/// Stage-2 non-blocking search across up to 3 enabled non-Cinemeta search-capable addons:
+/// - Circuit-breaker aware (skips addons in open cooldown immediately).
+/// - Runs concurrently via `FuturesUnordered` on [`pooled_stage2_search_client`] with a strict
+///   `3,000ms` timeout per addon.
+/// - Returns merged, deduplicated [`CatalogItem`] results.
+pub async fn search_stage2_addons(addons: &[InstalledAddon], query: &str) -> Vec<CatalogItem> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let encoded = urlencoding::encode(q).into_owned();
+
+    // Pick up to 3 enabled non-Cinemeta search-capable addons not currently cooled down
+    let mut targets: Vec<(bool, String, String, String)> = Vec::new();
+    {
+        let breaker = global_addon_circuit_breaker().read();
+        for addon in addons {
+            if !addon.enabled || addon.is_cinemeta() {
+                continue;
+            }
+            let cb_key = FailedAddonTracker::key_for_addon(addon);
+            if breaker.is_open(&cb_key) {
+                continue;
+            }
+            if let Some(cat) = addon
+                .catalogs
+                .iter()
+                .find(|c| {
+                    c.supports_search && (c.catalog_type == "movie" || c.catalog_type == "series")
+                })
+                .or_else(|| addon.catalogs.iter().find(|c| c.supports_search))
+            {
+                let url = format!(
+                    "{}/catalog/{}/{}/search={}.json",
+                    addon.base_url(),
+                    urlencoding::encode(&cat.catalog_type),
+                    urlencoding::encode(&cat.id),
+                    encoded
+                );
+                let deprioritized = is_heroku_addon_url(&addon.transport_url) || breaker.is_demoted(&cb_key);
+                targets.push((deprioritized, url, cat.catalog_type.clone(), cb_key));
+            }
+        }
+    }
+    targets.sort_by_key(|(deprioritized, _, _, _)| *deprioritized);
+    targets.truncate(3);
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let timeout = Duration::from_millis(SEARCH_STAGE2_ADDON_TIMEOUT_MS);
+    let mut futs = FuturesUnordered::new();
+    for (_, url, mt, cb_key) in targets {
+        futs.push(async move {
+            let fut = async {
+                let resp = pooled_stage2_search_client()
+                    .get(&url)
+                    .timeout(timeout)
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .send()
+                    .await;
+                match resp {
+                    Ok(r) => {
+                        let status = r.status();
+                        let code = status.as_u16();
+                        if is_heroku_addon_url(&url) && (code == 404 || code == 503) {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_hard_failure(&cb_key, Some(format!("Heroku HTTP {code}")));
+                            return Vec::new();
+                        }
+                        if status.is_server_error() {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_failure(&cb_key, Some(format!("HTTP {code}")));
+                            return Vec::new();
+                        }
+                        let body = match r.text().await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                global_addon_circuit_breaker()
+                                    .write()
+                                    .record_failure(&cb_key, Some(format!("Body error: {e}")));
+                                return Vec::new();
+                            }
+                        };
+                        if is_html_error_body(&body) {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_hard_failure(&cb_key, Some("HTML error body".to_string()));
+                            return Vec::new();
+                        }
+                        if !status.is_success() {
+                            if code == 404 {
+                                global_addon_circuit_breaker()
+                                    .write()
+                                    .record_empty_or_404(&cb_key);
+                            }
+                            return Vec::new();
+                        }
+                        match serde_json::from_str::<Value>(&body) {
+                            Ok(val) => {
+                                let items = parse_cinemeta_catalog(&val, &mt);
+                                if !items.is_empty() {
+                                    global_addon_circuit_breaker()
+                                        .write()
+                                        .record_success(&cb_key);
+                                }
+                                items
+                            }
+                            Err(e) => {
+                                global_addon_circuit_breaker()
+                                    .write()
+                                    .record_failure(&cb_key, Some(format!("Geçersiz JSON: {e}")));
+                                Vec::new()
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let err_chain = format!("{e:#}");
+                        if is_dns_error_text(&err_chain) {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_hard_failure(&cb_key, Some(format!("DNS hatası: {e}")));
+                        } else {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_failure(&cb_key, Some(format!("Bağlantı hatası: {e}")));
+                        }
+                        Vec::new()
+                    }
+                }
+            };
+
+            match tokio::time::timeout(timeout, fut).await {
+                Ok(items) => items,
+                Err(_) => {
+                    global_addon_circuit_breaker()
+                        .write()
+                        .record_failure(&cb_key, Some("Arama zaman aşımı (3000ms)".to_string()));
+                    Vec::new()
+                }
+            }
+        });
+    }
+
+    let mut combined = Vec::new();
+    while let Some(batch) = futs.next().await {
+        combined.extend(batch);
+    }
+
+    rank_search_results(combined, q)
+}
+
 #[derive(Debug)]
 enum StreamAddonFetchError {
-    /// Timeouts, transport errors, invalid/HTML gateway bodies, or HTTP 5xx (trips circuit breaker).
-    CircuitTripping(String),
-    /// Responsive HTTP 4xx (e.g. 404 for unsupported title — does NOT trip circuit breaker).
+    /// 1-strike 30-min cooldown: DNS failure, HTML body (`<!doctype`/`<html`), or Heroku 404/503.
+    HardCircuitTripping(String),
+    /// 2-strike 10-min cooldown: HTTP 5xx, timeout, malformed JSON, or non-DNS transport error.
+    CircuitTripping { message: String, retry_http1: bool },
+    /// Responsive non-Heroku HTTP 404 (tracks `consecutive_empty_or_404`, demotes after 3).
+    EmptyOr404(String),
+    /// Other responsive HTTP 4xx (does NOT trip circuit breaker).
     NonTripping(String),
 }
 
 impl StreamAddonFetchError {
-    fn trips_circuit_breaker(&self) -> bool {
-        matches!(self, Self::CircuitTripping(_))
+    fn should_retry_http1(&self) -> bool {
+        matches!(self, Self::CircuitTripping { retry_http1: true, .. })
     }
 
     fn message(&self) -> String {
         match self {
-            Self::CircuitTripping(m) | Self::NonTripping(m) => m.clone(),
+            Self::HardCircuitTripping(m)
+            | Self::CircuitTripping { message: m, .. }
+            | Self::EmptyOr404(m)
+            | Self::NonTripping(m) => m.clone(),
         }
     }
+}
+
+/// Pure classifier for stream addon HTTP status + body (unit-tested offline).
+pub fn classify_stream_addon_http_response(
+    url: &str,
+    status_code: u16,
+    body: &str,
+) -> std::result::Result<Value, AddonFailureKind> {
+    if is_heroku_addon_url(url) && (status_code == 404 || status_code == 503) {
+        return Err(AddonFailureKind::HardImmediate);
+    }
+    if (500..600).contains(&status_code) {
+        return Err(AddonFailureKind::Transient);
+    }
+    if is_html_error_body(body) {
+        return Err(AddonFailureKind::HardImmediate);
+    }
+    if status_code == 404 {
+        return Err(AddonFailureKind::EmptyOr404);
+    }
+    if !(200..300).contains(&status_code) {
+        return Err(AddonFailureKind::EmptyOr404);
+    }
+    serde_json::from_str::<Value>(body).map_err(|_| AddonFailureKind::Transient)
 }
 
 async fn fetch_single_stream_probe(
@@ -3546,75 +4315,193 @@ async fn fetch_single_stream_probe(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| StreamAddonFetchError::CircuitTripping(format!("Bağlantı hatası: {e}")))?;
+        .map_err(|e| {
+            let err_chain = format!("{e:#}");
+            if is_dns_error_text(&err_chain) {
+                StreamAddonFetchError::HardCircuitTripping(format!("DNS hatası: {e}"))
+            } else {
+                StreamAddonFetchError::CircuitTripping {
+                    message: format!("Bağlantı hatası: {e}"),
+                    retry_http1: !e.is_timeout(),
+                }
+            }
+        })?;
 
     let status = resp.status();
-    if status.is_server_error() {
-        return Err(StreamAddonFetchError::CircuitTripping(format!(
-            "HTTP {}",
-            status.as_u16()
+    let code = status.as_u16();
+    if is_heroku_addon_url(url) && (code == 404 || code == 503) {
+        return Err(StreamAddonFetchError::HardCircuitTripping(format!(
+            "Heroku HTTP {code}"
         )));
+    }
+    if status.is_server_error() {
+        return Err(StreamAddonFetchError::CircuitTripping {
+            message: format!("HTTP {code}"),
+            retry_http1: false,
+        });
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| StreamAddonFetchError::CircuitTripping {
+            message: format!("Yanıt okuma hatası: {e}"),
+            retry_http1: false,
+        })?;
+
+    if is_html_error_body(&body) {
+        return Err(StreamAddonFetchError::HardCircuitTripping(
+            "HTML hata yanıtı (JSON değil)".to_string(),
+        ));
+    }
+
+    if code == 404 {
+        return Err(StreamAddonFetchError::EmptyOr404("HTTP 404".to_string()));
     }
     if !status.is_success() {
-        return Err(StreamAddonFetchError::NonTripping(format!(
-            "HTTP {}",
-            status.as_u16()
-        )));
+        return Err(StreamAddonFetchError::NonTripping(format!("HTTP {code}")));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| StreamAddonFetchError::CircuitTripping(format!("Geçersiz JSON: {e}")))
+
+    serde_json::from_str::<Value>(&body).map_err(|e| StreamAddonFetchError::CircuitTripping {
+        message: format!("Geçersiz JSON: {e}"),
+        retry_http1: false,
+    })
 }
 
-/// Fast pooled stream addon fetch (1 immediate HTTP/2 socket + 1 staggered HTTP/1.1 backup
-/// ONLY if primary stalls >1500ms), strictly capped at `timeout` (`4.5s`).
+/// Fast pooled stream addon fetch:
+/// 1 immediate HTTP/2 socket + 1 staggered HTTP/1.1 backup ONLY if primary stalls beyond
+/// `http1_backup_delay` (`750ms` for Wave-0, `1200ms` for Wave-1) or hits a retryable transport
+/// error, strictly capped at `timeout`. Deterministic DNS/HTML/404/5xx errors return immediately
+/// without waiting for the HTTP/1.1 backup delay.
 async fn fetch_stream_addon_json_pooled(
     url: &str,
     timeout: Duration,
+    http1_backup_delay: Duration,
 ) -> std::result::Result<Value, StreamAddonFetchError> {
-    let u1 = url.to_string();
-    let u2 = url.to_string();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let primary = fetch_single_stream_probe(stream_addon_pooled_http2_client(), url, timeout);
+    tokio::pin!(primary);
 
-    let primary: futures::future::BoxFuture<'static, std::result::Result<Value, StreamAddonFetchError>> =
-        Box::pin(async move {
-            fetch_single_stream_probe(stream_addon_pooled_http2_client(), &u1, timeout).await
-        });
-    let backup: futures::future::BoxFuture<'static, std::result::Result<Value, StreamAddonFetchError>> =
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            fetch_single_stream_probe(stream_addon_pooled_http1_client(), &u2, timeout).await
-        });
+    let backup_delay = http1_backup_delay.min(timeout);
+    let backup_sleep = tokio::time::sleep(backup_delay);
+    tokio::pin!(backup_sleep);
 
-    let probes = vec![primary, backup];
-    match tokio::time::timeout(timeout, select_ok(probes)).await {
-        Ok(Ok((val, _))) => Ok(val),
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err(StreamAddonFetchError::CircuitTripping(format!(
-            "Zaman aşımı ({}ms)",
-            timeout.as_millis()
-        ))),
+    let primary_early_err = tokio::select! {
+        res = &mut primary => match res {
+            Ok(val) => return Ok(val),
+            Err(err) if err.should_retry_http1() => Some(err),
+            Err(err) => return Err(err),
+        },
+        _ = &mut backup_sleep => None,
+    };
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining < Duration::from_millis(50) {
+        return Err(primary_early_err.unwrap_or_else(|| StreamAddonFetchError::CircuitTripping {
+            message: format!("Zaman aşımı ({}ms)", timeout.as_millis()),
+            retry_http1: false,
+        }));
+    }
+
+    if let Some(first_err) = primary_early_err {
+        return match tokio::time::timeout(
+            remaining,
+            fetch_single_stream_probe(stream_addon_pooled_http1_client(), url, remaining),
+        )
+        .await
+        {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(backup_err)) => Err(backup_err),
+            Err(_) => Err(first_err),
+        };
+    }
+
+    let backup = fetch_single_stream_probe(stream_addon_pooled_http1_client(), url, remaining);
+    tokio::pin!(backup);
+
+    let timeout_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(timeout_sleep);
+
+    let mut primary_done = false;
+    let mut backup_done = false;
+    let mut last_err: Option<StreamAddonFetchError> = None;
+
+    loop {
+        if primary_done && backup_done {
+            return Err(last_err.unwrap_or_else(|| StreamAddonFetchError::CircuitTripping {
+                message: format!("Zaman aşımı ({}ms)", timeout.as_millis()),
+                retry_http1: false,
+            }));
+        }
+        tokio::select! {
+            res = &mut primary, if !primary_done => {
+                primary_done = true;
+                match res {
+                    Ok(val) => return Ok(val),
+                    Err(e) => {
+                        if matches!(e, StreamAddonFetchError::HardCircuitTripping(_)) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+            res = &mut backup, if !backup_done => {
+                backup_done = true;
+                match res {
+                    Ok(val) => return Ok(val),
+                    Err(e) => {
+                        if matches!(e, StreamAddonFetchError::HardCircuitTripping(_)) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+            _ = &mut timeout_sleep => {
+                return Err(StreamAddonFetchError::CircuitTripping {
+                    message: format!("Zaman aşımı ({}ms)", timeout.as_millis()),
+                    retry_http1: false,
+                });
+            }
+        }
     }
 }
 
 /// Prioritizes fast Debrid / Torrentio / Comet / MediaFusion / AIOStreams addons FIRST
-/// so with 77 synced addons + Semaphore(14), top 4K RD+ streams arrive in ~300–600ms!
+/// while excluding legacy `*.herokuapp.com` hosts from Tier 0.
 pub fn stream_addon_priority_tier(addon: &InstalledAddon, consecutive_failures: u32) -> u8 {
-    stream_addon_priority_tier_with_options(addon, consecutive_failures, true)
+    stream_addon_priority_tier_full(addon, consecutive_failures, false, true)
 }
 
 /// Priority tiering with Debrid-mode awareness:
-/// - When `include_debrid == false`: prioritizes fast free P2P/HTTP addons (`Torrentio`,
-///   `Torrentio Lite`, `ThePirateBay+`, `Nuvio`, `WebStreamr`, `MediaFusion`, `Comet`,
-///   `Peerflix`, `Kickass`, `YTS`, `Jackettio`) into Tier 0.
+/// - Explicitly excludes ANY addon whose URL contains `herokuapp.com` from Tier 0.
+/// - When `include_debrid == false`: prioritizes Wave-0 Elite Free addons (`torrentio`,
+///   `mediafusion`, `comet`, `webstreamr`, `nuvio`, `peerflix`, `yts`, `jackettio`, `thepiratebay`).
 /// - When `include_debrid == true`: prioritizes Debrid & core stream addons into Tier 0.
 pub fn stream_addon_priority_tier_with_options(
     addon: &InstalledAddon,
     consecutive_failures: u32,
     include_debrid: bool,
 ) -> u8 {
-    if consecutive_failures > 0 {
+    stream_addon_priority_tier_full(addon, consecutive_failures, false, include_debrid)
+}
+
+/// Full priority tiering including `is_demoted` (after 3 consecutive empty/404 lookups).
+pub fn stream_addon_priority_tier_full(
+    addon: &InstalledAddon,
+    consecutive_failures: u32,
+    is_demoted: bool,
+    include_debrid: bool,
+) -> u8 {
+    if consecutive_failures > 0 || is_demoted {
         return 3;
     }
+    // Explicitly exclude legacy *.herokuapp.com addons from Tier 0/1 so dead dynos never stall Wave-0
+    if is_heroku_addon_url(&addon.transport_url) {
+        return 2;
+    }
+
     let hay = format!(
         "{} {} {}",
         addon.id.to_ascii_lowercase(),
@@ -3622,16 +4509,15 @@ pub fn stream_addon_priority_tier_with_options(
         addon.transport_url.to_ascii_lowercase()
     );
     let is_fast_free_p2p_or_http = hay.contains("torrentio")
-        || hay.contains("thepiratebay")
-        || hay.contains("tpb+")
-        || hay.contains("nuvio")
-        || hay.contains("webstreamr")
         || hay.contains("mediafusion")
         || hay.contains("comet")
+        || hay.contains("webstreamr")
+        || hay.contains("nuvio")
         || hay.contains("peerflix")
-        || hay.contains("kickass")
         || has_ascii_word(&hay, "yts")
-        || hay.contains("jackettio");
+        || hay.contains("jackettio")
+        || hay.contains("thepiratebay")
+        || hay.contains("tpb+");
 
     if !include_debrid {
         if is_fast_free_p2p_or_http {
@@ -4497,11 +5383,14 @@ impl StremioClient {
             .await
     }
 
-    /// Progressive stream aggregator with Debrid addon filtering:
-    /// - When `include_debrid == false`: skips every [`InstalledAddon::is_debrid_addon`] completely
-    ///   (zero wasted sockets/latency on expired Debrid addons) and prioritizes fast free P2P/HTTP
-    ///   addons (`Torrentio`, `Torrentio Lite`, `ThePirateBay+`, `Nuvio`, `WebStreamr`,
-    ///   `MediaFusion`, `Comet`, `Peerflix`, `Kickass`, `YTS`) into Semaphore Tier 0!
+    /// Two-Wave Fast-First Progressive Stream Scheduler with Debrid filtering & smarter circuit breaker:
+    /// - **Wave-0 (Tier 0 — Elite Free / Core)**: dedicated `Semaphore(16)` (never starved by Tier 1/2),
+    ///   `2,500ms` per-addon timeout, `750ms` staggered HTTP/1.1 backup. Excludes `*.herokuapp.com` and
+    ///   addons demoted after 3 consecutive empty/404 lookups.
+    /// - Emits a progressive callback on the VERY FIRST non-empty stream batch (`~25–150ms`) AND
+    ///   immediately when all Wave-0 tasks finish with `tier0_complete = true` (even while Wave-1 runs!).
+    /// - **Wave-1 (Tier 1/2/3)**: separate `Semaphore(10)`, `3,000ms` per-addon timeout, and a hard
+    ///   `3,500ms` total Wave-1 deadline after Wave-0 finishes (cancelling remaining stragglers cleanly).
     pub async fn fetch_streams_progressive_filtered(
         &self,
         addons: &[InstalledAddon],
@@ -4529,119 +5418,195 @@ impl StremioClient {
         };
 
         if eligible.is_empty() {
+            report.tier0_complete = true;
             if skipped_debrid_addons > 0 {
                 on_update(report.clone());
             }
             return report;
         }
 
-        let mut active_targets: Vec<(u8, usize, InstalledAddon)> = Vec::with_capacity(eligible.len());
+        let mut wave0_targets: Vec<(usize, InstalledAddon)> = Vec::new();
+        let mut wave1_targets: Vec<(u8, usize, InstalledAddon)> = Vec::new();
 
         {
             let breaker = global_addon_circuit_breaker().read();
             for (orig_idx, addon) in eligible.into_iter().enumerate() {
                 let key = FailedAddonTracker::key_for_addon(&addon);
                 if breaker.is_open(&key) {
+                    let reason = if breaker.is_hard_open(&key) {
+                        CIRCUIT_BREAKER_SKIP_REASON_HARD
+                    } else {
+                        CIRCUIT_BREAKER_SKIP_REASON
+                    };
                     report.addon_results.push(AddonQueryStatus {
                         addon_id: addon.id,
                         addon_name: addon.name,
                         ok: false,
                         stream_count: 0,
                         latency_ms: 0,
-                        error: Some(CIRCUIT_BREAKER_SKIP_REASON.to_string()),
+                        error: Some(reason.to_string()),
                     });
                 } else {
                     let prior_fails = breaker.consecutive_failures(&key);
-                    let tier = stream_addon_priority_tier_with_options(
+                    let is_demoted = breaker.is_demoted(&key);
+                    let tier = stream_addon_priority_tier_full(
                         &addon,
                         prior_fails,
+                        is_demoted,
                         include_debrid,
                     );
-                    active_targets.push((tier, orig_idx, addon));
+                    if tier == 0 {
+                        wave0_targets.push((orig_idx, addon));
+                    } else {
+                        wave1_targets.push((tier, orig_idx, addon));
+                    }
                 }
             }
         }
 
-        if active_targets.is_empty() {
+        if wave0_targets.is_empty() && wave1_targets.is_empty() {
+            report.tier0_complete = true;
             on_update(report.clone());
             return report;
         }
 
-        // Priority-first ordering: Debrid / Torrentio / healthy addons grab Semaphore slots 1..14 first!
-        active_targets.sort_by_key(|(tier, orig_idx, _)| (*tier, *orig_idx));
+        wave0_targets.sort_by_key(|(orig_idx, _)| *orig_idx);
+        wave1_targets.sort_by_key(|(tier, orig_idx, _)| (*tier, *orig_idx));
 
         let encoded_id = urlencoding::encode(video_id.trim()).into_owned();
         let mt = media_type.to_ascii_lowercase();
-        let sem = Arc::new(tokio::sync::Semaphore::new(STREAM_ADDON_MAX_CONCURRENCY));
-        let per_addon_timeout = Duration::from_millis(STREAM_ADDON_TIMEOUT_MS);
 
-        let mut futs = FuturesUnordered::new();
-        for (_, _, addon) in active_targets {
-            let encoded_id = encoded_id.clone();
-            let mt = mt.clone();
-            let sem = Arc::clone(&sem);
-            futs.push(async move {
-                let _permit = match sem.acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        return (
-                            Vec::new(),
-                            AddonQueryStatus {
-                                addon_id: addon.id,
-                                addon_name: addon.name,
-                                ok: false,
-                                stream_count: 0,
-                                latency_ms: 0,
-                                error: Some("Semaphore closed".to_string()),
-                            },
-                        );
-                    }
-                };
-                let url = format!("{}/stream/{}/{}.json", addon.base_url(), mt, encoded_id);
-                let cb_key = FailedAddonTracker::key_for_addon(&addon);
-                let started = Instant::now();
-                let outcome = fetch_stream_addon_json_pooled(&url, per_addon_timeout).await;
-                let latency_ms = started.elapsed().as_millis() as u64;
+        let wave0_sem = Arc::new(tokio::sync::Semaphore::new(STREAM_WAVE0_MAX_CONCURRENCY));
+        let wave1_sem = Arc::new(tokio::sync::Semaphore::new(STREAM_WAVE1_MAX_CONCURRENCY));
+        let wave0_timeout = Duration::from_millis(STREAM_WAVE0_TIMEOUT_MS);
+        let wave0_backup_delay = Duration::from_millis(STREAM_WAVE0_HTTP1_BACKUP_DELAY_MS);
+        let wave1_timeout = Duration::from_millis(STREAM_WAVE1_TIMEOUT_MS);
+        let wave1_backup_delay = Duration::from_millis(STREAM_WAVE1_HTTP1_BACKUP_DELAY_MS);
 
-                match outcome {
-                    Ok(json) => {
-                        global_addon_circuit_breaker().write().record_success(&cb_key);
-                        let streams = parse_addon_streams_response(&json, &addon.id, &addon.name);
-                        let count = streams.len();
-                        (
-                            streams,
-                            AddonQueryStatus {
-                                addon_id: addon.id,
-                                addon_name: addon.name,
-                                ok: true,
-                                stream_count: count,
-                                latency_ms,
-                                error: None,
-                            },
-                        )
+        let build_task = |addon: InstalledAddon,
+                          sem: Arc<tokio::sync::Semaphore>,
+                          mt: String,
+                          encoded_id: String,
+                          timeout: Duration,
+                          backup_delay: Duration| async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        Vec::new(),
+                        AddonQueryStatus {
+                            addon_id: addon.id,
+                            addon_name: addon.name,
+                            ok: false,
+                            stream_count: 0,
+                            latency_ms: 0,
+                            error: Some("Semaphore closed".to_string()),
+                        },
+                    );
+                }
+            };
+            let url = format!("{}/stream/{}/{}.json", addon.base_url(), mt, encoded_id);
+            let cb_key = FailedAddonTracker::key_for_addon(&addon);
+            let started = Instant::now();
+            let outcome = fetch_stream_addon_json_pooled(&url, timeout, backup_delay).await;
+            let latency_ms = started.elapsed().as_millis() as u64;
+
+            match outcome {
+                Ok(json) => {
+                    let streams = parse_addon_streams_response(&json, &addon.id, &addon.name);
+                    let count = streams.len();
+                    if count == 0 {
+                        global_addon_circuit_breaker()
+                            .write()
+                            .record_empty_or_404(&cb_key);
+                    } else {
+                        global_addon_circuit_breaker()
+                            .write()
+                            .record_success(&cb_key);
                     }
-                    Err(err) => {
-                        let msg = err.message();
-                        if err.trips_circuit_breaker() {
+                    (
+                        streams,
+                        AddonQueryStatus {
+                            addon_id: addon.id,
+                            addon_name: addon.name,
+                            ok: true,
+                            stream_count: count,
+                            latency_ms,
+                            error: None,
+                        },
+                    )
+                }
+                Err(err) => {
+                    let msg = err.message();
+                    match err {
+                        StreamAddonFetchError::HardCircuitTripping(_) => {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_hard_failure(&cb_key, Some(msg.clone()));
+                        }
+                        StreamAddonFetchError::CircuitTripping { .. } => {
                             global_addon_circuit_breaker()
                                 .write()
                                 .record_failure(&cb_key, Some(msg.clone()));
                         }
-                        (
-                            Vec::new(),
-                            AddonQueryStatus {
-                                addon_id: addon.id,
-                                addon_name: addon.name,
-                                ok: false,
-                                stream_count: 0,
-                                latency_ms,
-                                error: Some(msg),
-                            },
-                        )
+                        StreamAddonFetchError::EmptyOr404(_) => {
+                            global_addon_circuit_breaker()
+                                .write()
+                                .record_empty_or_404(&cb_key);
+                        }
+                        StreamAddonFetchError::NonTripping(_) => {}
                     }
+                    (
+                        Vec::new(),
+                        AddonQueryStatus {
+                            addon_id: addon.id,
+                            addon_name: addon.name,
+                            ok: false,
+                            stream_count: 0,
+                            latency_ms,
+                            error: Some(msg),
+                        },
+                    )
                 }
-            });
+            }
+        };
+
+        let mut wave0_futs = FuturesUnordered::new();
+        for (_, addon) in wave0_targets {
+            wave0_futs.push(build_task(
+                addon,
+                Arc::clone(&wave0_sem),
+                mt.clone(),
+                encoded_id.clone(),
+                wave0_timeout,
+                wave0_backup_delay,
+            ));
         }
+
+        let mut wave1_futs = FuturesUnordered::new();
+        for (_, _, addon) in wave1_targets {
+            wave1_futs.push(build_task(
+                addon,
+                Arc::clone(&wave1_sem),
+                mt.clone(),
+                encoded_id.clone(),
+                wave1_timeout,
+                wave1_backup_delay,
+            ));
+        }
+
+        let mut wave0_done = wave0_futs.is_empty();
+        report.tier0_complete = wave0_done;
+        let mut wave1_released = wave0_done;
+        let mut wave1_deadline: Option<tokio::time::Instant> =
+            if wave0_done && !wave1_futs.is_empty() {
+                Some(tokio::time::Instant::now() + Duration::from_millis(STREAM_WAVE1_DEADLINE_MS))
+            } else {
+                None
+            };
+
+        let headstart_sleep = tokio::time::sleep(Duration::from_millis(40));
+        tokio::pin!(headstart_sleep);
 
         let mut emitted_first_streams = false;
         let mut last_emit = Instant::now()
@@ -4650,29 +5615,119 @@ impl StremioClient {
         let mut completed_active = 0usize;
         let mut dirty_since_emit = false;
 
-        while let Some((streams, status)) = futs.next().await {
-            completed_active += 1;
-            let got_streams = !streams.is_empty();
-            report.streams.extend(streams);
-            report.addon_results.push(status);
-            dirty_since_emit = true;
+        loop {
+            if wave0_done && wave1_futs.is_empty() {
+                break;
+            }
 
-            let should_emit = if got_streams && !emitted_first_streams {
-                emitted_first_streams = true;
-                true
-            } else if got_streams && last_emit.elapsed() >= Duration::from_millis(120) {
-                true
-            } else {
-                completed_active % 8 == 0 && last_emit.elapsed() >= Duration::from_millis(250)
+            let deadline_fut = async {
+                match wave1_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
             };
 
-            if should_emit {
-                on_update(report.clone());
-                last_emit = Instant::now();
-                dirty_since_emit = false;
+            tokio::select! {
+                biased;
+
+                opt = wave0_futs.next(), if !wave0_done => {
+                    match opt {
+                        Some((streams, status)) => {
+                            completed_active += 1;
+                            let got_streams = !streams.is_empty();
+                            report.streams.extend(streams);
+                            report.addon_results.push(status);
+                            dirty_since_emit = true;
+
+                            let just_finished_wave0 = wave0_futs.is_empty();
+                            if just_finished_wave0 {
+                                wave0_done = true;
+                                report.tier0_complete = true;
+                                wave1_released = true;
+                                if !wave1_futs.is_empty() {
+                                    wave1_deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + Duration::from_millis(STREAM_WAVE1_DEADLINE_MS),
+                                    );
+                                }
+                            }
+
+                            let should_emit = if just_finished_wave0 {
+                                if got_streams {
+                                    emitted_first_streams = true;
+                                }
+                                true
+                            } else if got_streams && !emitted_first_streams {
+                                emitted_first_streams = true;
+                                true
+                            } else if got_streams && last_emit.elapsed() >= Duration::from_millis(120) {
+                                true
+                            } else {
+                                false
+                            };
+
+                            if should_emit {
+                                on_update(report.clone());
+                                last_emit = Instant::now();
+                                dirty_since_emit = false;
+                            }
+                        }
+                        None => {
+                            wave0_done = true;
+                            report.tier0_complete = true;
+                            wave1_released = true;
+                            if !wave1_futs.is_empty() {
+                                wave1_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + Duration::from_millis(STREAM_WAVE1_DEADLINE_MS),
+                                );
+                            }
+                            on_update(report.clone());
+                            last_emit = Instant::now();
+                            dirty_since_emit = false;
+                        }
+                    }
+                }
+
+                _ = &mut headstart_sleep, if !wave1_released => {
+                    wave1_released = true;
+                }
+
+                opt = wave1_futs.next(), if wave1_released && !wave1_futs.is_empty() => {
+                    if let Some((streams, status)) = opt {
+                        completed_active += 1;
+                        let got_streams = !streams.is_empty();
+                        report.streams.extend(streams);
+                        report.addon_results.push(status);
+                        dirty_since_emit = true;
+
+                        let should_emit = if got_streams && !emitted_first_streams {
+                            emitted_first_streams = true;
+                            true
+                        } else if got_streams && last_emit.elapsed() >= Duration::from_millis(120) {
+                            true
+                        } else {
+                            completed_active % 8 == 0
+                                && last_emit.elapsed() >= Duration::from_millis(250)
+                        };
+
+                        if should_emit {
+                            on_update(report.clone());
+                            last_emit = Instant::now();
+                            dirty_since_emit = false;
+                        }
+                    }
+                }
+
+                _ = deadline_fut, if wave1_deadline.is_some() => {
+                    // Hard Wave-1 total deadline reached: drop remaining straggler futures cleanly
+                    wave1_futs.clear();
+                    break;
+                }
             }
         }
 
+        report.tier0_complete = true;
         if dirty_since_emit {
             on_update(report.clone());
         }
@@ -4752,6 +5807,13 @@ impl StremioClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes unit tests that mutate the process-global `global_addon_circuit_breaker()`
+    /// so parallel `cargo test` threads never clear another test's failure streak mid-run.
+    fn circuit_breaker_test_lock() -> parking_lot::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| parking_lot::Mutex::new(())).lock()
+    }
 
     #[test]
     fn session_guest_and_persistence_roundtrip() {
@@ -5667,6 +6729,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        let _cb_guard = circuit_breaker_test_lock();
         let rt = crate::tokio_runtime();
         reset_addon_circuit_breaker();
 
@@ -5903,7 +6966,7 @@ mod tests {
             );
         }
 
-        // Free P2P / HTTP addons MUST NOT be flagged as Debrid
+        // Free P2P / HTTP Wave-0 Elite addons MUST NOT be flagged as Debrid and MUST get Tier 0
         let free_addons = [
             mk(
                 "com.stremio.torrentio",
@@ -5927,16 +6990,21 @@ mod tests {
                 "https://webstreamr.hayd.uk/manifest.json",
             ),
             mk(
+                "org.mediafusion",
+                "MediaFusion",
+                "https://mediafusion.elfhosted.com/manifest.json",
+            ),
+            mk(
+                "org.comet",
+                "Comet",
+                "https://comet.elfhosted.com/manifest.json",
+            ),
+            mk(
                 "org.peerflix",
                 "Peerflix",
                 "https://peerflix.mov/manifest.json",
             ),
             mk("org.yts", "YTS", "https://yts.example/manifest.json"),
-            mk(
-                "org.kickass",
-                "Kickass",
-                "https://kickass.example/manifest.json",
-            ),
             mk(
                 "org.jackettio",
                 "Jackettio",
@@ -5958,6 +7026,7 @@ mod tests {
         }
 
         // Filtered progressive fetch with include_debrid=false MUST skip Debrid addon with 0 hits
+        let _cb_guard = circuit_breaker_test_lock();
         let rt = crate::tokio_runtime();
         reset_addon_circuit_breaker();
         rt.block_on(async {
@@ -6089,5 +7158,623 @@ mod tests {
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].genres, vec!["Sci-Fi", "Thriller"]);
         assert_eq!(patches[0].runtime_min, Some(135));
+    }
+
+    #[test]
+    fn parse_imdb_suggestion_json_filters_promos_games_extracts_turkish_and_people() {
+        // UTF-8 URL encoding for Turkish characters and spaces
+        let tr_url = build_imdb_suggestion_url("  Kış Uykusu  ").expect("valid URL");
+        assert!(tr_url.starts_with("https://v3.sg.media-imdb.com/suggestion/x/"));
+        assert!(tr_url.ends_with(".json"));
+        assert!(tr_url.contains("%C4%B1"));
+        assert!(tr_url.contains("%C5%9F"));
+        assert!(tr_url.contains("%20"));
+        assert_eq!(build_imdb_suggestion_url("   "), None);
+
+        let body = json!({
+            "d": [
+                {
+                    "id": "/best-of/",
+                    "l": "Best Of"
+                },
+                {
+                    "i": {
+                        "imageUrl": "https://m.media-amazon.com/images/M/MV5BWinter._V1_.jpg"
+                    },
+                    "id": "tt2758880",
+                    "l": "Kış Uykusu",
+                    "q": "feature",
+                    "qid": "movie",
+                    "s": "Haluk Bilginer, Melisa Sözen, Demet Akbağ",
+                    "y": 2014
+                },
+                {
+                    "i": {
+                        "imageUrl": "https://m.media-amazon.com/images/M/MV5BFallout._V1_.jpg"
+                    },
+                    "id": "tt12637874",
+                    "l": "Fallout",
+                    "q": "TV series",
+                    "qid": "tvSeries",
+                    "s": "Ella Purnell, Aaron Moten",
+                    "y": 2024,
+                    "yr": "2024-"
+                },
+                {
+                    "id": "tt7366338",
+                    "l": "Chernobyl",
+                    "qid": "tvMiniSeries",
+                    "y": 2019
+                },
+                {
+                    "id": "tt9990001",
+                    "l": "Holiday Special",
+                    "qid": "tvSpecial",
+                    "y": 2023
+                },
+                {
+                    "id": "tt9990002",
+                    "l": "TV Film",
+                    "qid": "tvMovie",
+                    "y": 2021
+                },
+                {
+                    "id": "tt9990003",
+                    "l": "Short Film",
+                    "qid": "short",
+                    "y": 2020
+                },
+                {
+                    "id": "tt8880001",
+                    "l": "Fallout 4",
+                    "qid": "videoGame",
+                    "y": 2015
+                },
+                {
+                    "id": "tt8880002",
+                    "l": "Some Podcast",
+                    "qid": "podcastSeries",
+                    "y": 2022
+                },
+                {
+                    "id": "tt8880003",
+                    "l": "Podcast Ep",
+                    "qid": "podcastEpisode",
+                    "y": 2022
+                },
+                {
+                    "id": "tt8880004",
+                    "l": "Music Video",
+                    "qid": "musicVideo",
+                    "y": 2022
+                },
+                {
+                    "i": {
+                        "imageUrl": "https://m.media-amazon.com/images/M/MV5BWalton._V1_.jpg"
+                    },
+                    "id": "nm0324658",
+                    "l": "Walton Goggins",
+                    "s": "Actor, Justified (2010-2015)"
+                },
+                {
+                    "id": "nm0634240",
+                    "l": "Christopher Nolan",
+                    "s": "Writer, Inception (2010)"
+                },
+                {
+                    "id": "nm0324658",
+                    "l": "Walton Goggins Duplicate",
+                    "s": "Actor"
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_imdb_suggestion_json(&body);
+
+        // Strictly dropped /best-of/, videoGame, podcastSeries, podcastEpisode, musicVideo
+        assert_eq!(parsed.titles.len(), 6);
+        assert!(parsed.titles.iter().all(|t| t.id.starts_with("tt")));
+        assert!(!parsed.titles.iter().any(|t| t.id == "tt8880001"));
+        assert!(!parsed.titles.iter().any(|t| t.id == "tt8880002"));
+        assert!(!parsed.titles.iter().any(|t| t.id == "tt8880003"));
+        assert!(!parsed.titles.iter().any(|t| t.id == "tt8880004"));
+
+        // Turkish title + UX380 poster resize + year + cast parsing
+        let winter = &parsed.titles[0];
+        assert_eq!(winter.id, "tt2758880");
+        assert_eq!(winter.name, "Kış Uykusu");
+        assert_eq!(winter.media_type, "movie");
+        assert_eq!(winter.release_info.as_deref(), Some("2014"));
+        assert_eq!(
+            winter.poster.as_deref(),
+            Some("https://m.media-amazon.com/images/M/MV5BWinter._V1_QL75_UX380_.jpg")
+        );
+        assert_eq!(
+            parsed.title_casts.get("tt2758880"),
+            Some(&vec![
+                "Haluk Bilginer".to_string(),
+                "Melisa Sözen".to_string(),
+                "Demet Akbağ".to_string(),
+            ])
+        );
+
+        // tvSeries / tvMiniSeries / tvSpecial -> "series"; tvMovie / short -> "movie"
+        assert_eq!(parsed.titles[1].media_type, "series");
+        assert_eq!(parsed.titles[1].release_info.as_deref(), Some("2024-"));
+        assert_eq!(parsed.titles[2].media_type, "series");
+        assert_eq!(
+            parsed.titles[2].poster.as_deref(),
+            Some("https://live.metahub.space/poster/medium/tt7366338/img")
+        );
+        assert_eq!(parsed.titles[3].media_type, "series");
+        assert_eq!(parsed.titles[4].media_type, "movie");
+        assert_eq!(parsed.titles[5].media_type, "movie");
+
+        // People extraction + UX280 portrait resize + dedup
+        assert_eq!(parsed.people.len(), 2);
+        assert_eq!(parsed.people[0].id, "nm0324658");
+        assert_eq!(parsed.people[0].name, "Walton Goggins");
+        assert_eq!(
+            parsed.people[0].known_for.as_deref(),
+            Some("Actor, Justified (2010-2015)")
+        );
+        assert_eq!(
+            parsed.people[0].portrait.as_deref(),
+            Some("https://m.media-amazon.com/images/M/MV5BWalton._V1_QL75_UX280_.jpg")
+        );
+        assert_eq!(parsed.people[1].id, "nm0634240");
+        assert_eq!(parsed.people[1].portrait, None);
+
+        // Malformed / HTML inputs fail gracefully with empty result
+        assert!(parse_imdb_suggestion_json("<!DOCTYPE html><html></html>").titles.is_empty());
+        assert!(parse_imdb_suggestion_json("{}").people.is_empty());
+    }
+
+    #[test]
+    fn heroku_excluded_from_tier0_and_smarter_circuit_breaker_1strike_and_demotion() {
+        let mk = |id: &str, name: &str, url: &str| InstalledAddon {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0".into(),
+            description: String::new(),
+            transport_url: url.into(),
+            resources: vec!["stream".into()],
+            types: vec!["movie".into(), "series".into()],
+            catalogs: Vec::new(),
+            official: false,
+            enabled: true,
+        };
+
+        // Heroku URLs MUST NEVER enter Tier 0 even if name matches an elite provider
+        let heroku_addons = [
+            mk(
+                "com.kickass.heroku",
+                "Kickass",
+                "https://stremio-kickass.herokuapp.com/manifest.json",
+            ),
+            mk(
+                "com.torrentio.heroku",
+                "Torrentio Mirror",
+                "https://torrentio-mirror.herokuapp.com/manifest.json",
+            ),
+            mk(
+                "com.yts.heroku",
+                "YTS",
+                "https://yts-stremio.herokuapp.com/manifest.json",
+            ),
+            mk(
+                "com.mediafusion.heroku",
+                "MediaFusion RD",
+                "https://mediafusion-rd.herokuapp.com/realdebrid=abc/manifest.json",
+            ),
+        ];
+        for addon in &heroku_addons {
+            assert!(is_heroku_addon_url(&addon.transport_url));
+            assert_ne!(
+                stream_addon_priority_tier_with_options(addon, 0, false),
+                0,
+                "Heroku addon '{}' must be excluded from Tier 0 (free mode)",
+                addon.name
+            );
+            assert_ne!(
+                stream_addon_priority_tier_with_options(addon, 0, true),
+                0,
+                "Heroku addon '{}' must be excluded from Tier 0 (debrid mode)",
+                addon.name
+            );
+        }
+
+        // Pure DNS & HTML & HTTP classifier tests
+        assert!(is_dns_error_text("dns error: failed to lookup address information"));
+        assert!(is_dns_error_text("NXDOMAIN for thepiratebay-plus.strem.fun"));
+        assert!(is_dns_error_text("No such host is known. (os error 11001)"));
+        assert!(!is_dns_error_text("operation timed out"));
+
+        assert!(is_html_error_body("<!DOCTYPE html><html><body>Deprecated</body></html>"));
+        assert!(is_html_error_body("   <HTML><head><title>404</title></head>"));
+        assert!(!is_html_error_body(r#"{"streams":[]}"#));
+
+        assert_eq!(
+            classify_stream_addon_http_response(
+                "https://stremio-kickass.herokuapp.com/stream/movie/tt15239678.json",
+                404,
+                "Not Found",
+            ),
+            Err(AddonFailureKind::HardImmediate)
+        );
+        assert_eq!(
+            classify_stream_addon_http_response(
+                "https://dead.herokuapp.com/stream/movie/tt15239678.json",
+                503,
+                "Application Error",
+            ),
+            Err(AddonFailureKind::HardImmediate)
+        );
+        assert_eq!(
+            classify_stream_addon_http_response(
+                "https://webstreamr.hayd.uk/stream/movie/tt15239678.json",
+                200,
+                "<!doctype html><html>Deprecated</html>",
+            ),
+            Err(AddonFailureKind::HardImmediate)
+        );
+        assert_eq!(
+            classify_stream_addon_http_response(
+                "https://other.example/stream/movie/tt15239678.json",
+                503,
+                "Service Unavailable",
+            ),
+            Err(AddonFailureKind::Transient)
+        );
+        assert_eq!(
+            classify_stream_addon_http_response(
+                "https://other.example/stream/movie/tt15239678.json",
+                404,
+                "Not Found",
+            ),
+            Err(AddonFailureKind::EmptyOr404)
+        );
+
+        // 1-strike 30-min hard cooldown vs 2-strike 10-min transient vs 3-empty demotion
+        let mut tracker = FailedAddonTracker::new();
+        let dns_dead = "https://thepiratebay-plus.strem.fun";
+        assert!(tracker.record_hard_failure(dns_dead, Some("dns error: NXDOMAIN".into())));
+        assert!(tracker.is_open(dns_dead));
+        assert!(tracker.is_hard_open(dns_dead));
+        assert!(
+            tracker.remaining_cooldown_secs(dns_dead).unwrap_or(0) > 1700,
+            "1-strike hard cooldown must be ~30 minutes (1800s)"
+        );
+
+        let empty_addon = mk(
+            "org.mediafusion",
+            "MediaFusion",
+            "https://mediafusion.elfhosted.com/manifest.json",
+        );
+        let mf_key = FailedAddonTracker::key_for_addon(&empty_addon);
+        assert!(!tracker.record_empty_or_404(&mf_key));
+        assert!(!tracker.record_empty_or_404(&mf_key));
+        assert!(tracker.record_empty_or_404(&mf_key));
+        assert!(!tracker.is_open(&mf_key), "Empty/404 demotion must not open cooldown circuit");
+        assert!(tracker.is_demoted(&mf_key));
+        assert_eq!(
+            stream_addon_priority_tier_full(&empty_addon, 0, tracker.is_demoted(&mf_key), false),
+            3,
+            "3 consecutive empty/404 lookups must demote addon out of Tier 0 to Tier 3"
+        );
+        tracker.record_success(&mf_key);
+        assert!(!tracker.is_demoted(&mf_key));
+        assert_eq!(
+            stream_addon_priority_tier_full(&empty_addon, 0, tracker.is_demoted(&mf_key), false),
+            0
+        );
+    }
+
+    #[test]
+    fn two_wave_scheduler_emits_tier0_complete_and_1strike_trips_html_addon() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _cb_guard = circuit_breaker_test_lock();
+        let rt = crate::tokio_runtime();
+        reset_addon_circuit_breaker();
+
+        rt.block_on(async {
+            // Wave-0 fast addon (~10ms, 1 stream)
+            let w0_fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let w0_fast_addr = w0_fast.local_addr().unwrap();
+            let s1 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = w0_fast.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"streams":[{"name":"Torrentio 1080p","title":"Movie.1080p.mkv\n👤 400 💾 2 GB","infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            // Wave-0 HTML-broken addon (~60ms, returns <!DOCTYPE html> -> 1-strike 30m trip!)
+            let w0_html = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let w0_html_addr = w0_html.local_addr().unwrap();
+            let html_hits = Arc::new(AtomicU64::new(0));
+            let html_hits_srv = Arc::clone(&html_hits);
+            let s2 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = w0_html.accept().await else { break };
+                    html_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let body = "<!DOCTYPE html><html><body>Deprecated Addon</body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            // Wave-1 slow addon (~320ms, 1 stream)
+            let w1_slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let w1_slow_addr = w1_slow.local_addr().unwrap();
+            let s3 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = w1_slow.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                        let body = r#"{"streams":[{"name":"Wave1 720p","title":"Movie.720p.mkv","infoHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let mk = |id: &str, name: &str, addr: SocketAddr| InstalledAddon {
+                id: id.into(),
+                name: name.into(),
+                version: "1.0".into(),
+                description: String::new(),
+                transport_url: format!("http://{addr}/manifest.json"),
+                resources: vec!["stream".into()],
+                types: vec!["movie".into()],
+                catalogs: Vec::new(),
+                official: false,
+                enabled: true,
+            };
+
+            let addons = vec![
+                mk("com.stremio.torrentio", "Torrentio", w0_fast_addr),
+                mk("org.webstreamr", "WebStreamr", w0_html_addr),
+                mk("org.generic.wave1", "SlowWave1", w1_slow_addr),
+            ];
+
+            let snapshots = Arc::new(parking_lot::Mutex::new(Vec::<(usize, bool, u64)>::new()));
+            let snaps_cb = Arc::clone(&snapshots);
+            let started = Instant::now();
+            let client = StremioClient::new();
+            let report = client
+                .fetch_streams_progressive_filtered(
+                    &addons,
+                    "movie",
+                    "tt15239678",
+                    false,
+                    move |partial| {
+                        snaps_cb.lock().push((
+                            partial.streams.len(),
+                            partial.tier0_complete,
+                            started.elapsed().as_millis() as u64,
+                        ));
+                    },
+                )
+                .await;
+
+            assert!(report.tier0_complete);
+            assert_eq!(report.streams.len(), 2);
+
+            let log = snapshots.lock().clone();
+            // First emit is fast Wave-0 stream (tier0_complete=false), second is Wave-0 done (tier0_complete=true BEFORE 320ms Wave-1!), final includes Wave-1 stream
+            assert!(
+                log.iter().any(|&(cnt, t0, ms)| cnt == 1 && t0 && ms < 260),
+                "Expected tier0_complete=true emit BEFORE 320ms Wave-1 finishes; got {log:?}"
+            );
+            assert_eq!(log.last().map(|x| (x.0, x.1)), Some((2, true)));
+
+            // HTML addon MUST have tripped 1-strike 30-min circuit breaker on its very first call!
+            assert!(is_addon_circuit_open(&addons[1]));
+            let html_key = FailedAddonTracker::key_for_addon(&addons[1]);
+            assert!(global_addon_circuit_breaker().read().is_hard_open(&html_key));
+
+            // Next fetch skips HTML addon with 0 hits
+            let hits_before = html_hits.load(Ordering::SeqCst);
+            let report2 = client
+                .fetch_streams_progressive_filtered(&addons[1..2], "movie", "tt15239678", false, |_| {})
+                .await;
+            assert_eq!(html_hits.load(Ordering::SeqCst), hits_before);
+            assert_eq!(report2.skipped_circuit_count(), 1);
+            assert!(report2.tier0_complete);
+
+            reset_addon_circuit_breaker();
+            s1.abort();
+            s2.abort();
+            s3.abort();
+        });
+    }
+
+    #[test]
+    fn stage1_search_lru_cache_and_stage2_addons_dedup_and_circuit_skip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Stage-1 64-entry LRU cache normalization + eviction
+        clear_stage1_search_cache();
+        let mk_item = |id: &str, name: &str| CatalogItem {
+            id: id.into(),
+            media_type: "movie".into(),
+            name: name.into(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2024".into()),
+            imdb_rating: None,
+            genres: Vec::new(),
+            runtime: None,
+        };
+        let mk_person = |id: &str, name: &str| SearchPersonHit {
+            id: id.into(),
+            name: name.into(),
+            known_for: Some("Actor".into()),
+            portrait: None,
+        };
+
+        store_stage1_search(
+            "  Dune   Part Two ",
+            vec![mk_item("tt15239678", "Dune: Part Two")],
+            vec![mk_person("nm0000001", "Denis Villeneuve")],
+        );
+        let hit = cached_stage1_search("dune part two").expect("normalized cache hit");
+        assert_eq!(hit.titles.len(), 1);
+        assert_eq!(hit.people.len(), 1);
+
+        // Fill up to 64 entries and verify LRU eviction keeps touched key #0 and evicts untouched #1
+        clear_stage1_search_cache();
+        for i in 0..STAGE1_SEARCH_CACHE_MAX_ENTRIES {
+            store_stage1_search(
+                &format!("query-{i}"),
+                vec![mk_item(&format!("tt00000{i:02}"), &format!("Title {i}"))],
+                Vec::new(),
+            );
+        }
+        // Touch query-0 so query-1 becomes the least recently used entry
+        assert!(cached_stage1_search("query-0").is_some());
+        store_stage1_search("query-overflow", vec![mk_item("tt9999999", "New")], Vec::new());
+        assert!(cached_stage1_search("query-0").is_some(), "Touched LRU key must stay cached");
+        assert!(cached_stage1_search("query-1").is_none(), "Oldest untouched key must be evicted");
+        assert!(cached_stage1_search("query-overflow").is_some());
+        clear_stage1_search_cache();
+
+        // 2. Stage-2 addons search: skips open-circuit addons, merges & dedups via pooled client
+        let _cb_guard = circuit_breaker_test_lock();
+        let rt = crate::tokio_runtime();
+        reset_addon_circuit_breaker();
+        rt.block_on(async {
+            let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a1 = l1.local_addr().unwrap();
+            let s1 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = l1.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"metas":[{"id":"tt15239678","type":"movie","name":"Dune: Part Two","imdbRating":"8.5"},{"id":"tt0133093","type":"movie","name":"The Matrix"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a2 = l2.local_addr().unwrap();
+            let s2 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = l2.accept().await else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let body = r#"{"metas":[{"id":"tt15239678","type":"movie","name":"Dune: Part Two","releaseInfo":"2024"},{"id":"tt12637874","type":"series","name":"Fallout"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let l_open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a_open = l_open.local_addr().unwrap();
+            let open_hits = Arc::new(AtomicU64::new(0));
+            let open_hits_srv = Arc::clone(&open_hits);
+            let s_open = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = l_open.accept().await else { break };
+                    open_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                }
+            });
+
+            let mk_cat_addon = |id: &str, name: &str, addr: SocketAddr| InstalledAddon {
+                id: id.into(),
+                name: name.into(),
+                version: "1.0".into(),
+                description: String::new(),
+                transport_url: format!("http://{addr}/manifest.json"),
+                resources: vec!["catalog".into()],
+                types: vec!["movie".into(), "series".into()],
+                catalogs: vec![AddonCatalogDef {
+                    id: "search_cat".into(),
+                    catalog_type: "movie".into(),
+                    name: "Search".into(),
+                    genres: Vec::new(),
+                    supports_search: true,
+                    supports_skip: false,
+                    has_required_extra: true,
+                }],
+                official: false,
+                enabled: true,
+            };
+
+            let open_addon = mk_cat_addon("org.dead.cat", "DeadCat", a_open);
+            global_addon_circuit_breaker().write().record_hard_failure(
+                &FailedAddonTracker::key_for_addon(&open_addon),
+                Some("HTML error".into()),
+            );
+
+            let addons = vec![
+                open_addon,
+                mk_cat_addon("org.cat.one", "CatOne", a1),
+                mk_cat_addon("org.cat.two", "CatTwo", a2),
+            ];
+
+            let results = search_stage2_addons(&addons, "Dune").await;
+            assert_eq!(open_hits.load(Ordering::SeqCst), 0, "Open-circuit addon must be skipped");
+            assert_eq!(results.len(), 3, "Duplicate tt15239678 must be merged across addons");
+            assert_eq!(results[0].id, "tt15239678");
+            assert_eq!(results[0].imdb_rating.as_deref(), Some("8.5"));
+            assert_eq!(results[0].release_info.as_deref(), Some("2024"));
+
+            // Verify all new public symbols resolve cleanly from `crate::api::stremio::*`
+            let _ = crate::api::stremio::pooled_search_client();
+            let _ = crate::api::stremio::pooled_stage2_search_client();
+            let _ = crate::api::stremio::parse_imdb_suggestion_json("{}");
+
+            reset_addon_circuit_breaker();
+            s1.abort();
+            s2.abort();
+            s_open.abort();
+        });
     }
 }

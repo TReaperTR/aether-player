@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::api::stremio::metahub_background_url;
 use crate::app::{AetherApp, AiSubSource, PlayerSettingsPage, SubStudioTab, VideoZoomMode};
-use crate::core::stream_ranker::{RankedStream, Resolution};
+use crate::core::stream_ranker::{RankedStream, Resolution, SpeedTier};
 use crate::core::subtitles::active_skip_segment;
 use crate::core::translate::decode_html_entities;
 use crate::player::mpv_ffi::{chapter_at_time, MpvChapter, ScreenshotMode};
@@ -807,9 +807,23 @@ fn icon_pin(sz: Pixels, color: Rgba) -> AnyElement {
     .into_any_element()
 }
 
-/// Formats a ranked stream into a crisp 2-line `(headline, metadata)` tuple for the
-/// in-player `Kaynaklar` quick switcher drawer (zero Unicode emojis).
-fn format_ranked_stream_row(ranked: &RankedStream) -> (String, String) {
+/// Quiet 6px semantic dot color for a stream's `SpeedTier` matching `detail.rs`:
+/// - `InstantHttp | Jet` -> emerald/green (`t.status_ok`)
+/// - `Fast | Moderate` -> soft muted neutral (`t.text_secondary` softened)
+/// - `Slow` -> calm amber (`t.status_warn`)
+/// - `Unknown` -> `None`
+fn speed_tier_dot_color(tier: SpeedTier, t: &ThemeTokens) -> Option<Rgba> {
+    match tier {
+        SpeedTier::InstantHttp | SpeedTier::Jet => Some(t.status_ok),
+        SpeedTier::Fast | SpeedTier::Moderate => Some(t.text_secondary.alpha(0.70)),
+        SpeedTier::Slow => Some(t.status_warn),
+        SpeedTier::Unknown => None,
+    }
+}
+
+/// Formats a ranked stream into `(headline, speed_tag, tail_metadata)` for the
+/// in-player `Kaynaklar` quick switcher drawer (zero Unicode emojis, zero duplicate seeders).
+fn format_ranked_stream_row_parts(ranked: &RankedStream) -> (String, Option<String>, String) {
     let m = &ranked.meta;
     let mut headline_parts: Vec<String> = Vec::new();
     if m.resolution != Resolution::Unknown {
@@ -858,15 +872,18 @@ fn format_ranked_stream_row(ranked: &RankedStream) -> (String, String) {
         headline_parts.join(" · ")
     };
 
+    let speed_tag = m.speed_tag_tr();
     let mut meta_parts: Vec<String> = Vec::new();
-    if m.is_cached {
-        if let Some(ref prov) = m.debrid_provider {
-            meta_parts.push(format!("{prov} Anında"));
-        } else {
-            meta_parts.push("Anında".to_string());
+    if speed_tag.is_none() {
+        if m.is_cached {
+            if let Some(ref prov) = m.debrid_provider {
+                meta_parts.push(format!("{prov} Anında"));
+            } else {
+                meta_parts.push("Anında".to_string());
+            }
+        } else if let Some(seeders) = m.seeders {
+            meta_parts.push(format!("{seeders} seed"));
         }
-    } else if let Some(seeders) = m.seeders {
-        meta_parts.push(format!("{seeders} seed"));
     }
     if let Some(ref sz) = m.size_label {
         let trimmed = sz.trim();
@@ -883,12 +900,25 @@ fn format_ranked_stream_row(ranked: &RankedStream) -> (String, String) {
     if !addon.is_empty() {
         meta_parts.push(addon.to_string());
     }
-    let subtitle = if meta_parts.is_empty() {
+    let tail_meta = if meta_parts.is_empty() && speed_tag.is_none() {
         truncate_words(&m.release_title, 54)
     } else {
         meta_parts.join(" · ")
     };
 
+    (headline, speed_tag, tail_meta)
+}
+
+/// Formats a ranked stream into a crisp 2-line `(headline, metadata)` tuple for the
+/// in-player `Kaynaklar` quick switcher drawer (zero Unicode emojis).
+#[cfg_attr(not(test), allow(dead_code))]
+fn format_ranked_stream_row(ranked: &RankedStream) -> (String, String) {
+    let (headline, speed_tag, tail_meta) = format_ranked_stream_row_parts(ranked);
+    let subtitle = match (speed_tag, tail_meta.is_empty()) {
+        (Some(st), true) => st,
+        (Some(st), false) => format!("{st} · {tail_meta}"),
+        (None, _) => tail_meta,
+    };
     (headline, subtitle)
 }
 
@@ -3692,111 +3722,267 @@ fn render_sources_popover(
                     })),
                 ),
         )
-        // Scrollable top-30 ranked streams list (flat hairline rows, ZERO row borders)
-        .child(
-            div()
-                .id("cinema-sources-list")
-                .w_full()
-                .max_h(t.s(440.0))
-                .overflow_y_scroll()
-                .track_scroll(&app.player_sources_scroll)
-                .flex()
-                .flex_col()
-                .when(total_sources == 0, |el| {
-                    el.child(
-                        div()
-                            .px(t.s(16.0))
-                            .py(t.s(18.0))
-                            .text_size(t.s(12.0))
-                            .text_color(rgba(0xf5f5f780))
-                            .child(if app.streams_loading {
-                                "Kaynaklar taranıyor..."
-                            } else {
-                                "Bu içerik için listelenen kaynak bulunamadı."
-                            }),
-                    )
-                })
-                .children(app.stream_rank.ranked.iter().take(30).enumerate().map(
-                    |(idx, ranked)| {
-                        let is_active = active_idx == Some(idx);
-                        let is_last = idx + 1 == shown_count;
-                        let (headline, subtitle) = format_ranked_stream_row(ranked);
+                // Active Stream Indicator Strip (hairline-separated, shows SpeedTier + dot)
+                .when_some(app.now_playing_stream.as_ref(), |drawer, active| {
+                    let (active_headline, active_speed, active_tail) =
+                        format_ranked_stream_row_parts(active);
+                    let active_dot = speed_tier_dot_color(active.meta.speed_tier, t);
+                    let active_fast = matches!(
+                        active.meta.speed_tier,
+                        SpeedTier::InstantHttp | SpeedTier::Jet
+                    );
+                    let active_summary = if active_tail.is_empty() {
+                        active_headline
+                    } else {
+                        format!("{active_headline} · {active_tail}")
+                    };
 
+                    drawer.child(
                         div()
-                            .id(SharedString::from(format!("cinema-source-row-{idx}")))
-                            .relative()
                             .px(t.s(16.0))
-                            .py(t.s(10.0))
-                            .bg(if is_active {
-                                rgba(0xffffff0e)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .when(!is_last, |row| {
-                                row.border_b_1().border_color(rgba(0xffffff0d))
-                            })
+                            .py(t.s(9.0))
+                            .bg(rgba(0xffffff08))
+                            .border_b_1()
+                            .border_color(rgba(0xffffff12))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(t.s(10.0))
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(if is_active {
-                                    rgba(0xffffff16)
-                                } else {
-                                    rgba(0xffffff10)
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.switch_player_stream_index(idx, cx);
-                            }))
-                            // Crisp 2px left accent bar for active stream
-                            .when(is_active, |row| {
-                                row.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top(px(6.0))
-                                        .bottom(px(6.0))
-                                        .w(px(2.0))
-                                        .rounded_full()
-                                        .bg(t.accent),
-                                )
-                            })
+                            .flex_col()
+                            .gap(px(3.0))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.5))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(t.s(8.0))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(t.s(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_active {
-                                                rgb(0xffffff)
-                                            } else {
-                                                rgb(0xf5f5f7)
-                                            })
-                                            .child(headline),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(t.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgba(0xf5f5f780))
+                                                    .child("AKTİF KAYNAK"),
+                                            ),
                                     )
+                                    .when_some(active_speed, |hdr, tag| {
+                                        hdr.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .when_some(active_dot, |b, dot| {
+                                                    b.child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(dot)
+                                                            .flex_shrink_0(),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(11.0))
+                                                        .font_weight(if active_fast {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if active_fast {
+                                                            rgb(0xf5f5f7)
+                                                        } else {
+                                                            rgba(0xf5f5f7a6)
+                                                        })
+                                                        .child(tag),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.s(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xf5f5f7e6))
+                                    .truncate()
+                                    .child(active_summary),
+                            ),
+                    )
+                })
+                // Scrollable top-30 ranked streams list (flat hairline rows, ZERO row borders)
+                .child(
+                    div()
+                        .id("cinema-sources-list")
+                        .w_full()
+                        .max_h(t.s(392.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&app.player_sources_scroll)
+                        .flex()
+                        .flex_col()
+                        .when(total_sources == 0, |el| {
+                            el.child(
+                                div()
+                                    .px(t.s(16.0))
+                                    .py(t.s(18.0))
+                                    .text_size(t.s(12.0))
+                                    .text_color(rgba(0xf5f5f780))
+                                    .child(if app.streams_loading {
+                                        "Kaynaklar taranıyor..."
+                                    } else {
+                                        "Bu içerik için listelenen kaynak bulunamadı."
+                                    }),
+                            )
+                        })
+                        .children(app.stream_rank.ranked.iter().take(30).enumerate().map(
+                            |(idx, ranked)| {
+                                let is_active = active_idx == Some(idx);
+                                let is_last = idx + 1 == shown_count;
+                                let (headline, speed_tag, tail_meta) =
+                                    format_ranked_stream_row_parts(ranked);
+                                let dot_color = speed_tier_dot_color(ranked.meta.speed_tier, t);
+                                let is_fast = matches!(
+                                    ranked.meta.speed_tier,
+                                    SpeedTier::InstantHttp | SpeedTier::Jet
+                                );
+                                let has_speed = speed_tag.is_some();
+
+                                div()
+                                    .id(SharedString::from(format!("cinema-source-row-{idx}")))
+                                    .relative()
+                                    .px(t.s(16.0))
+                                    .py(t.s(10.0))
+                                    .bg(if is_active {
+                                        rgba(0xffffff0e)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .when(!is_last, |row| {
+                                        row.border_b_1().border_color(rgba(0xffffff0d))
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(t.s(10.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if is_active {
+                                            rgba(0xffffff16)
+                                        } else {
+                                            rgba(0xffffff10)
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_player_stream_index(idx, cx);
+                                    }))
+                                    // Crisp 2px left accent bar for active stream
+                                    .when(is_active, |row| {
+                                        row.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(6.0))
+                                                .bottom(px(6.0))
+                                                .w(px(2.0))
+                                                .rounded_full()
+                                                .bg(t.accent),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .text_size(t.s(11.5))
-                                            .text_color(rgba(0xf5f5f78c))
-                                            .truncate()
-                                            .child(subtitle),
-                                    ),
-                            )
-                            .when(is_active, |row| {
-                                row.child(icon_check(t.s(14.0), rgb(0xffffff)))
-                            })
-                    },
-                )),
-        )
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.5))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(t.s(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if is_active {
+                                                        rgb(0xffffff)
+                                                    } else {
+                                                        rgb(0xf5f5f7)
+                                                    })
+                                                    .child(headline),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .when_some(speed_tag, |sub, tag| {
+                                                        sub.when_some(dot_color, |b, dot| {
+                                                            b.child(
+                                                                div()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(dot)
+                                                                    .flex_shrink_0(),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(t.s(11.5))
+                                                                .font_weight(if is_fast {
+                                                                    FontWeight::MEDIUM
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if is_fast || is_active {
+                                                                    rgba(0xf5f5f7d4)
+                                                                } else {
+                                                                    rgba(0xf5f5f78c)
+                                                                })
+                                                                .child(tag),
+                                                        )
+                                                    })
+                                                    .when(has_speed && !tail_meta.is_empty(), |sub| {
+                                                        sub.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(t.s(11.5))
+                                                                .text_color(rgba(0xf5f5f75c))
+                                                                .child("·"),
+                                                        )
+                                                    })
+                                                    .when(!tail_meta.is_empty(), |sub| {
+                                                        sub.child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(t.s(11.5))
+                                                                .text_color(rgba(0xf5f5f78c))
+                                                                .truncate()
+                                                                .child(tail_meta),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(is_active, |row| {
+                                        row.child(icon_check(t.s(14.0), rgb(0xffffff)))
+                                    })
+                            },
+                        )),
+                )
         .into_any_element()
 }
 
@@ -6096,5 +6282,21 @@ mod tests {
         let (headline, subtitle) = format_ranked_stream_row(&ranked);
         assert_eq!(headline, "4K · HDR · HEVC · 5.1");
         assert_eq!(subtitle, "342 seed · 18.4 GB · Torrentio");
+
+        let mut jet_ranked = ranked.clone();
+        jet_ranked.meta.speed_tier = SpeedTier::Jet;
+        let (j_head, j_speed, j_tail) = format_ranked_stream_row_parts(&jet_ranked);
+        assert_eq!(j_head, "4K · HDR · HEVC · 5.1");
+        assert_eq!(j_speed.as_deref(), Some("Jet · 342 seed"));
+        assert_eq!(j_tail, "18.4 GB · Torrentio");
+
+        let mut http_ranked = ranked;
+        http_ranked.meta.seeders = None;
+        http_ranked.meta.size_label = None;
+        http_ranked.meta.addon_name = "WebStreamr".to_string();
+        http_ranked.meta.speed_tier = SpeedTier::InstantHttp;
+        let (_, h_speed, h_tail) = format_ranked_stream_row_parts(&http_ranked);
+        assert_eq!(h_speed.as_deref(), Some("Anında HTTP"));
+        assert_eq!(h_tail, "WebStreamr");
     }
 }

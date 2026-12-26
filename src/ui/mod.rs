@@ -20,12 +20,12 @@ pub mod theme;
 use chrono::{DateTime, Utc};
 use gpui::{
     canvas, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgba,
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit,
-    PathBuilder, Pixels, Rgba, ScrollEvent, SharedString, Window,
+    AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, ObjectFit,
+    PathBuilder, Pixels, Rgba, ScrollEvent, SharedString, Stateful, Window,
 };
 
 use crate::api::stremio::{metahub_poster_url, parse_meta_imdb, MetaSummary};
-use crate::app::{AetherApp, OpenDropdown};
+use crate::app::{ActiveInput, AetherApp, OpenDropdown};
 use crate::ui::scroll::RAIL_ARROW_STEP_PX;
 use crate::ui::theme::ThemeTokens;
 
@@ -166,6 +166,305 @@ pub fn format_runtime_tr(raw: &str) -> String {
 // ============================================================================
 // SHARED ANTI-AI-SLOP PRIMITIVES (Apple TV+ x Linear x Zed GPUI 0.3.0)
 // ============================================================================
+
+/// Configuration spec for the shared desktop-grade [`render_pro_text_input`] primitive.
+///
+/// Used across Search, Library filter, Discover topic, New Collection, Stremio login,
+/// Custom Addon URL, and AI Settings so every input shares instant `on_mouse_down` focus,
+/// `IBeam` cursor (`cursor_text`), a crisp unclipped `1.5px × 18px` caret, `Ctrl+A` selection
+/// tint (`rgba(0xffffff24)`), and an optional circular `24×24` `X` clear button.
+pub struct ProTextInputSpec<'a> {
+    pub id: SharedString,
+    pub target: ActiveInput,
+    pub value: &'a str,
+    pub placeholder: &'a str,
+    pub focused: bool,
+    pub selected_all: bool,
+    pub masked: bool,
+    pub height: Pixels,
+    pub radius: Pixels,
+    pub font_size: Pixels,
+    pub px_pad: Pixels,
+    pub bg: Option<Rgba>,
+    pub bg_focused: Option<Rgba>,
+    pub border: Option<Rgba>,
+    pub leading_icon: Option<AnyElement>,
+    pub show_clear_button: bool,
+    pub close_dropdown_on_focus: bool,
+}
+
+impl<'a> ProTextInputSpec<'a> {
+    pub fn new(
+        id: impl Into<SharedString>,
+        target: ActiveInput,
+        value: &'a str,
+        placeholder: &'a str,
+        app: &AetherApp,
+        t: &ThemeTokens,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            target,
+            value,
+            placeholder,
+            focused: app.active_input == target,
+            selected_all: app.input_select_all,
+            masked: false,
+            height: t.s(38.0),
+            radius: px(8.0),
+            font_size: t.s(13.0),
+            px_pad: t.s(12.0),
+            bg: None,
+            bg_focused: None,
+            border: None,
+            leading_icon: None,
+            show_clear_button: true,
+            close_dropdown_on_focus: true,
+        }
+    }
+
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn radius(mut self, radius: Pixels) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    pub fn font_size(mut self, font_size: Pixels) -> Self {
+        self.font_size = font_size;
+        self
+    }
+
+    pub fn px_pad(mut self, px_pad: Pixels) -> Self {
+        self.px_pad = px_pad;
+        self
+    }
+
+    pub fn bg(mut self, bg: Rgba) -> Self {
+        self.bg = Some(bg);
+        self
+    }
+
+    pub fn bg_focused(mut self, bg: Rgba) -> Self {
+        self.bg_focused = Some(bg);
+        self
+    }
+
+    pub fn border(mut self, border: Rgba) -> Self {
+        self.border = Some(border);
+        self
+    }
+
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
+    pub fn leading_icon(mut self, icon: AnyElement) -> Self {
+        self.leading_icon = Some(icon);
+        self
+    }
+
+    pub fn show_clear_button(mut self, show: bool) -> Self {
+        self.show_clear_button = show;
+        self
+    }
+
+    pub fn close_dropdown_on_focus(mut self, close: bool) -> Self {
+        self.close_dropdown_on_focus = close;
+        self
+    }
+}
+
+/// Renders a desktop-grade GPUI text input box returning `Stateful<Div>` so callers can
+/// chain width/flex sizing or trailing inline buttons (e.g., `Ara` / `Kur`) directly on it.
+///
+/// Clicking the clear button calls `AetherApp::clear_input_field(target, Some(window), cx)`
+/// automatically while preserving focus. Use [`render_pro_text_input_with_clear`] when
+/// custom clear behavior is required.
+pub fn render_pro_text_input(
+    spec: ProTextInputSpec<'_>,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> Stateful<Div> {
+    render_pro_text_input_inner(spec, t, None, cx)
+}
+
+/// Variant of [`render_pro_text_input`] allowing a custom clear-button callback.
+pub fn render_pro_text_input_with_clear(
+    spec: ProTextInputSpec<'_>,
+    t: &ThemeTokens,
+    on_clear: impl Fn(&mut AetherApp, &mut Window, &mut Context<AetherApp>) + 'static,
+    cx: &mut Context<AetherApp>,
+) -> Stateful<Div> {
+    render_pro_text_input_inner(spec, t, Some(Box::new(on_clear)), cx)
+}
+
+type ClearInputCallback =
+    Box<dyn Fn(&mut AetherApp, &mut Window, &mut Context<AetherApp>) + 'static>;
+
+fn render_pro_text_input_inner(
+    spec: ProTextInputSpec<'_>,
+    t: &ThemeTokens,
+    on_clear: Option<ClearInputCallback>,
+    cx: &mut Context<AetherApp>,
+) -> Stateful<Div> {
+    let ProTextInputSpec {
+        id,
+        target,
+        value,
+        placeholder,
+        focused,
+        selected_all,
+        masked,
+        height,
+        radius,
+        font_size,
+        px_pad,
+        bg,
+        bg_focused,
+        border,
+        leading_icon,
+        show_clear_button,
+        close_dropdown_on_focus,
+    } = spec;
+
+    let is_empty = value.is_empty();
+    let display_text = if is_empty {
+        String::new()
+    } else if masked {
+        "\u{2022}".repeat(value.chars().count())
+    } else {
+        value.to_string()
+    };
+    let placeholder_ss = SharedString::from(placeholder.to_string());
+    let clear_btn_id = SharedString::from(format!("{id}-clear-btn"));
+    let caret_h = px(t.s(18.0).as_f32().min((height.as_f32() - 10.0).max(12.0)));
+    let caret_color = t.text_primary;
+
+    let rest_bg = bg.unwrap_or(t.bg_control);
+    let focus_bg = bg_focused.unwrap_or_else(|| bg.unwrap_or(t.bg_elevated));
+    let rest_border = border.unwrap_or(t.border_subtle);
+    let hover_border = t.border_strong;
+
+    let make_caret = move || {
+        div()
+            .flex_shrink_0()
+            .w(px(1.5))
+            .h(caret_h)
+            .rounded(px(1.0))
+            .bg(caret_color)
+    };
+
+    let text_viewport = if is_empty {
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(focused, |el| el.child(make_caret()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(font_size)
+                    .text_color(t.text_muted)
+                    .child(placeholder_ss),
+            )
+    } else {
+        let highlight = selected_all && focused;
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(
+                div()
+                    .max_w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .rounded(px(4.0))
+                            .when(highlight, |el| el.bg(rgba(0xffffff24)).px(px(3.0)))
+                            .text_size(font_size)
+                            .text_color(t.text_primary)
+                            .child(display_text),
+                    )
+                    .when(focused, |el| el.child(make_caret())),
+            )
+    };
+
+    div()
+        .id(id)
+        .h(height)
+        .px(px_pad)
+        .rounded(radius)
+        .bg(if focused { focus_bg } else { rest_bg })
+        .border_1()
+        .border_color(if focused { t.border_focus } else { rest_border })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s(10.0))
+        .cursor_text()
+        .when(!focused, |el| el.hover(move |s| s.border_color(hover_border)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if close_dropdown_on_focus {
+                    this.close_dropdown(cx);
+                }
+                this.focus_input(target, window, cx);
+            }),
+        )
+        .when_some(leading_icon, |el, icon| el.child(icon))
+        .child(text_viewport)
+        .when(show_clear_button && !is_empty, |el| {
+            let clear_cb = on_clear;
+            el.child(
+                div()
+                    .id(clear_btn_id)
+                    .flex_shrink_0()
+                    .w(t.s(24.0))
+                    .h(t.s(24.0))
+                    .rounded_full()
+                    .bg(rgba(0xffffff12))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff24)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(ref cb) = clear_cb {
+                                cb(this, window, cx);
+                            } else {
+                                this.clear_input_field(target, Some(window), cx);
+                            }
+                        }),
+                    )
+                    .child(icon_close(t.s(10.0), t.text_secondary)),
+            )
+        })
+}
 
 /// Transparent full-window click-catcher placed at deferred priority 1 whenever a floating
 /// dropdown popover is open, dismissing it cleanly on outside click without clicking posters below.
@@ -719,9 +1018,9 @@ pub fn render_cinema_poster_card_sized(
                         .w(t.s(28.0))
                         .h(t.s(28.0))
                         .rounded_full()
-                        .bg(rgba(0x09090ca8))
+                        .bg(rgba(0x09090c66))
                         .border_1()
-                        .border_color(rgba(0xffffff26))
+                        .border_color(rgba(0xffffff18))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -740,7 +1039,7 @@ pub fn render_cinema_poster_card_sized(
                             }
                             this.open_hover_stage_immediate(instant_stage_item.clone(), cx);
                         }))
-                        .child(icon_film_reel(t.s(12.5), rgba(0xf5f5f7d0))),
+                        .child(icon_film_reel(t.s(12.5), rgba(0xf5f5f7a8))),
                 )
                 // Subtle bottom progress bar ONLY when actively watching
                 .when_some(active_progress, |el, ratio| {

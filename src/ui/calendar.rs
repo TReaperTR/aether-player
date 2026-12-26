@@ -158,8 +158,8 @@ fn render_calendar_header(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(t.s(24.0))
-                        .line_height(t.s(28.0))
+                        .text_size(t.s(22.0))
+                        .line_height(t.s(26.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.text_primary)
                         .child("Takvim"),
