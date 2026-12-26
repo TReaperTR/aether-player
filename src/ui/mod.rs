@@ -120,7 +120,7 @@ pub fn localize_genre_tr(genre: &str) -> &str {
     }
 }
 
-/// Formats Cinemeta runtime strings (`"167 min"`, `"40 min"`, `"2h 46m"`) into clean Turkish (`"2s 47dk"`, `"40 dk"`).
+/// Formats Cinemeta runtime strings (`"148 min"`, `"47 min"`, `"2h 28m"`) into consistent Turkish (`"2 sa 28 dk"`, `"47 dk"`).
 pub fn format_runtime_tr(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -138,9 +138,9 @@ pub fn format_runtime_tr(raw: &str) -> String {
                 let h = mins / 60;
                 let m = mins % 60;
                 return if m == 0 {
-                    format!("{h}s")
+                    format!("{h} sa")
                 } else {
-                    format!("{h}s {m}dk")
+                    format!("{h} sa {m} dk")
                 };
             } else if mins > 0 {
                 return format!("{mins} dk");
@@ -152,12 +152,12 @@ pub fn format_runtime_tr(raw: &str) -> String {
             let m_digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(m) = m_digits.parse::<u32>() {
                 return if m == 0 {
-                    format!("{h}s")
+                    format!("{h} sa")
                 } else {
-                    format!("{h}s {m}dk")
+                    format!("{h} sa {m} dk")
                 };
             }
-            return format!("{h}s");
+            return format!("{h} sa");
         }
     }
     trimmed.to_string()
@@ -1970,10 +1970,12 @@ mod tests {
         assert_eq!(localize_genre_tr("Science Fiction"), "Bilim Kurgu");
         assert_eq!(localize_genre_tr("Crime"), "Suç");
         assert_eq!(localize_genre_tr("Action"), "Aksiyon");
-        assert_eq!(format_runtime_tr("167 min"), "2s 47dk");
+        assert_eq!(format_runtime_tr("167 min"), "2 sa 47 dk");
+        assert_eq!(format_runtime_tr("148 min"), "2 sa 28 dk");
+        assert_eq!(format_runtime_tr("47 min"), "47 dk");
         assert_eq!(format_runtime_tr("40 min"), "40 dk");
-        assert_eq!(format_runtime_tr("120 min"), "2s");
-        assert_eq!(format_runtime_tr("2h 46m"), "2s 46dk");
+        assert_eq!(format_runtime_tr("120 min"), "2 sa");
+        assert_eq!(format_runtime_tr("2h 46m"), "2 sa 46 dk");
     }
 
     #[test]

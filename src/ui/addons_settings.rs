@@ -1399,7 +1399,7 @@ fn render_settings_appearance_tab(
                         })),
                 ),
         )
-        // 2. Pencere ve Ön İzleme (Hover Delay + Start Maximized)
+        // 2. Ön İzleme ve Pencere (Unified Hover Trailer Preview + Delay Selector + Start Maximized)
         .child(
             div()
                 .p(t.s(20.0))
@@ -1409,9 +1409,37 @@ fn render_settings_appearance_tab(
                 .border_color(t.border_hairline)
                 .flex()
                 .flex_col()
-                .gap(t.s(14.0))
+                .gap(t.s(12.0))
                 .child(
                     div()
+                        .text_size(t.s(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child("Ön İzleme ve Pencere"),
+                )
+                .child(render_toggle_row(
+                    "tog-hover-trailer",
+                    "Üzerine Gelince Büyük Ekranda Fragman",
+                    "Poster, Ana Sayfa vitrini veya Önizleme afişi üzerinde bekleyince canlı fragmanı sessizce başlatır",
+                    app.config.hover_trailer_preview,
+                    false,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_hover_trailer_preview(cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .pt(t.s(12.0))
+                        .pb(t.s(4.0))
+                        .px(t.s(8.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .opacity(if app.config.hover_trailer_preview {
+                            1.0
+                        } else {
+                            0.55
+                        })
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -1427,8 +1455,8 @@ fn render_settings_appearance_tab(
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(t.s(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(t.s(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.text_primary)
                                         .child("Üzerine Gelince Fragman Gecikmesi"),
                                 )
@@ -1482,7 +1510,15 @@ fn render_settings_appearance_tab(
                                         .cursor_pointer()
                                         .hover(move |s| if active { s } else { s.bg(hover_bg) })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.update_config(|c| c.hover_delay_mode = mode, cx);
+                                            this.update_config(
+                                                |c| {
+                                                    c.hover_delay_mode = mode;
+                                                    if mode != HoverDelayMode::ManualOnly {
+                                                        c.hover_trailer_preview = true;
+                                                    }
+                                                },
+                                                cx,
+                                            );
                                         }))
                                         .child(mode.short_label_tr())
                                 })),
@@ -1850,7 +1886,7 @@ fn render_settings_playback_gpu_tab(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .pb(t.s(8.0))
-                        .child("Oynatma, Altyazı ve GPU Shader"),
+                        .child("Oynatma, Ses, Altyazı ve GPU Shader"),
                 )
                 .child(render_toggle_row(
                     "tog-has-debrid",
@@ -1875,17 +1911,6 @@ fn render_settings_playback_gpu_tab(
                     }),
                 ))
                 .child(render_toggle_row(
-                    "tog-hover-trailer",
-                    "Üzerine Gelince Büyük Ekranda Fragman",
-                    "Seçili gecikme sonrası poster, Ana Sayfa vitrini veya Önizleme afişinde canlı fragmanı oynatır",
-                    app.config.hover_trailer_preview,
-                    true,
-                    t,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_hover_trailer_preview(cx);
-                    }),
-                ))
-                .child(render_toggle_row(
                     "tog-autosync",
                     "Otomatik Stremio Senkronizasyonu",
                     "Uygulama açıldığında Stremio Kütüphanesi, kaldığınız bölümler ve eklentileri otomatik çeker",
@@ -1899,7 +1924,7 @@ fn render_settings_playback_gpu_tab(
                 .child(render_toggle_row(
                     "tog-failover",
                     "Akıllı Otomatik Yedekleme (Failover)",
-                    "İlk kaynak hata verir veya donarsa en iyi 2. ve 3. kaynağa otomatik geçer",
+                    "İlk kaynak yanıt vermez veya donarsa en iyi 5 kaynağa kadar otomatik geçiş yapar; tümü başarısız olursa tek tıkla Kaynak ve Bölüm Kurtarma ekranını açar",
                     app.config.auto_play_failover,
                     true,
                     t,
@@ -1933,6 +1958,17 @@ fn render_settings_playback_gpu_tab(
                     }),
                 ))
                 .child(render_toggle_row(
+                    "tog-night-mode-audio",
+                    "Gece Modu Ses (Dengeli Dinamik)",
+                    "Yüksek patlama ve efekt seslerini dengeler, konuşma diyaloglarını gece izleme için belirginleştirir; açık oynatıcıya anında uygulanır",
+                    app.config.night_mode_audio,
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.mpv_toggle_night_mode_audio(cx);
+                    }),
+                ))
+                .child(render_toggle_row(
                     "tog-autoshader",
                     "İçeriğe Duyarlı Otomatik GPU Shader",
                     "Anime -> Anime4K, 1080p -> AMD CAS Netleştirme, 4K HDR -> Saf Görüntü",
@@ -1945,8 +1981,8 @@ fn render_settings_playback_gpu_tab(
                 ))
                 .child(render_toggle_row(
                     "tog-xray",
-                    "X-Ray Bilgi Paneli",
-                    "Oyuncular, bölüm özeti ve canlı libmpv çözünürlük/kodek verilerini gösterir",
+                    "X-Ray Oyuncu ve Sahne Bilgisi",
+                    "Videoyu duraklattığınızda 2 sn sonra oyuncu kadrosu, bölüm özeti ve canlı görüntü/kodek bilgilerini otomatik gösterir (X tuşuyla her zaman açılabilir)",
                     app.config.xray_enabled,
                     true,
                     t,
@@ -1964,6 +2000,25 @@ fn render_settings_playback_gpu_tab(
                     cx.listener(|this, _, _, cx| {
                         this.update_config(
                             |c| c.skip_intro_enabled = !c.skip_intro_enabled,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(render_toggle_row(
+                    "tog-auto-skip-intro",
+                    "Jeneriği Otomatik Atla",
+                    "Tespit edilen açılış jeneriği ve özet bölümlerini düğmeye basmadan otomatik olarak atlar",
+                    app.config.auto_skip_intro,
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_config(
+                            |c| {
+                                c.auto_skip_intro = !c.auto_skip_intro;
+                                if c.auto_skip_intro {
+                                    c.skip_intro_enabled = true;
+                                }
+                            },
                             cx,
                         );
                     }),
@@ -3719,7 +3774,114 @@ fn render_ai_advanced_optional_card(
                                             cx,
                                         )
                                         .w_full(),
-                                    ),
+                                    )
+                                    .when(provider == AiSubtitleProvider::Gemini, |col| {
+                                        const GEMINI_SPEED_PRESETS: &[(&str, &str, &str)] = &[
+                                            (
+                                                "settings-gemini-preset-flash",
+                                                "gemini-2.5-flash",
+                                                "Dengeli & Hızlı",
+                                            ),
+                                            (
+                                                "settings-gemini-preset-flash-lite",
+                                                "gemini-2.5-flash-lite",
+                                                "Ultra Hızlı",
+                                            ),
+                                        ];
+                                        let cur_model = ai.model.trim();
+                                        col.child(
+                                            div()
+                                                .pt(px(2.0))
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(t.s(6.0))
+                                                .children(GEMINI_SPEED_PRESETS.iter().map(
+                                                    |&(chip_id, model_id, badge_tr)| {
+                                                        let selected = if model_id
+                                                            == "gemini-2.5-flash"
+                                                        {
+                                                            cur_model.is_empty()
+                                                                || cur_model
+                                                                    .eq_ignore_ascii_case(model_id)
+                                                        } else {
+                                                            cur_model.eq_ignore_ascii_case(model_id)
+                                                        };
+                                                        let chosen_model = model_id.to_string();
+                                                        div()
+                                                            .id(chip_id)
+                                                            .px(t.s(10.0))
+                                                            .py(px(4.0))
+                                                            .rounded(t.pill_radius())
+                                                            .bg(if selected {
+                                                                t.cta_bg
+                                                            } else {
+                                                                t.bg_surface
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                t.cta_bg
+                                                            } else {
+                                                                t.border_subtle
+                                                            })
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(t.s(6.0))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                if selected {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(hover_bg)
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let next_model =
+                                                                        chosen_model.clone();
+                                                                    this.update_config(
+                                                                        |c| {
+                                                                            c.ai_sub.model =
+                                                                                next_model;
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                    this.ai_sub_needs_setup = false;
+                                                                    this.ai_test_status = None;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(t.s(11.0))
+                                                                    .font_weight(if selected {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(if selected {
+                                                                        t.cta_text
+                                                                    } else {
+                                                                        t.text_primary
+                                                                    })
+                                                                    .child(model_id),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(t.s(10.5))
+                                                                    .text_color(if selected {
+                                                                        t.cta_text
+                                                                    } else {
+                                                                        t.text_muted
+                                                                    })
+                                                                    .child(badge_tr),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
                             )
                             .when(show_api_key, |row| {
                                 row.child(

@@ -4,8 +4,11 @@ use crate::app::{AetherApp, AiSubSource, Route, SubStudioTab};
 use crate::core::subtitles::active_skip_segment;
 use crate::core::translate::decode_html_entities;
 use crate::player::{format_playback_time, SubStylePreset};
+use crate::ui::cinema_player::{
+    active_subtitle_badge_label, format_sub_delay_inline_label, select_visible_subtitle_candidates,
+};
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{icon_check, truncate_words};
+use crate::ui::{format_runtime_tr, icon_check, truncate_words};
 
 /// Renders the Live Native `libmpv` Companion Control Bar + expandable 3-Tab Subtitle Studio
 /// + X-Ray Info Panel + Skip Intro trigger + Speed/Volume/Shader controls.
@@ -55,12 +58,18 @@ pub fn render_player_companion(
         tech_parts.push(ac.to_uppercase());
     }
     if mpv.buffering {
-        tech_parts.push(format!("Önbellek {}%", mpv.cache_buffering_state));
+        tech_parts.push(format!("Önbellek %{}", mpv.cache_buffering_state));
+    } else if mpv.failover.switching {
+        tech_parts.push(format!(
+            "Sonraki kaynak ({}/{})",
+            mpv.failover.current_index + 1,
+            mpv.failover.total_candidates.max(1)
+        ));
     } else if mpv.failover.active {
         tech_parts.push(format!(
-            "Yedekleme {}/{}",
+            "Bağlanıyor ({}/{})",
             mpv.failover.current_index + 1,
-            mpv.failover.total_candidates
+            mpv.failover.total_candidates.max(1)
         ));
     } else if !is_active {
         tech_parts.push(if app.libmpv_available {
@@ -70,6 +79,8 @@ pub fn render_player_companion(
         });
     }
     let tech_line = tech_parts.join(" · ");
+    let show_connecting_actions = !mpv.first_frame_ready
+        && (mpv.failover.active || mpv.failover.switching || mpv.buffering || mpv.error.is_some());
 
     let hover_bg = t.bg_surface_hover;
     let cta_hover = t.cta_bg_hover;
@@ -171,21 +182,48 @@ pub fn render_player_companion(
                                         .child(seg.kind.label_tr()),
                                 )
                             })
-                            .when(mpv.failover.switching, |el| {
+                            .when(show_connecting_actions, |el| {
                                 el.child(
                                     div()
-                                        .id("player-cancel-failover")
-                                        .px(t.s(10.0))
-                                        .py(t.s(5.0))
-                                        .rounded(px(8.0))
-                                        .bg(t.status_warn_bg)
-                                        .text_size(t.s(11.0))
-                                        .text_color(t.status_warn)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mpv_cancel_failover(cx);
-                                        }))
-                                        .child("Yedeklemeyi İptal Et"),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(6.0))
+                                        .child(
+                                            div()
+                                                .id("player-connecting-skip-btn")
+                                                .px(t.s(10.0))
+                                                .py(t.s(5.0))
+                                                .rounded_full()
+                                                .bg(t.bg_surface)
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.skip_to_next_stream_candidate(cx);
+                                                }))
+                                                .child("Sonraki Kaynağı Dene"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("player-connecting-recovery-btn")
+                                                .px(t.s(10.5))
+                                                .py(t.s(5.0))
+                                                .rounded_full()
+                                                .bg(t.cta_bg)
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.cta_text)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(cta_hover))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.enter_player_route(Some(window), cx);
+                                                    this.open_player_recovery_overlay(cx);
+                                                }))
+                                                .child("Kaynak / Bölüm Seç"),
+                                        ),
                                 )
                             }),
                     )
@@ -363,6 +401,24 @@ pub fn render_player_companion(
                                     }))
                                     .child(format!("Shader: {}", mpv.shader_profile.short_label_tr()))
                             })
+                            // Sources / Recovery launcher (ALWAYS visible)
+                            .child(
+                                div()
+                                    .id("player-sources-recovery-btn")
+                                    .px(t.s(9.0))
+                                    .py(t.s(6.0))
+                                    .rounded(px(8.0))
+                                    .text_size(t.s(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.enter_player_route(Some(window), cx);
+                                        this.open_player_recovery_overlay(cx);
+                                    }))
+                                    .child("Kaynaklar"),
+                            )
                             // X-Ray Info Panel toggle
                             .child(
                                 div()
@@ -486,6 +542,7 @@ fn render_subtitle_studio(
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
     let mpv = &app.mpv_state;
+    let active_badge = active_subtitle_badge_label(app);
     let tabs = [
         (SubStudioTab::Subtitles, "Altyazılar"),
         (SubStudioTab::Sync, "Senkron"),
@@ -499,7 +556,7 @@ fn render_subtitle_studio(
         .border_color(t.border_subtle)
         .flex()
         .flex_col()
-        // Header + Borderless Underline Tabs
+        // Header + Active Source Badge + Borderless Underline Tabs
         .child(
             div()
                 .px(t.s(22.0))
@@ -516,8 +573,9 @@ fn render_subtitle_studio(
                         .pb(t.s(10.0))
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(t.s(12.0))
+                        .gap(t.s(10.0))
                         .min_w_0()
                         .child(
                             div()
@@ -526,6 +584,40 @@ fn render_subtitle_studio(
                                 .text_color(t.text_primary)
                                 .child("Altyazı Stüdyosu"),
                         )
+                        .when_some(active_badge, |row, badge| {
+                            row.child(
+                                div()
+                                    .px(t.s(9.0))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(t.bg_surface)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.5))
+                                    .max_w(t.s(300.0))
+                                    .child(
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded_full()
+                                            .bg(if app.sub_translating {
+                                                t.accent
+                                            } else {
+                                                t.status_ok
+                                            })
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .truncate()
+                                            .child(badge),
+                                    ),
+                            )
+                        })
                         .when_some(app.sub_status_msg.as_ref(), |el, msg| {
                             el.child(
                                 div()
@@ -598,116 +690,296 @@ fn render_sub_tab_subtitles(
     let hover_bg = t.bg_surface_hover;
     let cta_hover = t.cta_bg_hover;
     let sub_tracks = app.mpv_state.subtitle_tracks();
-    let best_en_for_banner = if !app.has_turkish_subtitle() && !app.sub_translating {
-        app.best_english_subtitle_source()
-    } else {
-        None
-    };
+    let visible_candidates = select_visible_subtitle_candidates(&app.sub_candidates);
+    let visible_count = visible_candidates.len();
+    let total_candidates = app.sub_candidates.len();
+    let has_tr_sub = app.has_turkish_subtitle();
+    let ai_ready = app.ai_ready_for_auto();
+    let engine_badge = app.ai_subtitle_engine_badge();
     let show_error_bar =
         !app.sub_translating && (app.ai_sub_needs_setup || app.ai_sub_error.is_some());
+    let sub_delay = app.mpv_state.sub_delay;
+    let delay_nonzero = sub_delay.is_finite() && sub_delay.abs() >= 0.005;
+    let delay_reset_label = format_sub_delay_inline_label(sub_delay);
 
     div()
         .flex()
         .flex_col()
-        // 1. Borderless Smart AI Top Wash when Turkish subtitle is missing & English source exists
-        .when_some(best_en_for_banner, |el, best_en| {
-            let src_tr = best_en.clone();
-            let src_dual = best_en.clone();
-            let source_lbl = best_en.display_label();
-            let engine_badge = app.ai_subtitle_engine_badge();
-
-            el.child(
-                div()
-                    .id("panel-ai-sub-banner")
-                    .px(t.s(22.0))
-                    .py(t.s(12.0))
-                    .bg(t.bg_surface)
-                    .border_b_1()
-                    .border_color(t.border_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap(t.s(8.0))
-                    .child(
+        // 1. 1-Click Self-Healing Recovery Strip (ALWAYS visible)
+        .child(
+            div()
+                .px(t.s(22.0))
+                .py(t.s(11.0))
+                .bg(t.bg_surface)
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(t.s(8.0))
+                .when(!has_tr_sub && !app.sub_translating, |col| {
+                    col.child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(3.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(t.s(6.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(t.s(8.0))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(t.s(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_primary)
-                                            .child("Türkçe altyazı bulunamadı"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(t.s(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_secondary)
-                                            .child(format!("Motor: {engine_badge}")),
-                                    ),
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(if ai_ready { t.status_ok } else { t.status_warn })
+                                    .flex_shrink_0(),
                             )
                             .child(
                                 div()
                                     .text_size(t.s(11.5))
-                                    .text_color(t.text_muted)
+                                    .text_color(t.text_secondary)
                                     .truncate()
-                                    .child(format!("Kaynak: {source_lbl}")),
+                                    .child(format!(
+                                        "Türkçe altyazı bulunamadı · AI Motoru: {engine_badge}"
+                                    )),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(t.s(8.0))
-                            .child(
-                                div()
-                                    .id("panel-ai-banner-translate-tr")
-                                    .px(t.s(14.0))
-                                    .py(t.s(6.5))
-                                    .rounded_full()
-                                    .bg(t.cta_bg)
-                                    .text_color(t.cta_text)
-                                    .text_size(t.s(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(cta_hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_ai_translate_source(src_tr.clone(), false, cx);
-                                    }))
-                                    .child("İngilizce Altyazıyı AI ile Türkçeye Çevir"),
-                            )
-                            .child(
-                                div()
-                                    .id("panel-ai-banner-translate-dual")
-                                    .px(t.s(12.0))
-                                    .py(t.s(6.5))
-                                    .rounded_full()
-                                    .bg(t.bg_elevated)
-                                    .text_size(t.s(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text_primary)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_ai_translate_source(src_dual.clone(), true, cx);
-                                    }))
-                                    .child("AI Çift Dil"),
-                            ),
-                    ),
-            )
-        })
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(10.0))
+                        // Left: 3 Instant Recovery Buttons + Clean Çift Dil Toggle
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(t.s(6.0))
+                                .child(
+                                    div()
+                                        .id("sub-reject-next-btn")
+                                        .px(t.s(11.5))
+                                        .py(t.s(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reject_current_and_try_next_turkish(cx);
+                                        }))
+                                        .child("Bozuk / Uyumsuz? Sonrakini Dene"),
+                                )
+                                .child(
+                                    div()
+                                        .id("sub-force-rescan-btn")
+                                        .px(t.s(11.5))
+                                        .py(t.s(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.force_rescan_subtitles_from_internet(cx);
+                                        }))
+                                        .child(if app.sub_loading {
+                                            "Aranıyor..."
+                                        } else {
+                                            "İnternetten Yeniden Ara"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("sub-translate-best-en-btn")
+                                        .px(t.s(12.0))
+                                        .py(t.s(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(if !has_tr_sub && !app.sub_translating {
+                                            t.cta_bg
+                                        } else {
+                                            t.bg_elevated
+                                        })
+                                        .text_size(t.s(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if !has_tr_sub && !app.sub_translating {
+                                            t.cta_text
+                                        } else {
+                                            t.text_primary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            if !has_tr_sub && !app.sub_translating {
+                                                s.bg(cta_hover)
+                                            } else {
+                                                s.bg(hover_bg)
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.translate_best_english_with_ai(cx);
+                                        }))
+                                        .child(if app.sub_translating {
+                                            "AI Çevriliyor..."
+                                        } else {
+                                            "En İyi İngilizceyi AI ile Çevir"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("sub-dual-toggle-btn")
+                                        .px(t.s(11.0))
+                                        .py(t.s(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(if app.config.dual_sub {
+                                            t.bg_surface_hover
+                                        } else {
+                                            t.bg_elevated
+                                        })
+                                        .text_size(t.s(11.5))
+                                        .font_weight(if app.config.dual_sub {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if app.config.dual_sub {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_dual_subtitle(cx);
+                                        }))
+                                        .child(if app.config.dual_sub {
+                                            "Çift Dil: TR+EN"
+                                        } else {
+                                            "Çift Dil"
+                                        }),
+                                ),
+                        )
+                        // Right: Inline Instant Sync Bar (-0.5s | -0.1s | Sıfırla (0.0s) | +0.1s | +0.5s)
+                        .child(
+                            div()
+                                .id("panel-sub-inline-sync-bar")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(4.0))
+                                .child(
+                                    div()
+                                        .mr(t.s(4.0))
+                                        .text_size(t.s(11.0))
+                                        .text_color(t.text_muted)
+                                        .child("Senkron"),
+                                )
+                                .child(
+                                    div()
+                                        .id("panel-inline-sync-m05")
+                                        .px(t.s(8.0))
+                                        .py(t.s(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_adjust_sub_delay(-0.5, cx);
+                                        }))
+                                        .child("-0.5s"),
+                                )
+                                .child(
+                                    div()
+                                        .id("panel-inline-sync-m01")
+                                        .px(t.s(8.0))
+                                        .py(t.s(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_adjust_sub_delay(-0.1, cx);
+                                        }))
+                                        .child("-0.1s"),
+                                )
+                                .child(
+                                    div()
+                                        .id("panel-inline-sync-reset")
+                                        .px(t.s(9.5))
+                                        .py(t.s(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(if delay_nonzero {
+                                            t.bg_surface_hover
+                                        } else {
+                                            t.bg_elevated
+                                        })
+                                        .text_size(t.s(11.0))
+                                        .font_weight(if delay_nonzero {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if delay_nonzero {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_reset_sub_delay(cx);
+                                        }))
+                                        .child(delay_reset_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("panel-inline-sync-p01")
+                                        .px(t.s(8.0))
+                                        .py(t.s(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_adjust_sub_delay(0.1, cx);
+                                        }))
+                                        .child("+0.1s"),
+                                )
+                                .child(
+                                    div()
+                                        .id("panel-inline-sync-p05")
+                                        .px(t.s(8.0))
+                                        .py(t.s(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(t.bg_elevated)
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_adjust_sub_delay(0.5, cx);
+                                        }))
+                                        .child("+0.5s"),
+                                ),
+                        ),
+                ),
+        )
         // 2. Flat Live AI Progress Strip while translating
         .when(app.sub_translating, |el| {
             let (pct, done, total, model_lbl) = if let Some(ref p) = app.ai_sub_progress {
@@ -860,110 +1132,7 @@ fn render_sub_tab_subtitles(
                     }),
             )
         })
-        // Compact borderless Action Row
-        .child(
-            div()
-                .px(t.s(20.0))
-                .py(t.s(10.0))
-                .border_b_1()
-                .border_color(t.border_subtle)
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(t.s(6.0))
-                .child(
-                    div()
-                        .id("sub-auto-match-btn")
-                        .px(t.s(12.0))
-                        .py(t.s(6.0))
-                        .rounded(px(8.0))
-                        .bg(t.bg_surface)
-                        .text_color(t.text_primary)
-                        .text_size(t.s(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.search_and_auto_match_subtitles(true, cx);
-                        }))
-                        .child(if app.sub_loading {
-                            "Aranıyor..."
-                        } else {
-                            "Otomatik Eşleştir"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("sub-try-next-btn")
-                        .px(t.s(11.0))
-                        .py(t.s(6.0))
-                        .rounded(px(8.0))
-                        .text_size(t.s(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.try_next_subtitle_candidate(cx);
-                        }))
-                        .child("Sonrakini Dene"),
-                )
-                .child(
-                    div()
-                        .id("sub-translate-tr-btn")
-                        .px(t.s(11.0))
-                        .py(t.s(6.0))
-                        .rounded(px(8.0))
-                        .text_size(t.s(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_secondary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_ai_translate_best_english(false, cx);
-                        }))
-                        .child(if app.sub_translating {
-                            "AI Çevriliyor..."
-                        } else {
-                            "AI -> TR"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("sub-dual-toggle-btn")
-                        .px(t.s(11.0))
-                        .py(t.s(6.0))
-                        .rounded(px(8.0))
-                        .bg(if app.config.dual_sub {
-                            t.bg_surface_hover
-                        } else {
-                            rgba(0x00000000).into()
-                        })
-                        .text_size(t.s(11.5))
-                        .font_weight(if app.config.dual_sub {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if app.config.dual_sub {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).text_color(t.text_primary))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_dual_subtitle(cx);
-                        }))
-                        .child(if app.config.dual_sub {
-                            "Çift Altyazı: Açık (TR+EN)"
-                        } else {
-                            "Çift Altyazı"
-                        }),
-                ),
-        )
-        // Flat Borderless Candidate & Loaded Track Lists
+        // 4. Flat Borderless Candidate (12 TR + 6 EN) & Loaded MPV Track Lists
         .child(
             div()
                 .px(t.s(22.0))
@@ -971,7 +1140,7 @@ fn render_sub_tab_subtitles(
                 .flex()
                 .flex_row()
                 .gap(t.s(18.0))
-                // Online Ranked Candidates
+                // Online Ranked Candidates (up to 12 TR + 6 EN)
                 .child(
                     div()
                         .flex_1()
@@ -982,155 +1151,280 @@ fn render_sub_tab_subtitles(
                         .child(
                             div()
                                 .px(t.s(8.0))
-                                .text_size(t.s(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_muted)
-                                .child(format!(
-                                    "ÇEVRİMİÇİ EŞLEŞMELER ({})",
-                                    app.sub_candidates.len()
-                                )),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(t.s(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child(if total_candidates > visible_count {
+                                            format!(
+                                                "ÇEVRİMİÇİ EŞLEŞMELER ({visible_count} / {total_candidates})"
+                                            )
+                                        } else {
+                                            format!("ÇEVRİMİÇİ EŞLEŞMELER ({visible_count})")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(10.0))
+                                        .text_color(t.text_muted)
+                                        .child("12 TR + 6 EN"),
+                                ),
                         )
-                        .child(if app.sub_candidates.is_empty() {
+                        .child(if visible_candidates.is_empty() {
                             div()
                                 .px(t.s(8.0))
                                 .py(t.s(8.0))
                                 .text_size(t.s(11.5))
                                 .text_color(t.text_muted)
-                                .child(
-                                    "Sürüm grubuna göre altyazı bulmak için 'Otomatik Eşleştir'e basın.",
-                                )
+                                .child(if app.sub_loading {
+                                    "Çevrimiçi altyazı kaynakları taranıyor..."
+                                } else {
+                                    "Altyazı bulmak için 'İnternetten Yeniden Ara'ya basın."
+                                })
                                 .into_any_element()
                         } else {
                             div()
                                 .id("sub-candidates-scroll")
-                                .max_h(t.s(148.0))
+                                .max_h(t.s(210.0))
                                 .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .children(app.sub_candidates.iter().take(16).enumerate().map(
-                                    |(idx, cand)| {
-                                        let active = app.sub_active_index == Some(idx);
-                                        let is_en = cand.lang_code == "en";
-                                        let cand_for_ai = cand.clone();
-                                        let label = cand
-                                            .movie_release_name
-                                            .clone()
-                                            .or_else(|| cand.subtitle_file_name.clone())
-                                            .unwrap_or_else(|| cand.label.clone());
-                                        div()
-                                            .id(SharedString::from(format!("sub-cand-{idx}")))
-                                            .px(t.s(10.0))
-                                            .py(t.s(6.5))
-                                            .rounded(px(8.0))
-                                            .bg(if active {
-                                                t.bg_surface_hover
-                                            } else {
-                                                rgba(0x00000000).into()
-                                            })
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(t.s(8.0))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.load_subtitle_candidate(idx, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(t.s(11.5))
-                                                    .font_weight(if active {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(t.text_primary)
-                                                    .child(format!(
-                                                        "{} · {} · {}",
-                                                        cand.lang_code.to_uppercase(),
-                                                        cand.source,
-                                                        label
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(t.s(7.0))
-                                                    .when(is_en, |row| {
-                                                        row.child(
+                                .children(visible_candidates.into_iter().map(|(idx, cand)| {
+                                    let active = app.sub_active_index == Some(idx)
+                                        || app.sub_active_online_url.as_deref()
+                                            == Some(cand.url.as_str());
+                                    let is_rejected = app.sub_blacklisted_urls.contains(&cand.url);
+                                    let is_en = cand.lang_code.eq_ignore_ascii_case("en")
+                                        || cand.lang_code.eq_ignore_ascii_case("eng");
+                                    let cand_for_ai = cand.clone();
+                                    let label = cand
+                                        .movie_release_name
+                                        .clone()
+                                        .or_else(|| cand.subtitle_file_name.clone())
+                                        .unwrap_or_else(|| cand.label.clone());
+                                    let fps_badge = cand.fps_label();
+                                    let is_hi = cand.hearing_impaired || cand.is_sdh;
+                                    let is_forced = cand.is_forced;
+                                    let source_name = if cand.source.trim().is_empty() {
+                                        "Eklenti".to_string()
+                                    } else {
+                                        cand.source.trim().to_string()
+                                    };
+
+                                    div()
+                                        .id(SharedString::from(format!("sub-cand-{idx}")))
+                                        .px(t.s(10.0))
+                                        .py(t.s(6.5))
+                                        .rounded(px(8.0))
+                                        .bg(if active {
+                                            t.bg_surface_hover
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(t.s(8.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.load_subtitle_candidate(idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.5))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(t.s(6.0))
+                                                        .min_w_0()
+                                                        .child(
                                                             div()
-                                                                .id(SharedString::from(format!(
-                                                                    "sub-cand-ai-{idx}"
-                                                                )))
-                                                                .px(t.s(8.0))
-                                                                .py(px(2.5))
-                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
                                                                 .bg(t.bg_surface)
-                                                                .text_size(t.s(10.0))
+                                                                .text_size(t.s(9.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(t.text_primary)
-                                                                .cursor_pointer()
-                                                                .hover(move |s| {
-                                                                    s.bg(t.cta_bg)
-                                                                        .text_color(t.cta_text)
+                                                                .text_color(if is_rejected {
+                                                                    t.text_muted
+                                                                } else {
+                                                                    t.text_primary
                                                                 })
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(|_, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                    }),
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.start_ai_translate_source(
-                                                                            AiSubSource::Online {
-                                                                                index: idx,
-                                                                                candidate: cand_for_ai.clone(),
-                                                                            },
-                                                                            false,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child("AI -> TR"),
+                                                                .child(cand.lang_code.to_uppercase()),
                                                         )
-                                                    })
-                                                    .child(
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(t.s(11.5))
+                                                                .font_weight(if active {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if is_rejected {
+                                                                    t.text_muted
+                                                                } else {
+                                                                    t.text_primary
+                                                                })
+                                                                .child(label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(t.s(5.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(t.s(10.0))
+                                                                .text_color(t.text_muted)
+                                                                .child(source_name),
+                                                        )
+                                                        .when_some(fps_badge, |meta_row, fps| {
+                                                            meta_row.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(t.bg_surface)
+                                                                    .text_size(t.s(9.5))
+                                                                    .text_color(t.text_secondary)
+                                                                    .child(fps),
+                                                            )
+                                                        })
+                                                        .when(is_hi, |meta_row| {
+                                                            meta_row.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(t.bg_surface)
+                                                                    .text_size(t.s(9.5))
+                                                                    .text_color(t.text_muted)
+                                                                    .child("HI"),
+                                                            )
+                                                        })
+                                                        .when(is_forced, |meta_row| {
+                                                            meta_row.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(t.bg_surface)
+                                                                    .text_size(t.s(9.5))
+                                                                    .text_color(t.text_muted)
+                                                                    .child("Forced"),
+                                                            )
+                                                        })
+                                                        .when(is_rejected, |meta_row| {
+                                                            meta_row.child(
+                                                                div()
+                                                                    .px(px(5.5))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(t.bg_surface)
+                                                                    .text_size(t.s(9.5))
+                                                                    .text_color(t.text_muted)
+                                                                    .child("Reddedildi"),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(t.s(7.0))
+                                                .when(is_en, |row| {
+                                                    row.child(
                                                         div()
-                                                            .text_size(t.s(11.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(if cand.match_score >= 80 {
-                                                                t.status_ok
-                                                            } else {
-                                                                t.text_muted
+                                                            .id(SharedString::from(format!(
+                                                                "sub-cand-ai-{idx}"
+                                                            )))
+                                                            .px(t.s(8.0))
+                                                            .py(px(2.5))
+                                                            .rounded_full()
+                                                            .bg(t.bg_surface)
+                                                            .text_size(t.s(10.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.text_primary)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(t.cta_bg)
+                                                                    .text_color(t.cta_text)
                                                             })
-                                                            .child(format!("{}%", cand.match_score)),
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|_, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                }),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.start_ai_translate_source(
+                                                                        AiSubSource::Online {
+                                                                            index: idx,
+                                                                            candidate: cand_for_ai
+                                                                                .clone(),
+                                                                        },
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("AI -> TR"),
                                                     )
-                                                    .when(active, |row| {
-                                                        row.child(icon_check(
-                                                            t.s(13.0),
-                                                            t.text_primary,
-                                                        ))
-                                                    }),
-                                            )
-                                    },
-                                ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if is_rejected {
+                                                            t.text_muted
+                                                        } else if cand.match_score >= 85 {
+                                                            t.status_ok
+                                                        } else {
+                                                            t.text_muted
+                                                        })
+                                                        .child(format!("{}%", cand.match_score)),
+                                                )
+                                                .when(active, |row| {
+                                                    row.child(icon_check(
+                                                        t.s(13.0),
+                                                        t.text_primary,
+                                                    ))
+                                                }),
+                                        )
+                                }))
                                 .into_any_element()
                         }),
                 )
                 // Active libmpv subtitle tracks (hairline left separator, borderless rows)
                 .child(
                     div()
-                        .w(t.s(284.0))
+                        .w(t.s(296.0))
                         .pl(t.s(16.0))
                         .border_l_1()
                         .border_color(t.border_subtle)
@@ -1148,6 +1442,9 @@ fn render_sub_tab_subtitles(
                         )
                         .child(
                             div()
+                                .id("panel-mpv-sub-tracks-scroll")
+                                .max_h(t.s(210.0))
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
@@ -1172,6 +1469,9 @@ fn render_sub_tab_subtitles(
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(hover_bg))
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sub_active_index = None;
+                                            this.sub_active_online_url = None;
+                                            this.sub_active_source_label = None;
                                             this.mpv_select_sub_track(None, cx);
                                         }))
                                         .child("Altyazı Kapalı")
@@ -1179,9 +1479,12 @@ fn render_sub_tab_subtitles(
                                             row.child(icon_check(t.s(13.0), t.text_primary))
                                         })
                                 })
-                                .children(sub_tracks.into_iter().take(6).map(|tr| {
+                                .children(sub_tracks.into_iter().take(10).map(|tr| {
                                     let sid = tr.id;
                                     let selected = app.mpv_state.active_sid == Some(sid);
+                                    let is_rejected = app.sub_blacklisted_sids.contains(&sid);
+                                    let is_forced = tr.forced;
+                                    let is_embedded = !tr.external;
                                     let embedded_ai = app.embedded_english_sub_source(tr);
                                     let tr_label = tr
                                         .title
@@ -1212,15 +1515,67 @@ fn render_sub_tab_subtitles(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .truncate()
-                                                .text_size(t.s(11.5))
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(t.s(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(t.s(11.5))
+                                                        .font_weight(if selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_rejected {
+                                                            t.text_muted
+                                                        } else {
+                                                            t.text_primary
+                                                        })
+                                                        .child(tr_label),
+                                                )
+                                                .when(is_embedded, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(4.5))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(t.bg_surface)
+                                                            .text_size(t.s(9.0))
+                                                            .text_color(t.text_muted)
+                                                            .child("MKV"),
+                                                    )
                                                 })
-                                                .text_color(t.text_primary)
-                                                .child(tr_label),
+                                                .when(is_forced, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(4.5))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(t.bg_surface)
+                                                            .text_size(t.s(9.0))
+                                                            .text_color(t.text_muted)
+                                                            .child("Forced"),
+                                                    )
+                                                })
+                                                .when(is_rejected, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(t.bg_surface)
+                                                            .text_size(t.s(9.0))
+                                                            .text_color(t.text_muted)
+                                                            .child("Reddedildi"),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -1540,6 +1895,27 @@ fn render_xray_panel(
     let mpv = &app.mpv_state;
     let hover_bg = t.bg_surface_hover;
 
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(m) = meta {
+        if let Some(y) = m.year.as_ref().or(m.release_info.as_ref()) {
+            if !y.trim().is_empty() {
+                facts.push(y.trim().to_string());
+            }
+        }
+        if let Some(rt) = m.runtime.as_ref() {
+            let formatted = format_runtime_tr(rt);
+            if !formatted.is_empty() {
+                facts.push(formatted);
+            }
+        }
+        if let Some(imdb) = m.imdb_rating.as_ref() {
+            if !imdb.trim().is_empty() {
+                facts.push(format!("IMDb {}", imdb.trim()));
+            }
+        }
+    }
+    let facts_line = facts.join(" · ");
+
     div()
         .w_full()
         .px(t.s(22.0))
@@ -1560,6 +1936,7 @@ fn render_xray_panel(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(t.s(10.0))
                         .child(
@@ -1578,7 +1955,15 @@ fn render_xray_panel(
                                     meta.map(|m| decode_html_entities(&m.name))
                                         .unwrap_or_else(|| "Aktif Oynatma Bilgisi".to_string()),
                                 ),
-                        ),
+                        )
+                        .when(!facts_line.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(t.s(11.5))
+                                    .text_color(t.text_muted)
+                                    .child(facts_line),
+                            )
+                        }),
                 )
                 .child(
                     div()

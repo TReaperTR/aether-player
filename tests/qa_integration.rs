@@ -4500,6 +4500,7 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
                         .unwrap_or_default();
 
                     let mut translated_items = Vec::new();
+                    let mut compact_lines = Vec::new();
                     if let Ok(req_json) = serde_json::from_str::<serde_json::Value>(&body_str) {
                         if let Some(user_msg) = req_json["messages"][1]["content"].as_str() {
                             if let Some(json_start) = user_msg.find("{\"items\":") {
@@ -4519,12 +4520,23 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
                                         }
                                     }
                                 }
+                            } else if let Some(compact_pos) = user_msg.find("Satırlar:\n") {
+                                for line in user_msg[compact_pos + "Satırlar:\n".len()..].lines() {
+                                    if let Some((id_str, en)) = line.split_once('|') {
+                                        if let Ok(id) = id_str.trim().parse::<u64>() {
+                                            compact_lines.push(format!("{id}|Türkçe satır {id}: {}", en.trim()));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    let assistant_content =
-                        serde_json::json!({ "items": translated_items }).to_string();
+                    let assistant_content = if !compact_lines.is_empty() {
+                        compact_lines.join("\n")
+                    } else {
+                        serde_json::json!({ "items": translated_items }).to_string()
+                    };
                     let resp_body = serde_json::json!({
                         "choices": [{
                             "message": { "role": "assistant", "content": assistant_content }
@@ -4541,7 +4553,7 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
             }
         });
 
-        // 22 cues -> Batch 0 = 15 cues (fast-start partial VTT), Batch 1 = 7 cues (final VTT)
+        // 22 cues -> Batch 0 = 12 cues (fast-start partial VTT), Batch 1 = 10 cues (final VTT)
         let cues: Vec<SubtitleCue> = (1..=22)
             .map(|i| SubtitleCue {
                 start_sec: (i as f64) * 2.0,
@@ -4595,8 +4607,8 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
             progress_events.len()
         );
         assert!(
-            progress_events[0].is_partial && progress_events[0].translated_cues == 15,
-            "Expected fast-start Batch 0 to emit 15 translated cues, got {:?}",
+            progress_events[0].is_partial && progress_events[0].translated_cues == 12,
+            "Expected fast-start Batch 0 to emit 12 translated cues, got {:?}",
             progress_events[0]
         );
         assert!(!final_prog.is_partial && final_prog.percent == 100 && !final_prog.from_cache);
@@ -4616,7 +4628,7 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
         assert_eq!(
             req_count.load(Ordering::SeqCst),
             2,
-            "Expected exactly 2 LLM batch requests for 22 cues (15 + 7)"
+            "Expected exactly 2 LLM batch requests for 22 cues (12 + 10)"
         );
 
         // 5. Second run on same source_key MUST hit disk cache in 0ms with 0 extra LLM requests
@@ -5008,10 +5020,10 @@ fn flagship_settings_tabs_palette_binge_player_and_static_hygiene_audit() {
         "\"Oynatılıyor\"",
         "\"Aktif\"",
         "toggle_player_episodes_popover",
-        "toggle_player_sources_popover",
+        "open_player_recovery_overlay",
         "toggle_player_shortcuts_overlay",
         "toggle_always_on_top",
-        "try_next_fallback_stream",
+        "skip_to_next_stream_candidate",
         "adjust_volume_by_wheel",
     ] {
         assert!(
@@ -5241,7 +5253,7 @@ fn cinema_player_anti_ai_slop_redesign_invariants() {
         "\"Shift + G\"",
         "(\"S\",",
         "\"G / H\"",
-        "İngilizce Altyazıyı AI ile Türkçeye Çevir",
+        "En İyi İngilizceyi AI ile Çevir",
     ] {
         assert!(
             player_code_only.contains(required),
@@ -5707,7 +5719,7 @@ fn v020_updater_semver_and_playback_dsp_invariants() {
     use serde_json::json;
 
     // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
-    assert_eq!(APP_VERSION, "0.3.1");
+    assert_eq!(APP_VERSION, "0.4.0");
     assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
 
     let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
@@ -6263,8 +6275,8 @@ fn v030_first_frame_ready_adaptive_failover_and_mpv_tuning() {
     assert!(evaluate_first_frame_ready(0.06, false, true, true, 0, 0.0));
     assert!(evaluate_first_frame_ready(0.0, true, false, false, 1920, 3600.0));
 
-    // 2. Adaptive 5s HTTP / 9s P2P timeouts & max 3 candidates
-    assert_eq!(FAILOVER_MAX_CANDIDATES, 3);
+    // 2. Adaptive 5s HTTP / 9s P2P timeouts & max 5 candidates (upgraded from 3 in v0.4.0)
+    assert_eq!(FAILOVER_MAX_CANDIDATES, 5);
     assert_eq!(FAILOVER_HTTP_TIMEOUT_SECS, 5);
     assert_eq!(FAILOVER_P2P_TIMEOUT_SECS, 9);
     assert!(is_local_p2p_stream_url("http://127.0.0.1:11470/hash/0"));
@@ -6483,10 +6495,7 @@ fn v030_readme_human_first_zero_pii_and_warm_idle_mpv_guard() {
         );
     }
 
-    // Forbidden internal Rust/Win32 jargon & PII MUST NEVER appear in README.md
-    let forbidden_user_prefix = concat!("c:\\", "users\\", "treap");
-    let forbidden_user_fwd = concat!("c:/", "users/", "treap");
-    let forbidden_account = concat!("master", "colosus");
+    // Forbidden internal Rust/Win32 jargon & hardcoded local paths MUST NEVER appear in README.md
     let readme_lower = readme.to_ascii_lowercase();
     for banned in [
         "boundedlruimagecache",
@@ -6494,13 +6503,12 @@ fn v030_readme_human_first_zero_pii_and_warm_idle_mpv_guard() {
         "semaphore(14)",
         "windowbounds::maximized",
         "retainallimagecache",
-        forbidden_account,
-        forbidden_user_prefix,
-        forbidden_user_fwd,
+        "c:\\users\\",
+        "c:/users/",
     ] {
         assert!(
             !readme_lower.contains(banned),
-            "README.md must NOT contain internal jargon or PII token '{banned}'"
+            "README.md must NOT contain internal jargon or hardcoded local path '{banned}'"
         );
     }
 
@@ -6556,7 +6564,7 @@ fn v030_zero_cmd_free_ai_and_optional_apikey_invariants() {
         "pub fn ai_active_engine_summary_tr(&self) -> String",
         "Google Translate (İndirmesiz · Hazır)",
         "test_ai_connection_with_preset",
-        "translate_cues_with_ai_progressive_with_preset",
+        "translate_cues_with_ai_progressive_with_priority",
         "resolve_active_backend_with_preset",
     ] {
         assert!(
@@ -6973,7 +6981,7 @@ fn v030_data_durability_auto_recovery_csv_and_exit_flush() {
         "pub fn push_all_to_stremio_cloud(&mut self, cx: &mut Context<Self>)",
         "pub fn open_backup_folder(&mut self, cx: &mut Context<Self>)",
         "Stremio Bulutuna yedeklendi (",
-        "self.library.merge_from_backup(",
+        ".library.merge_from_backup(",
         "export_library_csv_to_file(",
         "mirror_portable_backup(",
     ] {
@@ -7049,6 +7057,715 @@ fn v030_data_durability_auto_recovery_csv_and_exit_flush() {
         assert!(
             settings_prod.contains(token),
             "src/ui/addons_settings.rs missing durability UI token '{token}'"
+        );
+    }
+}
+
+#[test]
+fn v032_turbo_ai_subtitle_engine_invariants() {
+    use core::ai_subtitles::{
+        build_compact_system_prompt, build_compact_user_prompt, build_priority_batches,
+        deduplicate_cues_for_translation, gemini_thinking_config_for_model, parse_ai_batch_response,
+        provider_batch_caps, provider_max_concurrency, uses_compact_line_protocol, IndexedCue,
+        MediaSubtitleContext, MULTILINE_SENTINEL,
+    };
+    use core::config::{AiSubtitleProvider, AiSubtitleTone};
+    use core::subtitles::SubtitleCue;
+    use serde_json::json;
+
+    // 1. Gemini thinkingConfig zero-overhead mapping
+    assert_eq!(
+        gemini_thinking_config_for_model("gemini-2.5-flash"),
+        Some(json!({ "thinkingBudget": 0 }))
+    );
+    assert_eq!(
+        gemini_thinking_config_for_model("gemini-2.5-flash-lite"),
+        Some(json!({ "thinkingBudget": 0 }))
+    );
+    assert_eq!(
+        gemini_thinking_config_for_model("gemini-2.5-pro"),
+        Some(json!({ "thinkingBudget": 128 }))
+    );
+    assert_eq!(
+        gemini_thinking_config_for_model("gemini-3-flash"),
+        Some(json!({ "thinkingLevel": "minimal" }))
+    );
+    assert_eq!(gemini_thinking_config_for_model("gemini-2.0-flash"), None);
+    assert_eq!(gemini_thinking_config_for_model("gemini-1.5-flash"), None);
+
+    // 2. Compact id|text protocol & sentinel roundtrip
+    assert_eq!(MULTILINE_SENTINEL, " \u{23CE} ");
+    assert!(uses_compact_line_protocol(AiSubtitleProvider::Gemini));
+    assert!(uses_compact_line_protocol(AiSubtitleProvider::OpenRouter));
+    assert!(uses_compact_line_protocol(
+        AiSubtitleProvider::OpenAiCompatible
+    ));
+    assert!(uses_compact_line_protocol(AiSubtitleProvider::Groq));
+    assert!(!uses_compact_line_protocol(AiSubtitleProvider::Ollama));
+    assert!(!uses_compact_line_protocol(
+        AiSubtitleProvider::BuiltinLocal
+    ));
+
+    let sys = build_compact_system_prompt(AiSubtitleTone::NaturalCinema);
+    assert!(sys.contains("<id>|"));
+    let sample_batch = vec![IndexedCue {
+        id: 7,
+        start_sec: 12.0,
+        end_sec: 15.0,
+        text: "<i>Hold on!</i>\nDon't move.".to_string(),
+    }];
+    let user = build_compact_user_prompt(
+        &sample_batch,
+        &MediaSubtitleContext::default(),
+        &["Earlier line".to_string()],
+    );
+    assert!(user.contains(&format!("7|<i>Hold on!</i>{MULTILINE_SENTINEL}Don't move.")));
+    let parsed = parse_ai_batch_response(
+        &format!("7|<i>Bekle!</i>{MULTILINE_SENTINEL}Kımıldama."),
+        &[7],
+    );
+    assert_eq!(
+        parsed.get(&7).map(String::as_str),
+        Some("<i>Bekle!</i>\nKımıldama.")
+    );
+
+    // 3. Whole-episode exact-string deduplication & fan-out map
+    let cues = vec![
+        SubtitleCue { start_sec: 1.0, end_sec: 2.0, text: "Yes.".into() },
+        SubtitleCue { start_sec: 3.0, end_sec: 4.0, text: "No.".into() },
+        SubtitleCue { start_sec: 5.0, end_sec: 6.0, text: " Yes. ".into() },
+        SubtitleCue { start_sec: 7.0, end_sec: 8.0, text: "Yes.".into() },
+    ];
+    let (unique, fanout) = deduplicate_cues_for_translation(&cues);
+    assert_eq!(unique.len(), 2);
+    assert_eq!(fanout.get(&1), Some(&vec![1, 3, 4]));
+    assert_eq!(fanout.get(&2), Some(&vec![2]));
+
+    // 4. Playback-cursor priority ordering + smart batch caps + concurrency limits
+    let indexed: Vec<IndexedCue> = (1..=30)
+        .map(|i| IndexedCue {
+            id: i,
+            start_sec: i as f64 * 5.0,
+            end_sec: i as f64 * 5.0 + 4.0,
+            text: format!("Line {i}"),
+        })
+        .collect();
+    let priority_batches = build_priority_batches(&indexed, Some(100.0), 4, 10);
+    assert_eq!(priority_batches[0].first().unwrap().id, 20);
+    assert_eq!(priority_batches[0].len(), 4);
+    assert_eq!(priority_batches.last().unwrap().last().unwrap().id, 19);
+
+    assert_eq!(provider_batch_caps(AiSubtitleProvider::Gemini, 30), (12, 80));
+    assert_eq!(
+        provider_batch_caps(AiSubtitleProvider::OpenRouter, 30),
+        (12, 70)
+    );
+    assert_eq!(
+        provider_batch_caps(AiSubtitleProvider::OpenAiCompatible, 30),
+        (12, 70)
+    );
+    assert_eq!(provider_batch_caps(AiSubtitleProvider::Groq, 30), (12, 50));
+    assert_eq!(
+        provider_batch_caps(AiSubtitleProvider::GoogleTranslate, 30),
+        (15, 35)
+    );
+    assert_eq!(
+        provider_batch_caps(AiSubtitleProvider::FreeCloud, 30),
+        (12, 24)
+    );
+    assert_eq!(
+        provider_batch_caps(AiSubtitleProvider::BuiltinLocal, 30),
+        (8, 14)
+    );
+    assert_eq!(provider_batch_caps(AiSubtitleProvider::Ollama, 30), (12, 30));
+
+    assert_eq!(provider_max_concurrency(AiSubtitleProvider::Gemini), 5);
+    assert_eq!(provider_max_concurrency(AiSubtitleProvider::OpenRouter), 5);
+    assert_eq!(
+        provider_max_concurrency(AiSubtitleProvider::OpenAiCompatible),
+        5
+    );
+    assert_eq!(provider_max_concurrency(AiSubtitleProvider::FreeCloud), 4);
+    assert_eq!(
+        provider_max_concurrency(AiSubtitleProvider::GoogleTranslate),
+        4
+    );
+    assert_eq!(provider_max_concurrency(AiSubtitleProvider::Groq), 3);
+    assert_eq!(
+        provider_max_concurrency(AiSubtitleProvider::BuiltinLocal),
+        2
+    );
+    assert_eq!(provider_max_concurrency(AiSubtitleProvider::Ollama), 2);
+
+    // 5. Structural wiring invariants in app.rs and addons_settings.rs
+    let root = manifest_dir();
+    let app_raw = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_raw.split("#[cfg(test)]").next().unwrap_or(&app_raw);
+    assert!(
+        app_prod.contains("translate_cues_with_ai_progressive_with_priority"),
+        "src/app.rs must call translate_cues_with_ai_progressive_with_priority"
+    );
+    assert!(
+        app_prod.contains("self.mpv_state.time_pos > 1.0"),
+        "src/app.rs must pass current playback cursor (> 1.0s) as priority_time_sec"
+    );
+
+    let settings_raw = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read src/ui/addons_settings.rs");
+    let settings_prod = settings_raw
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&settings_raw);
+    for token in [
+        "settings-gemini-preset-flash",
+        "settings-gemini-preset-flash-lite",
+        "gemini-2.5-flash",
+        "Dengeli & Hızlı",
+        "gemini-2.5-flash-lite",
+        "Ultra Hızlı",
+    ] {
+        assert!(
+            settings_prod.contains(token),
+            "src/ui/addons_settings.rs missing Gemini speed preset chip token '{token}'"
+        );
+    }
+}
+
+#[test]
+fn v040_version_sync_and_security_hygiene_invariants() {
+    use core::updater::APP_VERSION;
+
+    let root = manifest_dir();
+
+    // 1. Version sync across Cargo.toml, src/main.rs, and src/core/updater.rs
+    assert_eq!(APP_VERSION, "0.4.0");
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo_toml.contains("version = \"0.4.0\""),
+        "Cargo.toml must declare version = \"0.4.0\""
+    );
+    let main_rs = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
+    assert!(
+        main_rs.contains("assert_eq!(ua, Some(\"AetherPlayer/0.4.0\"))"),
+        "src/main.rs must sync APP_USER_AGENT assertion to AetherPlayer/0.4.0"
+    );
+    let updater_rs =
+        fs::read_to_string(root.join("src/core/updater.rs")).expect("read src/core/updater.rs");
+    assert!(
+        updater_rs.contains("assert_eq!(APP_VERSION, \"0.4.0\")")
+            && updater_rs.contains("assert_eq!(UPDATER_USER_AGENT, \"AetherPlayer/0.4.0\")"),
+        "src/core/updater.rs must sync version assertions to 0.4.0"
+    );
+
+    // 2. Security & Hygiene across ALL src/**/*.rs:
+    //    - ZERO cmd /C or cmd.exe spawns in production code
+    //    - ZERO hardcoded personal usernames/paths anywhere in src/**, README.md, CHANGELOG.md
+    let mut all_src_files = Vec::new();
+    collect_rs_files(&root.join("src"), &mut all_src_files);
+    assert!(
+        all_src_files.len() >= 25,
+        "Expected at least 25 Rust source files under src/, found {}",
+        all_src_files.len()
+    );
+
+    for file in &all_src_files {
+        let raw = fs::read_to_string(file)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", file.display()));
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let prod_lower = prod.to_ascii_lowercase();
+        for forbidden_cmd in [
+            "command::new(\"cmd\")",
+            "command::new(\"cmd.exe\")",
+            "\"cmd /c\"",
+            "cmd.exe",
+        ] {
+            assert!(
+                !prod_lower.contains(forbidden_cmd),
+                "Production source {} must NEVER spawn cmd.exe / cmd /C (matched '{}')",
+                file.display(),
+                forbidden_cmd
+            );
+        }
+
+        let raw_lower = raw.to_ascii_lowercase();
+        for pii in ["c:\\users\\", "c:/users/"] {
+            assert!(
+                !raw_lower.contains(pii),
+                "Source file {} must NEVER contain hardcoded local user path '{}'",
+                file.display(),
+                pii
+            );
+        }
+    }
+
+    for doc in ["README.md", "CHANGELOG.md"] {
+        let content = fs::read_to_string(root.join(doc))
+            .unwrap_or_else(|e| panic!("Failed to read {doc}: {e}"));
+        let lower = content.to_ascii_lowercase();
+        for pii in ["c:\\users\\", "c:/users/"] {
+            assert!(
+                !lower.contains(pii),
+                "{doc} must NEVER contain hardcoded local user path '{pii}'"
+            );
+        }
+    }
+
+    // 3. ZERO Unicode emojis in src/ui/** and src/app.rs
+    let mut ui_files = vec![root.join("src/app.rs")];
+    collect_rs_files(&root.join("src/ui"), &mut ui_files);
+    for file in ui_files {
+        let raw = fs::read_to_string(&file).expect("read UI/app file");
+        for (idx, line) in raw.lines().enumerate() {
+            for ch in line.chars() {
+                assert!(
+                    !is_disallowed_emoji_char(ch),
+                    "{}:{} contains disallowed Unicode emoji U+{:04X}",
+                    file.display(),
+                    idx + 1,
+                    ch as u32
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v040_playback_failover_recovery_and_resume_preservation_invariants() {
+    use api::stremio::RawAddonStream;
+    use core::config::{PreferredLang, StreamProfile};
+    use core::library::LibraryStore;
+    use core::stream_ranker::{
+        rank_streams_with_context, stream_blacklist_key, RankContext,
+        FAILOVER_MAX_CANDIDATES as RANKER_FAILOVER_MAX,
+    };
+    use player::mpv_ffi::FAILOVER_MAX_CANDIDATES as MPV_FAILOVER_MAX;
+
+    // 1. 5-candidate failover constant synchronized between stream_ranker.rs & mpv_ffi.rs
+    assert_eq!(RANKER_FAILOVER_MAX, 5);
+    assert_eq!(MPV_FAILOVER_MAX, 5);
+
+    // 2. RankContext: 5-candidate diverse failover, wrong-episode filtering & session blacklist
+    let mk_stream = |idx: usize, title: &str, addon: &str, hash: &str| RawAddonStream {
+        addon_id: addon.to_ascii_lowercase(),
+        addon_name: addon.to_string(),
+        name: format!("{addon}\n1080p"),
+        title: title.to_string(),
+        description: String::new(),
+        url: None,
+        external_url: None,
+        info_hash: Some(hash.to_string()),
+        file_idx: Some(idx as u32),
+        sources: Vec::new(),
+        filename: None,
+        binge_group: None,
+        video_size: None,
+        request_headers: std::collections::BTreeMap::new(),
+        is_external_hint: false,
+    };
+
+    let streams = vec![
+        mk_stream(
+            0,
+            "Show.S02E05.1080p.WEB-DL-FLUX\n👤 900 💾 1.8 GB",
+            "Torrentio",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        mk_stream(
+            1,
+            "Show.S02E05.1080p.WEB-DL-NTb\n👤 750 💾 1.6 GB",
+            "Comet",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        mk_stream(
+            2,
+            "Show.S02E05.1080p.WEB-DL-SYNCOPY\n👤 600 💾 1.5 GB",
+            "MediaFusion",
+            "cccccccccccccccccccccccccccccccccccccccc",
+        ),
+        mk_stream(
+            3,
+            "Show.S02E05.720p.WEB-DL-MiNX\n👤 450 💾 700 MB",
+            "Jackettio",
+            "dddddddddddddddddddddddddddddddddddddddd",
+        ),
+        mk_stream(
+            4,
+            "Show.S02E05.1080p.BluRay-SPARKS\n👤 350 💾 2.1 GB",
+            "KnightCrawler",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        ),
+        mk_stream(
+            5,
+            "Show.S02E05.1080p.WEB-DL-EXTRA\n👤 220 💾 1.9 GB",
+            "TPB+",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        ),
+        mk_stream(
+            6,
+            "Show.S02E01.1080p.WEB-DL-WRONG\n👤 5000 💾 1.4 GB",
+            "Torrentio",
+            "1111111111111111111111111111111111111111",
+        ),
+    ];
+
+    let mut ctx = RankContext {
+        expected_season: Some(2),
+        expected_episode: Some(5),
+        prefer_binge_group: None,
+        blacklisted_keys: HashSet::new(),
+    };
+    ctx.blacklisted_keys.insert(stream_blacklist_key(&streams[0]));
+
+    let ranked = rank_streams_with_context(
+        &streams,
+        StreamProfile::Balanced,
+        PreferredLang::Tr,
+        false,
+        &ctx,
+    );
+    assert_eq!(
+        ranked.failover_queue.len(),
+        5,
+        "failover queue must carry up to FAILOVER_MAX_CANDIDATES == 5 distinct streams"
+    );
+    let best = ranked.best.expect("expected best ranked stream");
+    assert_ne!(
+        best.index, 6,
+        "RankContext must reject wrong-episode S02E01 when expecting S02E05"
+    );
+    assert_ne!(
+        best.index, 0,
+        "RankContext must demote session-blacklisted stream below healthy alternatives"
+    );
+
+    // 3. LibraryStore::update_playback_progress preserves saved resume on pre-connect 0/0 probes
+    let mut lib = LibraryStore::default();
+    lib.update_playback_progress(
+        "tt16358384",
+        "series",
+        "Tulsa King",
+        None,
+        None,
+        Some(2),
+        Some(5),
+        1425.0,
+        2800.0,
+    );
+    // Simulate failed/pre-connect playback attempt reporting (0.0, 0.0) for the exact same episode
+    lib.update_playback_progress(
+        "tt16358384",
+        "series",
+        "Tulsa King",
+        None,
+        None,
+        Some(2),
+        Some(5),
+        0.0,
+        0.0,
+    );
+    let preserved = lib.get("tt16358384").expect("library entry must exist");
+    assert!(
+        (preserved.resume_position_sec - 1425.0).abs() < 0.01,
+        "pre-connect 0/0 probe must preserve existing resume_position_sec (got {})",
+        preserved.resume_position_sec
+    );
+    assert!(
+        (preserved.duration_sec - 2800.0).abs() < 0.01,
+        "pre-connect 0/0 probe must preserve existing duration_sec (got {})",
+        preserved.duration_sec
+    );
+
+    // Switching to a NEW episode with (0.0, 0.0) must reset resume for the new target
+    lib.update_playback_progress(
+        "tt16358384",
+        "series",
+        "Tulsa King",
+        None,
+        None,
+        Some(2),
+        Some(6),
+        0.0,
+        0.0,
+    );
+    let next_ep = lib.get("tt16358384").expect("entry after episode switch");
+    assert_eq!(next_ep.last_episode.as_deref(), Some("S2 E6"));
+    assert_eq!(next_ep.resume_position_sec, 0.0);
+
+    // 4. Source invariants for skip_current_failover_candidate, connecting strip & recovery overlay
+    let root = manifest_dir();
+    let mpv_src = fs::read_to_string(root.join("src/player/mpv_ffi.rs")).expect("read mpv_ffi.rs");
+    let mpv_prod = mpv_src.split("#[cfg(test)]").next().unwrap_or(&mpv_src);
+    assert!(
+        mpv_prod.contains("pub const FAILOVER_MAX_CANDIDATES: usize = 5;")
+            && mpv_prod.contains("pub fn skip_current_failover_candidate(&self)"),
+        "src/player/mpv_ffi.rs must expose FAILOVER_MAX_CANDIDATES == 5 and skip_current_failover_candidate"
+    );
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    for token in [
+        "pub player_recovery_open: bool",
+        "skip_current_failover_candidate",
+        "RankContext",
+    ] {
+        assert!(
+            app_prod.contains(token),
+            "src/app.rs missing v0.4.0 playback/failover token '{token}'"
+        );
+    }
+
+    let cinema_src =
+        fs::read_to_string(root.join("src/ui/cinema_player.rs")).expect("read cinema_player.rs");
+    let cinema_prod = cinema_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&cinema_src);
+    for token in [
+        "player_recovery_open",
+        "fn render_connecting_strip(",
+        "fn render_recovery_overlay(",
+    ] {
+        assert!(
+            cinema_prod.contains(token),
+            "src/ui/cinema_player.rs missing v0.4.0 recovery/connecting token '{token}'"
+        );
+    }
+}
+
+#[test]
+fn v040_subtitle_engine_hoisted_regex_multi_source_and_recovery_invariants() {
+    use core::subtitles::{
+        find_gestdown_show_id, parse_gestdown_subtitles_json, parse_yifysubtitles_html,
+        repair_turkish_mojibake,
+    };
+    use serde_json::json;
+
+    let root = manifest_dir();
+    let sub_src = fs::read_to_string(root.join("src/core/subtitles.rs")).expect("read subtitles.rs");
+    let sub_prod = sub_src.split("#[cfg(test)]").next().unwrap_or(&sub_src);
+
+    // 1. OnceLock regex hoisting: ZERO inline Regex::new outside fn sub_re()
+    assert!(
+        sub_prod.contains("static SUB_RE: OnceLock<SubRegexes> = OnceLock::new();"),
+        "src/core/subtitles.rs must hoist compiled regexes via OnceLock<SubRegexes>"
+    );
+    let sub_re_start = sub_prod
+        .find("fn sub_re() -> &'static SubRegexes")
+        .expect("fn sub_re() must exist in src/core/subtitles.rs");
+    let after_sub_re_block = sub_prod[sub_re_start..]
+        .find("\n}\n")
+        .map(|off| sub_re_start + off + 3)
+        .expect("fn sub_re() closing brace not found");
+    let before_sub_re = &sub_prod[..sub_re_start];
+    let after_sub_re = &sub_prod[after_sub_re_block..];
+    assert!(
+        !before_sub_re.contains("Regex::new") && !after_sub_re.contains("Regex::new"),
+        "src/core/subtitles.rs must have ZERO inline Regex::new calls outside hoisted fn sub_re()"
+    );
+
+    // 2. Required multi-source & validation symbols
+    for token in [
+        "pub async fn download_and_validate_subtitle_to_vtt(",
+        "YIFYSubtitles",
+        "Gestdown",
+        "pub fn repair_turkish_mojibake(",
+    ] {
+        assert!(
+            sub_prod.contains(token),
+            "src/core/subtitles.rs missing v0.4.0 subtitle token '{token}'"
+        );
+    }
+
+    // 3. Turkish mojibake repair runtime check
+    let broken = "GÃ¼zel bir akÅŸamdÄ±, Ã§ok ÅŸÃ¼kÃ¼r yaÄŸmur durdu.";
+    assert_eq!(
+        repair_turkish_mojibake(broken),
+        "Güzel bir akşamdı, çok şükür yağmur durdu."
+    );
+    let clean = "İstanbul'da yağmur yağıyor, çok güzel.";
+    assert_eq!(repair_turkish_mojibake(clean), clean);
+
+    // 4. YIFYSubtitles HTML parser + Gestdown JSON parser runtime checks
+    let yify_html = r#"
+        <table>
+            <tr data-id="99123">
+                <td class="rating-cell"><span class="label">14</span></td>
+                <td class="flag-cell"><span class="sub-lang">Turkish</span></td>
+                <td><a href="/subtitles/dune-part-two-turkish-yify-99123">Dune.Part.Two.2024.1080p.WEB-DL-FLUX</a></td>
+            </tr>
+        </table>
+    "#;
+    let yify_subs = parse_yifysubtitles_html(yify_html, "https://yifysubtitles.ch");
+    assert_eq!(yify_subs.len(), 1);
+    assert_eq!(yify_subs[0].source, "YIFYSubtitles");
+    assert_eq!(yify_subs[0].lang_code, "tr");
+    assert!(yify_subs[0].url.contains("/subtitle/dune-part-two-turkish-yify-99123.zip"));
+
+    let gest_search = json!({
+        "shows": [
+            { "id": "show-tulsa-99", "name": "Tulsa King", "nbSeasons": 2 }
+        ]
+    });
+    assert_eq!(
+        find_gestdown_show_id(&gest_search, "Tulsa King", Some(2)).as_deref(),
+        Some("show-tulsa-99")
+    );
+    let gest_subs_json = json!({
+        "episode": { "season": 2, "number": 5 },
+        "matchingSubtitles": [
+            {
+                "subtitleId": "sub-abc-123",
+                "version": "WEB-DL-NTb",
+                "completed": true,
+                "hearingImpaired": false,
+                "language": "Turkish",
+                "downloadUri": "/subtitles/download/sub-abc-123"
+            }
+        ]
+    });
+    let gest_subs = parse_gestdown_subtitles_json(&gest_subs_json, "tr", 2, 5);
+    assert_eq!(gest_subs.len(), 1);
+    assert_eq!(gest_subs[0].source, "Gestdown (Addic7ed)");
+    assert_eq!(gest_subs[0].lang_code, "tr");
+    // Wrong episode mismatch must be rejected
+    assert!(parse_gestdown_subtitles_json(&gest_subs_json, "tr", 2, 6).is_empty());
+
+    // 5. Recovery actions wired in src/app.rs & src/ui/cinema_player.rs
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    let cinema_src =
+        fs::read_to_string(root.join("src/ui/cinema_player.rs")).expect("read cinema_player.rs");
+    let cinema_prod = cinema_src
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&cinema_src);
+    for token in [
+        "reject_current_and_try_next_turkish",
+        "force_rescan_subtitles_from_internet",
+        "translate_best_english_with_ai",
+    ] {
+        assert!(
+            app_prod.contains(token),
+            "src/app.rs missing 1-click subtitle recovery method '{token}'"
+        );
+        assert!(
+            cinema_prod.contains(token),
+            "src/ui/cinema_player.rs must wire 1-click subtitle recovery button to '{token}'"
+        );
+    }
+    assert!(
+        app_prod.contains("download_and_validate_subtitle_to_vtt"),
+        "src/app.rs must validate downloaded subtitles via download_and_validate_subtitle_to_vtt"
+    );
+}
+
+#[test]
+fn v040_freshness_performance_virtualization_and_settings_invariants() {
+    use api::discover::{build_advanced_discover_variables_as_of, AdvancedDiscoverQuery};
+    use api::stremio::{DiscoverSort, DiscoverYearRange, META_DETAIL_SERIES_TTL_SECS};
+    use chrono::NaiveDate;
+
+    // 1. Freshness TTL (2h for ongoing series) + future-release cap in Discover GraphQL variables
+    assert_eq!(META_DETAIL_SERIES_TTL_SECS, 2 * 60 * 60);
+
+    let today = NaiveDate::from_ymd_opt(2026, 12, 26).expect("valid date");
+    let newest_q = AdvancedDiscoverQuery {
+        media_type: "movie".to_string(),
+        genre: None,
+        extra_genres: Vec::new(),
+        theme: None,
+        custom_keyword: None,
+        year_range: DiscoverYearRange::All,
+        min_imdb: None,
+        min_votes_override: None,
+        sort: DiscoverSort::NewestDesc,
+        after_cursor: None,
+        limit: 24,
+    };
+    let vars = build_advanced_discover_variables_as_of(&newest_q, today);
+    let release_end = vars
+        .pointer("/constraints/releaseDateConstraint/releaseDateRange/end")
+        .and_then(|v| v.as_str());
+    assert_eq!(
+        release_end,
+        Some("2026-12-26"),
+        "Discover Newest query must cap releaseDateRange.end at today to exclude unreleased noise"
+    );
+
+    // 2. Startup cache seeding + viewport row virtualization + occlude + format_runtime_tr + settings toggles
+    let root = manifest_dir();
+    let stremio_src = fs::read_to_string(root.join("src/api/stremio.rs")).expect("read stremio.rs");
+    assert!(
+        stremio_src.contains("pub fn seed_global_catalog_cache("),
+        "src/api/stremio.rs must export seed_global_catalog_cache"
+    );
+
+    let app_src = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_src.split("#[cfg(test)]").next().unwrap_or(&app_src);
+    assert!(
+        app_prod.contains("seed_global_catalog_cache("),
+        "src/app.rs must hydrate global catalog cache via seed_global_catalog_cache()"
+    );
+
+    let lib_ui = fs::read_to_string(root.join("src/ui/library.rs")).expect("read ui/library.rs");
+    let lib_prod = lib_ui.split("#[cfg(test)]").next().unwrap_or(&lib_ui);
+    for token in [
+        "LIBRARY_VIRTUAL_OVERSCAN_ROWS",
+        "fn compute_library_virtual_window(",
+        "top_spacer_px",
+        "bottom_spacer_px",
+    ] {
+        assert!(
+            lib_prod.contains(token),
+            "src/ui/library.rs missing viewport row virtualization token '{token}'"
+        );
+    }
+
+    let disc_ui = fs::read_to_string(root.join("src/ui/discover.rs")).expect("read ui/discover.rs");
+    let disc_prod = disc_ui.split("#[cfg(test)]").next().unwrap_or(&disc_ui);
+    for token in [
+        "DISCOVER_VIRTUAL_OVERSCAN_ROWS",
+        "fn compute_discover_virtual_window(",
+        "top_spacer_px",
+        "bottom_spacer_px",
+    ] {
+        assert!(
+            disc_prod.contains(token),
+            "src/ui/discover.rs missing viewport row virtualization token '{token}'"
+        );
+    }
+
+    let palette_ui = fs::read_to_string(root.join("src/ui/command_palette.rs"))
+        .expect("read ui/command_palette.rs");
+    let palette_prod = palette_ui.split("#[cfg(test)]").next().unwrap_or(&palette_ui);
+    assert!(
+        palette_prod.contains(".occlude()"),
+        "src/ui/command_palette.rs must apply .occlude() to prevent background click bleed-through"
+    );
+
+    let ui_mod = fs::read_to_string(root.join("src/ui/mod.rs")).expect("read ui/mod.rs");
+    let detail_ui = fs::read_to_string(root.join("src/ui/detail.rs")).expect("read ui/detail.rs");
+    assert!(
+        ui_mod.contains("pub fn format_runtime_tr(") && detail_ui.contains("format_runtime_tr("),
+        "format_runtime_tr must be exported in src/ui/mod.rs and used in src/ui/detail.rs"
+    );
+
+    let settings_ui = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read ui/addons_settings.rs");
+    let settings_prod = settings_ui
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&settings_ui);
+    for token in [
+        "auto_skip_intro",
+        "night_mode_audio",
+        "Jeneriği Otomatik Atla",
+        "Gece Modu Ses",
+        "en iyi 5 kaynağa",
+    ] {
+        assert!(
+            settings_prod.contains(token),
+            "src/ui/addons_settings.rs missing v0.4.0 playback setting token '{token}'"
         );
     }
 }

@@ -361,9 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn constants_match_v0_3_0_repository_contract() {
+    fn constants_match_v0_4_0_repository_contract() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(APP_VERSION, "0.3.1");
+        assert_eq!(APP_VERSION, "0.4.0");
         assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
         assert_eq!(
             GITHUB_RELEASES_API,
@@ -377,7 +377,7 @@ mod tests {
             UPDATER_USER_AGENT,
             concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.3.1");
+        assert_eq!(UPDATER_USER_AGENT, "AetherPlayer/0.4.0");
     }
 
     #[test]

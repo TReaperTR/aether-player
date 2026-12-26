@@ -1291,6 +1291,9 @@ impl LibraryStore {
         let parsed_from_raw = parse_stremio_video_id(raw_id);
         let eff_season = season.or_else(|| parsed_from_raw.map(|(s, _)| s));
         let eff_episode = episode.or_else(|| parsed_from_raw.map(|(_, e)| e));
+        let existed_same_target = self.entries.get(&id).is_some_and(|existing| {
+            existing.last_season == eff_season && existing.last_episode_num == eff_episode
+        });
         let entry = self.ensure_entry_mut(&id, media_type, title, poster, background, None, None)?;
         if let Some(tag) = format_episode_tag(eff_season, eff_episode) {
             entry.last_episode = Some(tag);
@@ -1302,14 +1305,22 @@ impl LibraryStore {
         } else if !entry.media_type.eq_ignore_ascii_case("series") {
             entry.stremio_video_id = Some(id.clone());
         }
-        if position_sec.is_finite() && position_sec >= 0.0 {
-            let pos_ms = (position_sec * 1000.0).round() as u64;
-            entry.resume_position_sec = position_sec;
-            entry.time_watched_ms = entry.time_watched_ms.max(pos_ms);
-            entry.overall_time_watched_ms = entry.overall_time_watched_ms.max(pos_ms);
-        }
-        if duration_sec.is_finite() && duration_sec > 0.0 {
-            entry.duration_sec = duration_sec;
+        let is_pre_connect_probe = (!position_sec.is_finite() || position_sec <= 0.5)
+            && (!duration_sec.is_finite() || duration_sec <= 0.5);
+        let preserve_existing_resume = existed_same_target
+            && is_pre_connect_probe
+            && entry.resume_position_sec > 2.0
+            && entry.duration_sec > 30.0;
+        if !preserve_existing_resume {
+            if position_sec.is_finite() && position_sec >= 0.0 {
+                let pos_ms = (position_sec * 1000.0).round() as u64;
+                entry.resume_position_sec = position_sec;
+                entry.time_watched_ms = entry.time_watched_ms.max(pos_ms);
+                entry.overall_time_watched_ms = entry.overall_time_watched_ms.max(pos_ms);
+            }
+            if duration_sec.is_finite() && duration_sec > 0.0 {
+                entry.duration_sec = duration_sec;
+            }
         }
         let ratio = entry.progress_ratio();
         if entry.media_type == "movie" && ratio >= 0.90 {
@@ -3141,5 +3152,122 @@ mod tests {
         assert_eq!(shared.last_episode.as_deref(), Some("S2 E6"));
         assert!(shared.collections.contains(&local_col.id));
         assert!(shared.collections.contains(&inc_col.id));
+    }
+
+    #[test]
+    fn update_playback_progress_preserves_saved_resume_on_pre_connect_calls() {
+        let mut store = LibraryStore::default();
+
+        // 1. Movie with real saved resume progress
+        store.update_playback_progress(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            None,
+            2450.0,
+            9960.0,
+        );
+        // Pre-connect (0.0, 0.0) on same movie MUST preserve saved resume & duration
+        let preserved_movie = store
+            .update_playback_progress(
+                "tt15239678",
+                "movie",
+                "Dune: Part Two",
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                0.0,
+            )
+            .expect("preserved movie entry");
+        assert!((preserved_movie.resume_position_sec - 2450.0).abs() < 0.01);
+        assert!((preserved_movie.duration_sec - 9960.0).abs() < 0.01);
+
+        // Pre-connect small jitter (0.4, 0.5) MUST also preserve saved resume & duration
+        let preserved_jitter = store
+            .update_playback_progress(
+                "tt15239678",
+                "movie",
+                "Dune: Part Two",
+                None,
+                None,
+                None,
+                None,
+                0.4,
+                0.5,
+            )
+            .expect("preserved movie jitter");
+        assert!((preserved_jitter.resume_position_sec - 2450.0).abs() < 0.01);
+        assert!((preserved_jitter.duration_sec - 9960.0).abs() < 0.01);
+
+        // Real seek back to 0.0 once duration is loaded (duration > 0.5) MUST update position
+        let seeked_zero = store
+            .update_playback_progress(
+                "tt15239678",
+                "movie",
+                "Dune: Part Two",
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                9960.0,
+            )
+            .expect("seeked to 0.0 with known duration");
+        assert!((seeked_zero.resume_position_sec - 0.0).abs() < 0.01);
+        assert!((seeked_zero.duration_sec - 9960.0).abs() < 0.01);
+
+        // 2. Series episode with saved resume progress
+        store.update_playback_progress(
+            "tt16358384",
+            "series",
+            "Tulsa King",
+            None,
+            None,
+            Some(2),
+            Some(4),
+            1180.0,
+            2400.0,
+        );
+        // Pre-connect (0.0, 0.0) on SAME (id, season, episode) — including via "id:s:e" — preserves resume!
+        let preserved_ep = store
+            .update_playback_progress(
+                "tt16358384:2:4",
+                "series",
+                "Tulsa King",
+                None,
+                None,
+                None,
+                None,
+                0.0,
+                0.0,
+            )
+            .expect("preserved same episode");
+        assert_eq!(preserved_ep.last_season, Some(2));
+        assert_eq!(preserved_ep.last_episode_num, Some(4));
+        assert!((preserved_ep.resume_position_sec - 1180.0).abs() < 0.01);
+        assert!((preserved_ep.duration_sec - 2400.0).abs() < 0.01);
+
+        // Switching to a DIFFERENT episode (S2 E5) with (0.0, 0.0) MUST reset resume_position_sec to 0.0
+        let next_ep = store
+            .update_playback_progress(
+                "tt16358384",
+                "series",
+                "Tulsa King",
+                None,
+                None,
+                Some(2),
+                Some(5),
+                0.0,
+                0.0,
+            )
+            .expect("switched to next episode");
+        assert_eq!(next_ep.last_season, Some(2));
+        assert_eq!(next_ep.last_episode_num, Some(5));
+        assert!((next_ep.resume_position_sec - 0.0).abs() < 0.01);
     }
 }

@@ -3,16 +3,68 @@ use gpui::{
     SharedString,
 };
 
-use crate::api::stremio::{parse_meta_imdb, MetaSummary};
+use crate::api::stremio::parse_meta_imdb;
 use crate::app::{ActiveInput, AetherApp, OpenDropdown, Route};
 use crate::core::library::{LibraryEntry, LibraryFilterTab, LibrarySort, WatchStatus};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    compute_responsive_poster_card_size, format_relative_time_tr, icon_close, icon_plus,
-    icon_search_glass, render_active_filter_chip, render_cinema_poster_card_sized,
-    render_dropdown_trigger, render_popover_item, render_popover_menu, render_pro_text_input,
-    render_text_tab, ProTextInputSpec,
+    compute_responsive_grid_columns, compute_responsive_poster_card_size, format_relative_time_tr,
+    icon_close, icon_plus, icon_search_glass, render_active_filter_chip,
+    render_cinema_poster_card_sized, render_dropdown_trigger, render_popover_item,
+    render_popover_menu, render_pro_text_input, render_text_tab, ProTextInputSpec,
 };
+
+/// Overscan rows kept mounted above and below the visible Library viewport so scrolling through
+/// 848+ entries stays 120Hz silky while keeping mounted cards far under the 260-image GPU LRU cap.
+const LIBRARY_VIRTUAL_OVERSCAN_ROWS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LibraryVirtualWindow {
+    first_row: usize,
+    last_row: usize,
+    top_spacer_px: f32,
+    bottom_spacer_px: f32,
+}
+
+fn compute_library_virtual_window(
+    total_items: usize,
+    cols: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    row_stride: f32,
+    overscan: usize,
+) -> Option<LibraryVirtualWindow> {
+    if total_items == 0 || cols == 0 || !row_stride.is_finite() || row_stride <= 1.0 {
+        return None;
+    }
+    let total_rows = total_items.div_ceil(cols);
+    let safe_scroll = if scroll_y.is_finite() {
+        scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_vp = if viewport_h.is_finite() && viewport_h > row_stride {
+        viewport_h
+    } else {
+        900.0_f32.max(row_stride)
+    };
+    let raw_first = (safe_scroll / row_stride).floor() as usize;
+    let first_row = raw_first.saturating_sub(overscan).min(total_rows - 1);
+    let raw_last = ((safe_scroll + safe_vp) / row_stride).ceil() as usize;
+    let last_row = raw_last
+        .saturating_add(overscan)
+        .max(first_row)
+        .min(total_rows - 1);
+    let top_spacer_px = (first_row as f32) * row_stride;
+    let remaining_rows = total_rows.saturating_sub(last_row + 1);
+    let bottom_spacer_px = (remaining_rows as f32) * row_stride;
+    Some(LibraryVirtualWindow {
+        first_row,
+        last_row,
+        top_spacer_px,
+        bottom_spacer_px,
+    })
+}
 
 /// Clean 7-tab Library navigation bar (borderless text tabs — ZERO pill soup!).
 const LIBRARY_TOOLBAR_TABS: &[(&str, LibraryFilterTab)] = &[
@@ -24,22 +76,6 @@ const LIBRARY_TOOLBAR_TABS: &[(&str, LibraryFilterTab)] = &[
     ("İzleyeceğim", LibraryFilterTab::Planned),
     ("Favoriler", LibraryFilterTab::Favorites),
 ];
-
-fn entry_to_summary(entry: &LibraryEntry) -> MetaSummary {
-    MetaSummary {
-        id: entry.id.clone(),
-        media_type: entry.media_type.clone(),
-        name: entry.title.clone(),
-        poster: entry.poster.clone(),
-        background: entry.background.clone(),
-        logo: None,
-        description: None,
-        release_info: entry.year.clone(),
-        imdb_rating: entry.imdb_rating.clone(),
-        genres: Vec::new(),
-        runtime: None,
-    }
-}
 
 fn entry_editorial_subtitle(entry: &LibraryEntry) -> String {
     let progress = entry.progress_ratio();
@@ -90,15 +126,14 @@ fn entry_editorial_subtitle(entry: &LibraryEntry) -> String {
 ///   dropdowns `Tip`, `Koleksiyon` [with `+ Yeni Liste` inside!], `Sırala` on right — search input lives
 ///   in the spacious top header bar so 3-digit tab counts NEVER collide with dropdowns!)
 /// - >= 85% pure spacious artwork using `render_cinema_poster_card` (click -> Movie/Series Detail!)
-/// - O(1) memoized counts & filtered slice + paginated 60-card chunks for 120fps on 839+ items!
+/// - O(1) memoized counts & cached filtered `MetaSummary` slice + Viewport Row Virtualization for 120fps on 848+ items!
 pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let counts = app.library_counts();
+    let summaries = app.filtered_library_summaries();
     let entries = app.filtered_library_entries();
-    let total_entries = entries.len();
-    let visible_count = app.library_visible_limit.max(60).min(total_entries);
-    let visible_entries = &entries[..visible_count];
-    let has_more_entries = visible_count < total_entries;
+    let total_entries = summaries.len().min(entries.len());
     let is_auth = app.session.is_authenticated();
+    let is_compact_toolbar = app.viewport_width_px < 1380.0;
 
     let type_open = app.open_dropdown == OpenDropdown::LibraryType;
     let col_open = app.open_dropdown == OpenDropdown::LibraryCollection;
@@ -154,27 +189,36 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
         } else {
             render_authenticated_account_bar(app, counts.stremio_library, show_stats_btn, t, cx)
         })
-        // 2. ONE Single Clean 48px Sticky Toolbar (OUTSIDE smooth-scroll viewport so popovers NEVER clip!)
+        // 2. Clean Responsive Sticky Toolbar (wraps cleanly at 1280px; OUTSIDE smooth-scroll so popovers NEVER clip!)
         .child(
             div()
                 .flex_shrink_0()
                 .w_full()
-                .h(t.s(48.0))
+                .min_h(t.s(48.0))
                 .px(t.s(28.0))
+                .py(t.s(6.0))
                 .border_b_1()
                 .border_color(t.border_hairline)
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(t.s(12.0))
+                .gap_x(t.s(12.0))
+                .gap_y(t.s(6.0))
                 // Left: 7 Borderless Text Tabs with subtle active underline & muted counts
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(t.s(8.0))
+                        .gap_x(if is_compact_toolbar {
+                            t.s(6.0)
+                        } else {
+                            t.s(8.0)
+                        })
+                        .gap_y(px(2.0))
                         .min_w_0()
                         .children(LIBRARY_TOOLBAR_TABS.iter().map(|&(label, tab)| {
                             let active = app.library_filter.tab == tab;
@@ -194,14 +238,14 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                             )
                         })),
                 )
-                // Right: 3 Quiet Dropdowns (Tip, Koleksiyon, Sırala) with clean breathing room
+                // Right: 3 Quiet Dropdowns (Tip, Koleksiyon, Sırala) wrapping gracefully at 1280px
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(t.s(7.0))
-                        .flex_shrink_0()
                         // Dropdown 1: Tip
                         .child(
                             div()
@@ -223,7 +267,7 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                     el.child(render_popover_menu(
                                         "lib-popover-type",
                                         t.s(192.0),
-                                        true,
+                                        !is_compact_toolbar,
                                         t,
                                         div()
                                             .flex()
@@ -290,7 +334,7 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                     el.child(render_popover_menu(
                                         "lib-popover-collection",
                                         t.s(252.0),
-                                        true,
+                                        !is_compact_toolbar,
                                         t,
                                         div()
                                             .flex()
@@ -606,7 +650,7 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                     ),
             )
         })
-        // 4. Spacious Artwork-First Poster Grid (>= 85% pure cinema artwork, O(1) paginated!)
+        // 4. Spacious Artwork-First Virtualized Poster Grid (0 VRAM thrash on 848+ items!)
         .child(
             div()
                 .id("library-scroll-root")
@@ -620,7 +664,6 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                 .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                     if this.library_scroll.on_vertical_wheel(ev) {
                         this.dismiss_hover_stage_if_unpinned(cx);
-                        this.maybe_expand_library_visible_limit(cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -630,9 +673,9 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                         .w_full()
                         .flex_shrink_0()
                         .px(t.s(28.0))
-                        .py(t.s(22.0))
+                        .pt(t.s(22.0))
                         .pb(t.s(64.0))
-                        .child(if entries.is_empty() {
+                        .child(if total_entries == 0 {
                             div()
                                 .w_full()
                                 .py(t.s(84.0))
@@ -684,27 +727,74 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                 )
                                 .into_any_element()
                         } else {
+                            let cols = compute_responsive_grid_columns(app.viewport_width_px, t)
+                                .max(1);
                             let (card_w, poster_h) =
                                 compute_responsive_poster_card_size(app.viewport_width_px, t);
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(t.s(28.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap_x(t.s(16.0))
-                                        .gap_y(t.s(22.0))
-                                        .children(visible_entries.iter().enumerate().map(
-                                            |(idx, entry)| {
-                                                let summary = entry_to_summary(entry);
+
+                            let handle = app.library_scroll.handle();
+                            let raw_scroll_y = (-handle.offset().y.as_f32()).max(0.0);
+                            let top_pad_px = t.s(22.0).as_f32();
+                            let grid_scroll_y = (raw_scroll_y - top_pad_px).max(0.0);
+                            let handle_vp_h = handle.bounds().size.height.as_f32();
+                            let viewport_h = if handle_vp_h.is_finite() && handle_vp_h > 64.0 {
+                                handle_vp_h
+                            } else if app.viewport_height_px.is_finite()
+                                && app.viewport_height_px > 200.0
+                            {
+                                app.viewport_height_px
+                            } else {
+                                900.0
+                            };
+
+                            let card_height = poster_h.as_f32() + (48.0 * t.factor).round();
+                            let row_gap = (22.0 * t.factor).round();
+                            let row_stride = card_height + row_gap;
+                            let col_gap = t.s(16.0);
+
+                            let window = compute_library_virtual_window(
+                                total_entries,
+                                cols,
+                                grid_scroll_y,
+                                viewport_h,
+                                row_stride,
+                                LIBRARY_VIRTUAL_OVERSCAN_ROWS,
+                            );
+
+                            let mut grid_col = div().w_full().flex().flex_col();
+                            if let Some(win) = window {
+                                if win.top_spacer_px > 0.0 {
+                                    grid_col = grid_col.child(
+                                        div()
+                                            .w_full()
+                                            .h(px(win.top_spacer_px))
+                                            .flex_shrink_0(),
+                                    );
+                                }
+                                for row_idx in win.first_row..=win.last_row {
+                                    let start = row_idx * cols;
+                                    let end = (start + cols).min(total_entries);
+                                    if start >= end {
+                                        break;
+                                    }
+                                    grid_col = grid_col.child(
+                                        div()
+                                            .id(SharedString::from(format!("lib-vrow-{row_idx}")))
+                                            .w_full()
+                                            .h(px(row_stride))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_start()
+                                            .gap(col_gap)
+                                            .children((start..end).map(|idx| {
+                                                let summary = &summaries[idx];
+                                                let entry = &entries[idx];
                                                 let sub = entry_editorial_subtitle(entry);
                                                 let progress = entry.progress_ratio();
                                                 render_cinema_poster_card_sized(
-                                                    &format!("lib-card-{idx}-{}", entry.id),
-                                                    &summary,
+                                                    &format!("lib-card-{idx}-{}", summary.id),
+                                                    summary,
                                                     (progress > 0.01).then_some(progress),
                                                     Some(sub),
                                                     card_w,
@@ -712,38 +802,20 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                                     t,
                                                     cx,
                                                 )
-                                            },
-                                        )),
-                                )
-                                .when(has_more_entries, |el| {
-                                    el.child(
-                                        div().flex().justify_center().pt(t.s(4.0)).child(
-                                            div()
-                                                .id("lib-load-more-btn")
-                                                .h(t.s(38.0))
-                                                .px(t.s(22.0))
-                                                .rounded(px(8.0))
-                                                .bg(t.bg_control)
-                                                .border_1()
-                                                .border_color(t.border_subtle)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(t.s(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text_primary)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(hover_surface))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.load_more_library_items(cx);
-                                                }))
-                                                .child(format!(
-                                                    "Daha Fazla Göster ({visible_count} / {total_entries})"
-                                                )),
-                                        ),
-                                    )
-                                })
-                                .into_any_element()
+                                            })),
+                                    );
+                                }
+                                if win.bottom_spacer_px > 0.0 {
+                                    grid_col = grid_col.child(
+                                        div()
+                                            .w_full()
+                                            .h(px(win.bottom_spacer_px))
+                                            .flex_shrink_0(),
+                                    );
+                                }
+                            }
+
+                            grid_col.into_any_element()
                         }),
                 ),
         )
@@ -825,16 +897,19 @@ fn render_slim_guest_connect_bar(
         return div()
             .flex_shrink_0()
             .w_full()
-            .h(t.s(52.0))
+            .min_h(t.s(52.0))
             .px(t.s(28.0))
+            .py(t.s(8.0))
             .bg(rgba(0xffffff06))
             .border_b_1()
             .border_color(t.border_hairline)
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(t.s(14.0))
+            .gap_x(t.s(14.0))
+            .gap_y(t.s(8.0))
             .child(
                 div()
                     .flex()
@@ -933,19 +1008,28 @@ fn render_slim_guest_connect_bar(
             .into_any_element();
     }
 
+    let search_w = if app.viewport_width_px < 1360.0 {
+        t.s(152.0)
+    } else {
+        t.s(164.0)
+    };
+
     div()
         .flex_shrink_0()
         .w_full()
-        .h(t.s(52.0))
+        .min_h(t.s(52.0))
         .px(t.s(28.0))
+        .py(t.s(8.0))
         .bg(rgba(0xffffff05))
         .border_b_1()
         .border_color(t.border_hairline)
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(t.s(16.0))
+        .gap_x(t.s(14.0))
+        .gap_y(t.s(8.0))
         // Left: Standardized 19px Semibold title + quiet single-line Stremio connect prompt
         .child(
             div()
@@ -994,12 +1078,12 @@ fn render_slim_guest_connect_bar(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(t.s(8.0))
-                .flex_shrink_0()
                 .child(render_library_search_input(
                     app,
-                    t.s(164.0),
+                    search_w,
                     t.s(32.0),
                     t,
                     cx,
@@ -1119,18 +1203,27 @@ fn render_authenticated_account_bar(
         .unwrap_or_else(|| "Henüz eşitlenmedi".to_string());
     let control_hover = t.bg_control_hover;
 
+    let search_w = if app.viewport_width_px < 1360.0 {
+        t.s(176.0)
+    } else {
+        t.s(210.0)
+    };
+
     div()
         .flex_shrink_0()
         .w_full()
-        .h(t.s(44.0))
+        .min_h(t.s(44.0))
         .px(t.s(28.0))
+        .py(t.s(6.0))
         .border_b_1()
         .border_color(t.border_hairline)
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(t.s(14.0))
+        .gap_x(t.s(14.0))
+        .gap_y(t.s(6.0))
         .child(
             div()
                 .flex()
@@ -1173,12 +1266,12 @@ fn render_authenticated_account_bar(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(t.s(8.0))
-                .flex_shrink_0()
                 .child(render_library_search_input(
                     app,
-                    t.s(210.0),
+                    search_w,
                     t.s(30.0),
                     t,
                     cx,
@@ -1920,7 +2013,7 @@ fn render_library_stats_modal(
 
 #[cfg(test)]
 mod tests {
-    use super::format_avg_rating_tr;
+    use super::{compute_library_virtual_window, format_avg_rating_tr};
 
     #[test]
     fn average_rating_formats_turkish_decimal_and_dash_fallback() {
@@ -1928,5 +2021,49 @@ mod tests {
         assert_eq!(format_avg_rating_tr(Some(10.0)), "10,0 / 10");
         assert_eq!(format_avg_rating_tr(None), "\u{2014}");
         assert_eq!(format_avg_rating_tr(Some(f32::NAN)), "\u{2014}");
+    }
+
+    #[test]
+    fn library_virtual_window_keeps_848_items_below_gpu_lru_cap() {
+        let total_items: usize = 848;
+        let cols: usize = 8;
+        let total_rows = total_items.div_ceil(cols); // 106
+        let stride = 357.0;
+
+        // Top of 848-item library
+        let top = compute_library_virtual_window(total_items, cols, 0.0, 900.0, stride, 2)
+            .expect("window");
+        assert_eq!(top.first_row, 0);
+        assert_eq!(top.last_row, 5);
+        assert_eq!(top.top_spacer_px, 0.0);
+        let mounted_top = top.last_row - top.first_row + 1;
+        assert!(mounted_top * cols < 100, "must stay far below 260-image LRU cap");
+        assert!(
+            ((top.top_spacer_px + mounted_top as f32 * stride + top.bottom_spacer_px)
+                - (total_rows as f32 * stride))
+                .abs()
+                < 0.01
+        );
+
+        // Deep mid-scroll (~row 60)
+        let mid = compute_library_virtual_window(total_items, cols, 21420.0, 900.0, stride, 2)
+            .expect("window");
+        assert_eq!(mid.first_row, 58);
+        assert_eq!(mid.last_row, 65);
+        let mounted_mid = mid.last_row - mid.first_row + 1;
+        assert!(mounted_mid * cols < 100, "must stay far below 260-image LRU cap");
+        assert!(
+            ((mid.top_spacer_px + mounted_mid as f32 * stride + mid.bottom_spacer_px)
+                - (total_rows as f32 * stride))
+                .abs()
+                < 0.01
+        );
+
+        // Bottom overscroll clamp
+        let end = compute_library_virtual_window(total_items, cols, 99999.0, 900.0, stride, 2)
+            .expect("window");
+        assert_eq!(end.first_row, total_rows - 1);
+        assert_eq!(end.last_row, total_rows - 1);
+        assert_eq!(end.bottom_spacer_px, 0.0);
     }
 }

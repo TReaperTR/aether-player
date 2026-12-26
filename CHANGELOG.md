@@ -4,6 +4,35 @@ All notable changes to **AetherPlayer** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **Turbo Parallel AI Subtitle Engine — 15x–30x Faster Episode Translation (`src/core/ai_subtitles.rs`, `src/app.rs`, `src/ui/addons_settings.rs`)**:
+  - **Gemini Zero-Overhead `thinkingConfig`**: Automatically tunes `thinkingBudget: 0` for `gemini-2.5-flash*`, `thinkingBudget: 128` for `gemini-2.5-pro*`, and `thinkingLevel: "minimal"` for `gemini-3*`, with automatic HTTP 400 retry without `thinkingConfig` for custom/legacy models.
+  - **Compact Ultra-Low-Token `id|text` Protocol**: Encodes cloud LLM subtitle batches (`Gemini`, `OpenRouter`, `OpenAiCompatible`, `Groq`) as compact `<id>|<text>` lines with multiline sentinel restoration (~45–50% fewer output tokens) while preserving HTML tags (`<i>`/`<b>`) and full JSON fallback parsing.
+  - **Whole-Episode Deduplication & Playback-Cursor Priority Ordering**: Collapses repeated dialogue cues across an episode and translates starting right at the active playback timestamp (`time_pos > 1.0`) so live Turkish subtitles appear in ~1 second before rippling forward and backfilling earlier cues.
+  - **True Parallel Bounded-Concurrency Pipeline + Adaptive 429 AIMD**: Runs Phase 2 batches concurrently (`FuturesUnordered`, up to 5 parallel waves on Gemini/OpenRouter/OpenAI, 4 on Reverso/Google, 3 on Groq, 2 on local runtimes) with HTTP/2 pooling, instant cooperative cancellation, `Auto` failover across workers, and Gemini speed preset chips (`gemini-2.5-flash`, `gemini-2.5-flash-lite`) in `Ayarlar -> AI Altyazı`.
+- **Smart Play 5× Failover & Interactive Source / Episode Recovery (`src/core/stream_ranker.rs`, `src/player/mpv_ffi.rs`, `src/app.rs`, `src/ui/cinema_player.rs`)**:
+  - **5-Candidate Diverse Failover Queue (`FAILOVER_MAX_CANDIDATES = 5`)**: Expands automatic stream failover from 3 to 5 distinct sources across addons, transports, and release groups with context-aware `RankContext` ranking (wrong-episode rejection, binge-group continuity, and session blacklisting).
+  - **Instant Source Skip & Calm Connecting Strip**: Added `skip_current_failover_candidate()` wired to the floating `render_connecting_strip` (`Sonraki Kaynağı Dene` + `Kaynak / Bölüm Seç`) so users never wait on slow peers.
+  - **Unified Interactive Recovery Overlay (`Kaynaklar` / `render_recovery_overlay`)**: Always-accessible in-player Source & Episode Recovery drawer (`player_recovery_open`) with ranked streams, 1-click refresh, episode switching, and automatic launch if all 5 failover candidates fail.
+- **Self-Healing Multi-Source Turkish Subtitles (`src/core/subtitles.rs`, `src/app.rs`, `src/ui/cinema_player.rs`)**:
+  - **4+ Free Subtitle Sources**: Added **YIFYSubtitles** (movies with automatic `.zip` extraction & referer handling) and **Gestdown / Addic7ed** (strict season/episode series matching) alongside OpenSubtitles v3, TheSubtitleDB, and user addons.
+  - **Download Validation & Turkish Mojibake Repair**: Every fetched subtitle passes through `download_and_validate_subtitle_to_vtt` and `repair_turkish_mojibake` to reject HTML error pages/empty payloads and fix garbled UTF-8/Windows-1254 Turkish characters automatically.
+  - **1-Click Subtitle Studio Recovery & Inline Sync Bar**: Added always-available **"Bozuk / Uyumsuz? Sonrakini Dene"** (`reject_current_and_try_next_turkish`), **"İnternetten Yeniden Ara"** (`force_rescan_subtitles_from_internet`), **"En İyi İngilizceyi AI ile Çevir"** (`translate_best_english_with_ai`), and an inline `-0.5s / -0.1s / Sıfırla / +0.1s / +0.5s` sync strip.
+  - **Zero-Allocation Regex Hoisting**: Hoisted all compiled subtitle regexes into a single `OnceLock<SubRegexes>` (`sub_re()`) with zero inline `Regex::new` calls in hot parsing/scoring paths.
+- **Fresh Catalogs & Discovery Upgrade (`src/api/stremio.rs`, `src/api/discover.rs`, `src/ui/discover.rs`)**:
+  - **2h Series / 24h Movie Freshness TTL & Future-Release Date Cap**: Refreshes ongoing series detail metadata every 2 hours (`META_DETAIL_SERIES_TTL_SECS`), caps `Newest` / recent IMDb Discover queries at today's date (`build_advanced_discover_variables_as_of`) to exclude unreleased future clutter, and seeds startup catalogs once without redundant disk reads (`seed_global_catalog_cache`).
+  - **1-Click Mood Chips & Filter-Aware `Ne İzlesem?`**: Added a quick theme/mood strip to `Keşfet`, cleaner `1280px` toolbar wrapping, and filter-aware `Ne İzlesem?` random recommendations.
+- **120Hz Viewport Row Virtualization (`src/ui/library.rs`, `src/ui/discover.rs`)**:
+  - Virtualized large Library and Discover poster walls to mount only visible rows plus a 2-row overscan window (`compute_library_virtual_window`, `compute_discover_virtual_window`), keeping 120Hz scrolling fluid on massive libraries.
+
+### Fixed
+- **Resume Position Preservation on Pre-Connect Probes (`src/core/library.rs`)**: Prevented failed/pre-connect `(0.0s, 0.0s)` stream probes on the same movie/episode from wiping saved `resume_position_sec` and `duration_sec`, while properly resetting progress when switching to a new episode.
+- **Settings, Responsive Layout & Overlay Polish (`src/ui/addons_settings.rs`, `src/ui/command_palette.rs`, `src/ui/shell.rs`, `src/ui/detail.rs`, `src/ui/mod.rs`)**:
+  - Exposed **`Gece Modu Ses (Dengeli Dinamik)`** (`night_mode_audio`) and **`Jeneriği Otomatik Atla`** (`auto_skip_intro`) toggles plus updated 5-source failover copy in `Ayarlar -> Oynatma & GPU`.
+  - Added `.occlude()` backdrop isolation to Command Palette (`command_palette.rs`), Turkish runtime formatting (`format_runtime_tr`: `2 sa 46 dk`), and refined `1280px` topbar search sizing to eliminate clipping.
+
 ## [0.3.1] - 2026-12-26
 
 ### Added

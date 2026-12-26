@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use futures::future::{join_all, select_ok};
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
@@ -40,6 +40,9 @@ pub const SEARCH_ADDON_TIMEOUT_SECS: u64 = 5;
 pub const SEARCH_STAGE2_ADDON_TIMEOUT_MS: u64 = 3000;
 pub const STAGE1_SEARCH_CACHE_TTL_SECS: u64 = 15 * 60;
 pub const STAGE1_SEARCH_CACHE_MAX_ENTRIES: usize = 64;
+pub const META_DETAIL_SERIES_TTL_SECS: i64 = 2 * 60 * 60;
+pub const META_DETAIL_MOVIE_TTL_SECS: i64 = 24 * 60 * 60;
+const CATALOG_CACHE_MAX_DETAILS: usize = 60;
 pub const HEALTH_SCAN_TIMEOUT_SECS: u64 = 6;
 pub const HEALTH_SLOW_THRESHOLD_MS: u64 = 1500;
 const CATALOG_CACHE_DISK_DEBOUNCE_MS: u64 = 250;
@@ -1408,11 +1411,14 @@ impl DiscoverYearRange {
             return true;
         }
         let Some(y) = year else { return false };
+        let current_year = Utc::now().date_naive().year() as u32;
         match self {
             DiscoverYearRange::All => true,
-            DiscoverYearRange::Recent2025_2026 => (2025..=2027).contains(&y),
+            DiscoverYearRange::Recent2025_2026 => {
+                (2025..=current_year.clamp(2025, 2026)).contains(&y)
+            }
             DiscoverYearRange::Years2023_2024 => (2023..=2024).contains(&y),
-            DiscoverYearRange::Decade2020s => (2020..=2029).contains(&y),
+            DiscoverYearRange::Decade2020s => (2020..=current_year.clamp(2020, 2029)).contains(&y),
             DiscoverYearRange::Decade2010s => (2010..=2019).contains(&y),
             DiscoverYearRange::Decade2000s => (2000..=2009).contains(&y),
             DiscoverYearRange::Classics => y < 2000,
@@ -1768,9 +1774,57 @@ fn normalize_detail_trailers(detail: &mut MetaDetail) {
 
 const META_DETAIL_MEM_CACHE_MAX: usize = 128;
 
+static GLOBAL_CATALOG_CACHE: OnceLock<RwLock<CatalogCache>> = OnceLock::new();
+static META_DETAIL_MEM_CACHE: OnceLock<parking_lot::Mutex<MetaDetailMemCache>> = OnceLock::new();
+
 fn global_catalog_cache() -> &'static RwLock<CatalogCache> {
-    static CACHE: OnceLock<RwLock<CatalogCache>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(CatalogCache::load()))
+    GLOBAL_CATALOG_CACHE.get_or_init(|| RwLock::new(CatalogCache::load()))
+}
+
+fn seed_catalog_cache_slot(slot: &OnceLock<RwLock<CatalogCache>>, cache: CatalogCache) -> bool {
+    match slot.set(RwLock::new(cache)) {
+        Ok(()) => true,
+        Err(rejected) => {
+            let replacement = rejected.into_inner();
+            if let Some(lock) = slot.get() {
+                *lock.write() = replacement;
+            }
+            false
+        }
+    }
+}
+
+/// Seeds the process-wide `CatalogCache` from already-loaded startup data (e.g. `PreloadedStartupData`)
+/// so `catalog_cache.json` is never read and parsed from disk twice at startup.
+///
+/// If the in-memory `MetaDetail` cache was already initialized, re-hydrates it from `cache`
+/// preserving per-entry freshness timestamps.
+pub fn seed_global_catalog_cache(cache: CatalogCache) {
+    let _ = seed_catalog_cache_slot(&GLOBAL_CATALOG_CACHE, cache);
+    if let Some(mem) = META_DETAIL_MEM_CACHE.get() {
+        let disk = global_catalog_cache().read();
+        let mut guard = mem.lock();
+        hydrate_meta_detail_mem_cache_from_catalog(&mut guard, &disk);
+    }
+}
+
+fn meta_detail_ttl(media_type: &str) -> chrono::Duration {
+    if media_type.eq_ignore_ascii_case("series") {
+        chrono::Duration::seconds(META_DETAIL_SERIES_TTL_SECS)
+    } else {
+        chrono::Duration::seconds(META_DETAIL_MOVIE_TTL_SECS)
+    }
+}
+
+fn is_cached_at_stale(
+    media_type: &str,
+    cached_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(ts) = cached_at else {
+        return true;
+    };
+    now.signed_duration_since(ts) >= meta_detail_ttl(media_type)
 }
 
 static CATALOG_CACHE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -1815,31 +1869,130 @@ fn schedule_catalog_cache_disk_save() {
     });
 }
 
-fn meta_detail_mem_cache() -> &'static RwLock<HashMap<String, MetaDetail>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, MetaDetail>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
+#[derive(Debug, Clone)]
+struct MetaDetailMemEntry {
+    detail: MetaDetail,
+    cached_at: Option<DateTime<Utc>>,
+    last_access_tick: u64,
+}
+
+#[derive(Debug, Default)]
+struct MetaDetailMemCache {
+    entries: HashMap<String, MetaDetailMemEntry>,
+    tick: u64,
+}
+
+impl MetaDetailMemCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn insert_with_timestamp(
+        &mut self,
+        key: String,
+        detail: MetaDetail,
+        cached_at: Option<DateTime<Utc>>,
+    ) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= META_DETAIL_MEM_CACHE_MAX {
+                let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by(|(ka, va), (kb, vb)| {
+                        va.last_access_tick
+                            .cmp(&vb.last_access_tick)
+                            .then_with(|| {
+                                let ta = va.cached_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                                let tb = vb.cached_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                                ta.cmp(&tb)
+                            })
+                            .then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&lru_key);
+            }
+        }
+        let tick = self.next_tick();
+        self.entries.insert(
+            key,
+            MetaDetailMemEntry {
+                detail,
+                cached_at,
+                last_access_tick: tick,
+            },
+        );
+    }
+
+    fn get_and_touch(&mut self, key: &str) -> Option<MetaDetail> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_access_tick = tick;
+        Some(entry.detail.clone())
+    }
+
+    fn is_stale_at(&self, media_type: &str, key: &str, now: DateTime<Utc>) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return true;
+        };
+        is_cached_at_stale(media_type, entry.cached_at, now)
+    }
+}
+
+fn hydrate_meta_detail_mem_cache_from_catalog(mem: &mut MetaDetailMemCache, disk: &CatalogCache) {
+    mem.entries.clear();
+    mem.tick = 0;
+
+    if let Some(ref bundle) = disk.home_bundle {
+        if let Some(ref hero) = bundle.hero {
+            let mut h = hero.clone();
+            normalize_detail_trailers(&mut h);
+            let key = meta_detail_cache_key(&h.media_type, &h.id);
+            let ts = disk.detail_cached_at.get(&key).copied();
+            mem.insert_with_timestamp(key, h, ts);
+        }
+        for slide in &bundle.hero_slides {
+            let mut s = slide.clone();
+            normalize_detail_trailers(&mut s);
+            let key = meta_detail_cache_key(&s.media_type, &s.id);
+            let ts = disk.detail_cached_at.get(&key).copied();
+            mem.insert_with_timestamp(key, s, ts);
+        }
+    }
+
+    let mut disk_entries: Vec<(&String, &MetaDetail, Option<DateTime<Utc>>)> = disk
+        .details
+        .iter()
+        .map(|(k, v)| (k, v, disk.detail_cached_at.get(k).copied()))
+        .collect();
+    // Hydrate oldest first so newer entries receive higher LRU ticks.
+    disk_entries.sort_by(|a, b| {
+        let ta = a.2.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let tb = b.2.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        ta.cmp(&tb).then_with(|| a.0.cmp(b.0))
+    });
+
+    for (k, v, ts) in disk_entries {
+        let mut d = v.clone();
+        normalize_detail_trailers(&mut d);
+        mem.insert_with_timestamp(k.clone(), d, ts);
+    }
+}
+
+fn meta_detail_mem_cache() -> &'static parking_lot::Mutex<MetaDetailMemCache> {
+    META_DETAIL_MEM_CACHE.get_or_init(|| {
         // Hydrate ONCE from disk-backed CatalogCache so `cached_meta_detail()` is strictly
         // O(1) RAM-only (0ms, zero UI-thread disk I/O on misses!).
-        let mut map = HashMap::new();
+        let mut mem = MetaDetailMemCache::default();
         let disk = global_catalog_cache().read();
-        if let Some(ref bundle) = disk.home_bundle {
-            if let Some(ref hero) = bundle.hero {
-                let mut h = hero.clone();
-                normalize_detail_trailers(&mut h);
-                map.insert(meta_detail_cache_key(&h.media_type, &h.id), h);
-            }
-            for slide in &bundle.hero_slides {
-                let mut s = slide.clone();
-                normalize_detail_trailers(&mut s);
-                map.insert(meta_detail_cache_key(&s.media_type, &s.id), s);
-            }
-        }
-        for (k, v) in &disk.details {
-            let mut d = v.clone();
-            normalize_detail_trailers(&mut d);
-            map.insert(k.clone(), d);
-        }
-        RwLock::new(map)
+        hydrate_meta_detail_mem_cache_from_catalog(&mut mem, &disk);
+        parking_lot::Mutex::new(mem)
     })
 }
 
@@ -1852,21 +2005,42 @@ fn meta_detail_cache_key(media_type: &str, id: &str) -> String {
     format!("{mt}:{}", id.trim())
 }
 
-fn put_meta_detail_mem_cache(mut detail: MetaDetail) {
+fn put_meta_detail_mem_cache_at(mut detail: MetaDetail, cached_at: Option<DateTime<Utc>>) {
     normalize_detail_trailers(&mut detail);
     let key = meta_detail_cache_key(&detail.media_type, &detail.id);
-    let mut guard = meta_detail_mem_cache().write();
-    if guard.len() >= META_DETAIL_MEM_CACHE_MAX && !guard.contains_key(&key) {
-        if let Some(drop_key) = guard.keys().next().cloned() {
-            guard.remove(&drop_key);
-        }
-    }
-    guard.insert(key, detail);
+    meta_detail_mem_cache()
+        .lock()
+        .insert_with_timestamp(key, detail, cached_at);
+}
+
+fn put_meta_detail_mem_cache(detail: MetaDetail) {
+    put_meta_detail_mem_cache_at(detail, Some(Utc::now()));
 }
 
 fn get_meta_detail_mem_cache(media_type: &str, id: &str) -> Option<MetaDetail> {
     let key = meta_detail_cache_key(media_type, id);
-    meta_detail_mem_cache().read().get(&key).cloned()
+    meta_detail_mem_cache().lock().get_and_touch(&key)
+}
+
+/// Returns `true` when the cached `MetaDetail` for `(media_type, id)` is absent, lacks a
+/// per-entry timestamp (legacy disk cache), or has exceeded its freshness TTL
+/// (`2 hours` for `series`, `24 hours` for `movie`).
+///
+/// Note: `StremioClient::cached_meta_detail` still returns stale entries for instant `0ms` UI
+/// hydration while callers / `fetch_meta_detail_fast` refresh them from network.
+pub fn is_meta_detail_stale(media_type: &str, id: &str) -> bool {
+    let key = meta_detail_cache_key(media_type, id);
+    meta_detail_mem_cache()
+        .lock()
+        .is_stale_at(media_type, &key, Utc::now())
+}
+
+fn fresh_cached_meta_detail_for_fast(media_type: &str, id: &str) -> Option<MetaDetail> {
+    if is_meta_detail_stale(media_type, id) {
+        return None;
+    }
+    let cached = get_meta_detail_mem_cache(media_type, id)?;
+    has_rich_preview_metadata(&cached).then_some(cached)
 }
 
 fn has_rich_preview_metadata(detail: &MetaDetail) -> bool {
@@ -1879,7 +2053,9 @@ fn has_rich_preview_metadata(detail: &MetaDetail) -> bool {
 
 /// Clears the process-wide in-memory `MetaDetail` fast preview cache (primarily for tests).
 pub fn clear_meta_detail_mem_cache() {
-    meta_detail_mem_cache().write().clear();
+    let mut guard = meta_detail_mem_cache().lock();
+    guard.entries.clear();
+    guard.tick = 0;
 }
 
 /// Persistent local Cinemeta catalog & detail cache (`%APPDATA%\aether-gpui\catalog_cache.json`)
@@ -1890,8 +2066,16 @@ pub struct CatalogCache {
     pub home_bundle: Option<HomeCatalogBundle>,
     #[serde(default)]
     pub details: HashMap<String, MetaDetail>,
+    #[serde(default)]
+    pub detail_cached_at: HashMap<String, DateTime<Utc>>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+    #[serde(skip)]
+    detail_access_ticks: HashMap<String, u64>,
+    #[serde(skip)]
+    detail_last_used: HashMap<String, (DateTime<Utc>, u64)>,
+    #[serde(skip)]
+    access_tick_seq: u64,
 }
 
 impl CatalogCache {
@@ -1924,16 +2108,86 @@ impl CatalogCache {
         Ok(())
     }
 
-    pub fn put_detail(&mut self, mut detail: MetaDetail) {
+    pub fn put_detail(&mut self, detail: MetaDetail) {
+        self.put_detail_at(detail, Utc::now());
+    }
+
+    /// Stores `detail` with an explicit freshness timestamp and enforces `CATALOG_CACHE_MAX_DETAILS`
+    /// using true oldest-entry / LRU eviction (never arbitrary HashMap key order).
+    pub fn put_detail_at(&mut self, mut detail: MetaDetail, cached_at: DateTime<Utc>) {
         normalize_detail_trailers(&mut detail);
         let key = meta_detail_cache_key(&detail.media_type, &detail.id);
-        self.details.insert(key, detail);
-        if self.details.len() > 60 {
-            if let Some(drop_key) = self.details.keys().next().cloned() {
-                self.details.remove(&drop_key);
+        if !self.details.contains_key(&key) {
+            while self.details.len() >= CATALOG_CACHE_MAX_DETAILS {
+                let Some(evict_key) = self
+                    .details
+                    .keys()
+                    .min_by(|ka, kb| {
+                        let rec_a = self.detail_last_used.get(*ka).copied().unwrap_or_else(|| {
+                            (
+                                self.detail_cached_at
+                                    .get(*ka)
+                                    .copied()
+                                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                                self.detail_access_ticks.get(*ka).copied().unwrap_or(0),
+                            )
+                        });
+                        let rec_b = self.detail_last_used.get(*kb).copied().unwrap_or_else(|| {
+                            (
+                                self.detail_cached_at
+                                    .get(*kb)
+                                    .copied()
+                                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                                self.detail_access_ticks.get(*kb).copied().unwrap_or(0),
+                            )
+                        });
+                        rec_a.cmp(&rec_b).then_with(|| ka.cmp(kb))
+                    })
+                    .cloned()
+                else {
+                    break;
+                };
+                self.details.remove(&evict_key);
+                self.detail_cached_at.remove(&evict_key);
+                self.detail_access_ticks.remove(&evict_key);
+                self.detail_last_used.remove(&evict_key);
             }
         }
+        self.access_tick_seq = self.access_tick_seq.wrapping_add(1);
+        let tick = self.access_tick_seq;
+        self.details.insert(key.clone(), detail);
+        self.detail_cached_at.insert(key.clone(), cached_at);
+        self.detail_access_ticks.insert(key.clone(), tick);
+        self.detail_last_used.remove(&key);
         self.updated_at = Utc::now();
+    }
+
+    /// Marks an existing cached entry as recently used for LRU eviction without resetting its
+    /// network freshness timestamp (`detail_cached_at`).
+    pub fn touch_detail(&mut self, media_type: &str, id: &str) {
+        let key = meta_detail_cache_key(media_type, id);
+        if self.details.contains_key(&key) {
+            self.access_tick_seq = self.access_tick_seq.wrapping_add(1);
+            let tick = self.access_tick_seq;
+            self.detail_last_used.insert(key, (Utc::now(), tick));
+        }
+    }
+
+    pub fn detail_cached_at(&self, media_type: &str, id: &str) -> Option<DateTime<Utc>> {
+        let key = meta_detail_cache_key(media_type, id);
+        self.detail_cached_at.get(&key).copied()
+    }
+
+    pub fn is_detail_stale(&self, media_type: &str, id: &str) -> bool {
+        self.is_detail_stale_at(media_type, id, Utc::now())
+    }
+
+    pub fn is_detail_stale_at(&self, media_type: &str, id: &str, now: DateTime<Utc>) -> bool {
+        let key = meta_detail_cache_key(media_type, id);
+        if !self.details.contains_key(&key) {
+            return true;
+        }
+        is_cached_at_stale(media_type, self.detail_cached_at.get(&key).copied(), now)
     }
 
     pub fn get_detail(&self, media_type: &str, id: &str) -> Option<MetaDetail> {
@@ -1965,6 +2219,60 @@ impl CatalogCache {
         }
         None
     }
+}
+
+fn build_home_new_releases_query(media_type: &str) -> super::discover::AdvancedDiscoverQuery {
+    let is_series = media_type.eq_ignore_ascii_case("series");
+    super::discover::AdvancedDiscoverQuery {
+        media_type: if is_series { "series" } else { "movie" }.to_string(),
+        genre: None,
+        extra_genres: Vec::new(),
+        theme: None,
+        custom_keyword: None,
+        year_range: DiscoverYearRange::Recent2025_2026,
+        min_imdb: None,
+        min_votes_override: Some(if is_series { 500 } else { 1_000 }),
+        sort: DiscoverSort::NewestDesc,
+        after_cursor: None,
+        limit: 30,
+    }
+}
+
+fn is_future_release_date(release_info: Option<&str>, today: NaiveDate) -> bool {
+    let Some(raw) = release_info.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(date_prefix) = raw.get(..10) {
+        if let Ok(exact_date) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d") {
+            return exact_date > today;
+        }
+    }
+    if let Some(year) = parse_meta_year(Some(raw)) {
+        return (year as i32) > today.year();
+    }
+    false
+}
+
+/// Filters out unreleased future titles from Cinemeta `year` (or legacy cached) "Yeni Çıkanlar" lists:
+/// - Drops anything with a release date/year after `today`.
+/// - Drops current-year or undated titles with no IMDb rating yet (typical of upcoming unreleased
+///   films with 0 streams like Dec 2026 blockbusters).
+fn filter_released_new_releases(items: Vec<MetaSummary>, today: NaiveDate) -> Vec<MetaSummary> {
+    let cur_year = today.year() as u32;
+    items
+        .into_iter()
+        .filter(|item| {
+            if is_future_release_date(item.release_info.as_deref(), today) {
+                return false;
+            }
+            let has_rating = parse_meta_imdb(item.imdb_rating.as_deref()).is_some();
+            match parse_meta_year(item.release_info.as_deref()) {
+                Some(y) if y >= cur_year => has_rating,
+                Some(_) => true,
+                None => has_rating,
+            }
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -5096,6 +5404,9 @@ impl StremioClient {
 
     /// Synchronous `0ms` O(1) RAM lookup into the lazy-hydrated `MetaDetail` cache
     /// (ZERO UI-thread disk I/O on cache misses!).
+    ///
+    /// Note: returns cached entries even when stale so UI can hydrate instantaneously while
+    /// [`fetch_meta_detail_fast`] refreshes stale entries from network in the background.
     pub fn cached_meta_detail(media_type: &str, id: &str) -> Option<MetaDetail> {
         let mt = if media_type.eq_ignore_ascii_case("series") {
             "series"
@@ -5105,15 +5416,19 @@ impl StremioClient {
         get_meta_detail_mem_cache(mt, id)
     }
 
-    /// Cache-first Quick-Preview detail loader:
-    /// Returns cached `MetaDetail` immediately (`0ms` in-memory) when rich metadata is already
-    /// cached, otherwise fetches swiftly from Cinemeta with `cast`, `director`, `seasons`,
-    /// `episodes`, `trailers`, and `description` (~150ms fresh via Happy-Eyeballs IPv4 racing).
+    /// Returns `true` when `(media_type, id)` is absent or stale in the in-memory `MetaDetail`
+    /// cache (`2 hours` TTL for `series`, `24 hours` TTL for `movie`).
+    pub fn is_meta_detail_stale(media_type: &str, id: &str) -> bool {
+        crate::api::stremio::is_meta_detail_stale(media_type, id)
+    }
+
+    /// Cache-first Quick-Preview & Detail loader with per-entry freshness TTL enforcement:
+    /// - Fresh in cache (`< 2h` for `series`, `< 24h` for `movie`) with rich metadata -> returns immediately (`0ms`).
+    /// - Stale or missing -> fetches fresh metadata from Cinemeta and updates both memory & disk caches
+    ///   (gracefully falling back to stale cache if offline).
     pub async fn fetch_meta_detail_fast(&self, media_type: &str, id: &str) -> Result<MetaDetail> {
-        if let Some(cached) = Self::cached_meta_detail(media_type, id) {
-            if has_rich_preview_metadata(&cached) {
-                return Ok(cached);
-            }
+        if let Some(fresh) = fresh_cached_meta_detail_for_fast(media_type, id) {
+            return Ok(fresh);
         }
         self.fetch_meta_detail(media_type, id).await
     }
@@ -5150,15 +5465,38 @@ impl StremioClient {
         }
     }
 
+    /// Fetches released recent movies/series for Home `"Yeni Çıkanlar"`:
+    /// - Primary: IMDb Advanced Discover (`Recent2025_2026`, `NewestDesc`, `releaseDateRange.end <= today`,
+    ///   `min_votes >= 500`) so unreleased upcoming blockbusters with 0 streams never appear.
+    /// - Fallback: Cinemeta `year` catalog filtered cleanly to exclude future/unrated unreleased titles.
+    async fn fetch_released_new_releases(&self, media_type: &str) -> Result<Vec<MetaSummary>> {
+        let today = Utc::now().date_naive();
+        let query = build_home_new_releases_query(media_type);
+        if let Ok(page) = super::discover::fetch_imdb_advanced_discover(&query).await {
+            let released: Vec<MetaSummary> = page
+                .items
+                .into_iter()
+                .filter(|m| !is_future_release_date(m.release_info.as_deref(), today))
+                .collect();
+            if !released.is_empty() {
+                return Ok(released);
+            }
+        }
+
+        let raw = self.fetch_new_releases_catalog(media_type, None, 0).await?;
+        Ok(filter_released_new_releases(raw, today))
+    }
+
     /// Fetches rich Netflix × Prime Video Home screen catalogs concurrently across Cinemeta mirrors:
     /// - 5 curated Hero Slides with backdrops (`hero_slides` + `hero`)
     /// - Trending Movies & Popular Series (`top`)
     /// - Top Rated Movies & Series (`imdbRating`)
-    /// - New Releases Movies & Series (`year`)
+    /// - New Releases Movies & Series (released recent IMDb hits capped at today, Cinemeta fallback)
     /// - Curated Genre Rails (`scifi_thriller`, `action_adventure`, `crime_drama`, `animation_picks`)
     /// Persists to `%APPDATA%\aether-gpui\catalog_cache.json` and falls back per-rail to cache!
     pub async fn fetch_home_bundle(&self) -> Result<HomeCatalogBundle> {
-        // Wave 1: Primary top, top-rated, and new-release catalogs in parallel
+        let today = Utc::now().date_naive();
+        // Wave 1: Primary top, top-rated, and released new-release catalogs in parallel
         let (
             movies_res,
             series_res,
@@ -5171,8 +5509,8 @@ impl StremioClient {
             self.fetch_top_catalog("series"),
             self.fetch_top_rated_catalog("movie", None, 0),
             self.fetch_top_rated_catalog("series", None, 0),
-            self.fetch_new_releases_catalog("movie", None, 0),
-            self.fetch_new_releases_catalog("series", None, 0),
+            self.fetch_released_new_releases("movie"),
+            self.fetch_released_new_releases("series"),
         );
 
         let cached_home = global_catalog_cache().read().home_bundle.clone();
@@ -5202,14 +5540,14 @@ impl StremioClient {
             top_rated_series_res,
             cached_home.as_ref().map(|c| &c.top_rated_series),
         );
-        let new_releases_movies = pick_or_cache(
-            new_movies_res,
-            cached_home.as_ref().map(|c| &c.new_releases_movies),
-        );
-        let new_releases_series = pick_or_cache(
-            new_series_res,
-            cached_home.as_ref().map(|c| &c.new_releases_series),
-        );
+        let cached_new_movies = cached_home
+            .as_ref()
+            .map(|c| filter_released_new_releases(c.new_releases_movies.clone(), today));
+        let cached_new_series = cached_home
+            .as_ref()
+            .map(|c| filter_released_new_releases(c.new_releases_series.clone(), today));
+        let new_releases_movies = pick_or_cache(new_movies_res, cached_new_movies.as_ref());
+        let new_releases_series = pick_or_cache(new_series_res, cached_new_series.as_ref());
 
         if trending_movies.is_empty() && popular_series.is_empty() {
             return Err(anyhow!(
@@ -5243,8 +5581,8 @@ impl StremioClient {
 
         let hero_futs = hero_candidates.iter().map(|cand| async move {
             match self.fetch_meta_detail(&cand.media_type, &cand.id).await {
-                Ok(detail) => detail,
-                Err(_) => cand.to_fallback_detail(),
+                Ok(detail) => (detail, true),
+                Err(_) => (cand.to_fallback_detail(), false),
             }
         });
 
@@ -5320,12 +5658,14 @@ impl StremioClient {
         };
 
         let hero_slides = if !hero_slides_fetched.is_empty() {
-            for slide in &hero_slides_fetched {
-                if has_rich_preview_metadata(slide) {
+            let mut out = Vec::with_capacity(hero_slides_fetched.len());
+            for (slide, fetched_live) in hero_slides_fetched {
+                if fetched_live && has_rich_preview_metadata(&slide) {
                     put_meta_detail_mem_cache(slide.clone());
                 }
+                out.push(slide);
             }
-            hero_slides_fetched
+            out
         } else {
             cached_home
                 .as_ref()
@@ -5811,6 +6151,12 @@ mod tests {
     /// Serializes unit tests that mutate the process-global `global_addon_circuit_breaker()`
     /// so parallel `cargo test` threads never clear another test's failure streak mid-run.
     fn circuit_breaker_test_lock() -> parking_lot::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| parking_lot::Mutex::new(())).lock()
+    }
+
+    /// Serializes unit tests that mutate the process-global `CatalogCache` / `meta_detail_mem_cache()`.
+    fn catalog_cache_test_lock() -> parking_lot::MutexGuard<'static, ()> {
         static LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| parking_lot::Mutex::new(())).lock()
     }
@@ -6576,6 +6922,7 @@ mod tests {
 
     #[test]
     fn fast_meta_detail_cache_first_and_legacy_hydration() {
+        let _guard = catalog_cache_test_lock();
         clear_meta_detail_mem_cache();
         let detail = MetaDetail {
             id: "tt9999001".to_string(),
@@ -7119,6 +7466,7 @@ mod tests {
 
     #[test]
     fn enriched_meta_patch_populates_genres_and_runtime_from_cache() {
+        let _guard = catalog_cache_test_lock();
         assert_eq!(
             AETHER_HTTP_USER_AGENT,
             concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))
@@ -7776,5 +8124,330 @@ mod tests {
             s2.abort();
             s_open.abort();
         });
+    }
+
+    #[test]
+    fn catalog_cache_true_lru_eviction_ttl_and_legacy_deserialization() {
+        let mk_detail = |id: &str, media_type: &str, name: &str| MetaDetail {
+            id: id.to_string(),
+            media_type: media_type.to_string(),
+            name: name.to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: Some(format!("Synopsis for {name}")),
+            release_info: Some("2025".to_string()),
+            year: Some("2025".to_string()),
+            runtime: Some("50 min".to_string()),
+            imdb_rating: Some("8.4".to_string()),
+            genres: vec!["Drama".to_string()],
+            director: Vec::new(),
+            writer: Vec::new(),
+            cast: Vec::new(),
+            episodes: Vec::new(),
+            seasons: Vec::new(),
+            trailer_yt_id: None,
+            trailers: Vec::new(),
+        };
+
+        let base = Utc::now();
+        let mut cache = CatalogCache::default();
+
+        // 1. Fill CatalogCache to capacity (60) with increasing timestamps; oldest entry is tt0000000
+        for i in 0..CATALOG_CACHE_MAX_DETAILS {
+            let ts = base - chrono::Duration::minutes((CATALOG_CACHE_MAX_DETAILS - i) as i64);
+            cache.put_detail_at(
+                mk_detail(&format!("tt00000{i:02}"), "movie", &format!("Movie {i}")),
+                ts,
+            );
+        }
+        assert_eq!(cache.details.len(), CATALOG_CACHE_MAX_DETAILS);
+        assert_eq!(cache.detail_cached_at.len(), CATALOG_CACHE_MAX_DETAILS);
+
+        // Touch oldest entry (#0) so #1 becomes LRU; touching MUST NOT reset its freshness timestamp!
+        let ts0_before = cache.detail_cached_at("movie", "tt0000000").unwrap();
+        cache.touch_detail("movie", "tt0000000");
+        assert_eq!(cache.detail_cached_at("movie", "tt0000000"), Some(ts0_before));
+
+        // Inserting #60 must evict #1 (true LRU) while preserving touched #0
+        cache.put_detail_at(mk_detail("tt0000060", "movie", "Movie 60"), base);
+        assert_eq!(cache.details.len(), CATALOG_CACHE_MAX_DETAILS);
+        assert_eq!(cache.detail_cached_at.len(), CATALOG_CACHE_MAX_DETAILS);
+        assert!(cache.get_detail("movie", "tt0000000").is_some(), "touched LRU entry #0 must survive");
+        assert!(cache.get_detail("movie", "tt0000001").is_none(), "oldest untouched entry #1 must be evicted");
+        assert!(cache.detail_cached_at("movie", "tt0000001").is_none(), "evicted timestamp must be cleaned up");
+        assert!(cache.get_detail("movie", "tt0000060").is_some());
+
+        // Setting an explicit much-older timestamp on #5 evicts #5 next
+        cache
+            .detail_cached_at
+            .insert("movie:tt0000005".to_string(), base - chrono::Duration::hours(72));
+        cache.put_detail_at(mk_detail("tt0000061", "movie", "Movie 61"), base);
+        assert!(cache.get_detail("movie", "tt0000005").is_none(), "explicit oldest timestamp #5 must be evicted");
+
+        // 2. Per-entry TTL: 2h for series, 24h for movie
+        let mut ttl_cache = CatalogCache::default();
+        let now = Utc::now();
+        ttl_cache.put_detail_at(
+            mk_detail("tt1111111", "series", "Ongoing Weekly Show"),
+            now - chrono::Duration::minutes(119),
+        );
+        ttl_cache.put_detail_at(
+            mk_detail("tt2222222", "series", "Stale Weekly Show"),
+            now - chrono::Duration::minutes(121),
+        );
+        ttl_cache.put_detail_at(
+            mk_detail("tt3333333", "movie", "Fresh Movie"),
+            now - chrono::Duration::hours(23),
+        );
+        ttl_cache.put_detail_at(
+            mk_detail("tt4444444", "movie", "Stale Movie"),
+            now - chrono::Duration::hours(25),
+        );
+
+        assert!(!ttl_cache.is_detail_stale_at("series", "tt1111111", now));
+        assert!(ttl_cache.is_detail_stale_at("series", "tt2222222", now));
+        assert!(!ttl_cache.is_detail_stale_at("movie", "tt3333333", now));
+        assert!(ttl_cache.is_detail_stale_at("movie", "tt4444444", now));
+        assert!(ttl_cache.is_detail_stale_at("movie", "tt9999999", now));
+
+        // 3. Backward-compatible deserialization of legacy JSON without `detail_cached_at`
+        let legacy_detail = mk_detail("tt5555555", "series", "Legacy Cached Series");
+        let legacy_json = json!({
+            "home_bundle": null,
+            "details": {
+                "series:tt5555555": legacy_detail
+            }
+        });
+        let legacy: CatalogCache =
+            serde_json::from_value(legacy_json).expect("legacy CatalogCache without detail_cached_at must deserialize");
+        assert!(legacy.detail_cached_at.is_empty());
+        assert_eq!(
+            legacy.get_detail("series", "tt5555555").unwrap().name,
+            "Legacy Cached Series"
+        );
+        assert!(
+            legacy.is_detail_stale("series", "tt5555555"),
+            "legacy entries without per-entry timestamp must be treated as stale so they refresh once"
+        );
+    }
+
+    #[test]
+    fn meta_detail_mem_cache_lru_ttl_and_stale_refresh_decision() {
+        let _guard = catalog_cache_test_lock();
+        clear_meta_detail_mem_cache();
+
+        let mk_detail = |id: &str, media_type: &str, name: &str| MetaDetail {
+            id: id.to_string(),
+            media_type: media_type.to_string(),
+            name: name.to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: Some(format!("Rich overview for {name}")),
+            release_info: Some("2025".to_string()),
+            year: Some("2025".to_string()),
+            runtime: Some("60 min".to_string()),
+            imdb_rating: Some("8.5".to_string()),
+            genres: vec!["Sci-Fi".to_string()],
+            director: Vec::new(),
+            writer: Vec::new(),
+            cast: Vec::new(),
+            episodes: Vec::new(),
+            seasons: Vec::new(),
+            trailer_yt_id: None,
+            trailers: Vec::new(),
+        };
+
+        // 1. Fill to META_DETAIL_MEM_CACHE_MAX (128), touch entry #0 via cached_meta_detail, then overflow
+        for i in 0..META_DETAIL_MEM_CACHE_MAX {
+            put_meta_detail_mem_cache(mk_detail(
+                &format!("tt8000{i:03}"),
+                "movie",
+                &format!("Mem Movie {i}"),
+            ));
+        }
+        assert!(StremioClient::cached_meta_detail("movie", "tt8000000").is_some());
+        put_meta_detail_mem_cache(mk_detail("tt8000999", "movie", "Overflow Movie"));
+        assert!(
+            StremioClient::cached_meta_detail("movie", "tt8000000").is_some(),
+            "touched LRU entry #0 must stay in mem cache"
+        );
+        assert!(
+            StremioClient::cached_meta_detail("movie", "tt8000001").is_none(),
+            "least-recently-used entry #1 must be evicted from mem cache"
+        );
+        assert!(StremioClient::cached_meta_detail("movie", "tt8000999").is_some());
+
+        // 2. TTL staleness: stale entries STILL hydrate cached_meta_detail (0ms) while forcing network refresh!
+        clear_meta_detail_mem_cache();
+        let now = Utc::now();
+        put_meta_detail_mem_cache_at(
+            mk_detail("tt7100001", "series", "Fresh Series"),
+            Some(now - chrono::Duration::minutes(45)),
+        );
+        put_meta_detail_mem_cache_at(
+            mk_detail("tt7100002", "series", "Stale Series"),
+            Some(now - chrono::Duration::hours(3)),
+        );
+        put_meta_detail_mem_cache_at(
+            mk_detail("tt7100003", "movie", "Fresh Movie"),
+            Some(now - chrono::Duration::hours(12)),
+        );
+        put_meta_detail_mem_cache_at(
+            mk_detail("tt7100004", "movie", "Stale Movie"),
+            Some(now - chrono::Duration::hours(26)),
+        );
+
+        assert!(!is_meta_detail_stale("series", "tt7100001"));
+        assert!(!StremioClient::is_meta_detail_stale("series", "tt7100001"));
+        assert!(is_meta_detail_stale("series", "tt7100002"));
+        assert!(!is_meta_detail_stale("movie", "tt7100003"));
+        assert!(is_meta_detail_stale("movie", "tt7100004"));
+        assert!(is_meta_detail_stale("series", "tt7199999"));
+
+        // Instant UI hydration works even when stale...
+        assert_eq!(
+            StremioClient::cached_meta_detail("series", "tt7100002").unwrap().name,
+            "Stale Series"
+        );
+        assert_eq!(
+            StremioClient::cached_meta_detail("movie", "tt7100004").unwrap().name,
+            "Stale Movie"
+        );
+        // ...and touching a stale entry on read MUST NOT make it fresh!
+        assert!(is_meta_detail_stale("series", "tt7100002"));
+        assert!(is_meta_detail_stale("movie", "tt7100004"));
+
+        // Fast-path cache decision returns Some ONLY for fresh entries, None for stale (forcing network refresh)
+        assert!(fresh_cached_meta_detail_for_fast("series", "tt7100001").is_some());
+        assert!(fresh_cached_meta_detail_for_fast("series", "tt7100002").is_none());
+        assert!(fresh_cached_meta_detail_for_fast("movie", "tt7100003").is_some());
+        assert!(fresh_cached_meta_detail_for_fast("movie", "tt7100004").is_none());
+
+        clear_meta_detail_mem_cache();
+    }
+
+    #[test]
+    fn seed_global_catalog_cache_hydrates_without_double_disk_read() {
+        let _guard = catalog_cache_test_lock();
+
+        let mk_detail = |id: &str, media_type: &str, name: &str| MetaDetail {
+            id: id.to_string(),
+            media_type: media_type.to_string(),
+            name: name.to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: Some("Seeded synopsis".to_string()),
+            release_info: Some("2025".to_string()),
+            year: Some("2025".to_string()),
+            runtime: Some("110 min".to_string()),
+            imdb_rating: Some("8.1".to_string()),
+            genres: vec!["Action".to_string()],
+            director: Vec::new(),
+            writer: Vec::new(),
+            cast: Vec::new(),
+            episodes: Vec::new(),
+            seasons: Vec::new(),
+            trailer_yt_id: None,
+            trailers: Vec::new(),
+        };
+
+        // 1. Isolated OnceLock proof: seeding before first access triggers ZERO fallback disk reads!
+        let slot: OnceLock<RwLock<CatalogCache>> = OnceLock::new();
+        let disk_loads = AtomicU64::new(0);
+        let mut preloaded = CatalogCache::default();
+        let now = Utc::now();
+        preloaded.put_detail_at(mk_detail("tt6000001", "movie", "Preloaded Movie"), now);
+        preloaded.put_detail_at(
+            mk_detail("tt6000002", "series", "Stale Preloaded Show"),
+            now - chrono::Duration::hours(4),
+        );
+
+        assert!(
+            seed_catalog_cache_slot(&slot, preloaded.clone()),
+            "first seed on uninitialized OnceLock must succeed directly"
+        );
+        let locked = slot.get_or_init(|| {
+            disk_loads.fetch_add(1, Ordering::SeqCst);
+            RwLock::new(CatalogCache::default())
+        });
+        assert_eq!(disk_loads.load(Ordering::SeqCst), 0, "seeded slot must never invoke disk loader");
+        assert_eq!(
+            locked.read().get_detail("movie", "tt6000001").unwrap().name,
+            "Preloaded Movie"
+        );
+
+        // 2. Public `seed_global_catalog_cache` hydrates both global catalog cache and mem cache
+        seed_global_catalog_cache(preloaded);
+        assert_eq!(
+            StremioClient::cached_meta_detail("movie", "tt6000001").unwrap().name,
+            "Preloaded Movie"
+        );
+        assert!(!is_meta_detail_stale("movie", "tt6000001"));
+        assert_eq!(
+            StremioClient::cached_meta_detail("series", "tt6000002").unwrap().name,
+            "Stale Preloaded Show"
+        );
+        assert!(is_meta_detail_stale("series", "tt6000002"));
+
+        clear_meta_detail_mem_cache();
+    }
+
+    #[test]
+    fn home_new_releases_query_and_unreleased_future_movie_filter() {
+        let today = NaiveDate::from_ymd_opt(2026, 4, 20).unwrap();
+
+        // Primary IMDb query for Home "Yeni Çıkanlar" uses Recent2025_2026, NewestDesc, min_votes >= 500, end <= today
+        let movie_q = build_home_new_releases_query("movie");
+        assert_eq!(movie_q.media_type, "movie");
+        assert_eq!(movie_q.year_range, DiscoverYearRange::Recent2025_2026);
+        assert_eq!(movie_q.sort, DiscoverSort::NewestDesc);
+        assert!(movie_q.min_votes_override.unwrap_or(0) >= 500);
+
+        let series_q = build_home_new_releases_query("series");
+        assert_eq!(series_q.media_type, "series");
+        assert!(series_q.min_votes_override.unwrap_or(0) >= 500);
+
+        let movie_vars = super::super::discover::build_advanced_discover_variables_as_of(&movie_q, today);
+        assert_eq!(
+            movie_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["end"],
+            "2026-04-20"
+        );
+        assert!(
+            movie_vars["constraints"]["userRatingsConstraint"]["ratingsCountRange"]["min"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 500
+        );
+
+        // Cinemeta fallback filter strips unreleased Dec 2026 & 2027 titles while keeping released rated hits
+        let mk_summary = |id: &str, name: &str, release_info: Option<&str>, imdb: Option<&str>| {
+            MetaSummary {
+                id: id.to_string(),
+                media_type: "movie".to_string(),
+                name: name.to_string(),
+                poster: None,
+                background: None,
+                logo: None,
+                description: None,
+                release_info: release_info.map(String::from),
+                imdb_rating: imdb.map(String::from),
+                genres: vec!["Action".to_string()],
+                runtime: None,
+            }
+        };
+
+        let raw = vec![
+            mk_summary("tt21357150", "Avengers: Doomsday", Some("2026"), None),
+            mk_summary("tt29999999", "Dune: Part Three", Some("2026-12-18"), Some("8.9")),
+            mk_summary("tt28888888", "Upcoming 2027 Sequel", Some("2027"), Some("7.5")),
+            mk_summary("tt27777777", "Released Early 2026 Hit", Some("2026"), Some("7.6")),
+            mk_summary("tt26666666", "Released 2025 Hit", Some("2025"), Some("8.0")),
+        ];
+        let filtered = filter_released_new_releases(raw, today);
+        let ids: Vec<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["tt27777777", "tt26666666"]);
     }
 }

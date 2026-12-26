@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TReaperTR/aether-player/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/Version-v0.3.1-09090c?style=flat-square" alt="Version v0.3.1" /></a>
+  <a href="https://github.com/TReaperTR/aether-player/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/Version-v0.4.0-09090c?style=flat-square" alt="Version v0.4.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-111319?style=flat-square" alt="Windows 10/11" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -27,17 +27,17 @@
 
 ## What is AetherPlayer?
 
-AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. Browse movies and series with silky-smooth scrolling, jump straight into the fastest free streams without needing a Debrid subscription, and watch inside a clean, distraction-free player with AI-powered Turkish subtitle translation.
+AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. Browse fresh movies and series with silky-smooth scrolling, jump straight into the healthiest free streams without needing a Debrid subscription, and watch inside a clean, distraction-free player with self-healing Turkish subtitles and turbo AI translation.
 
 ## Features
 
-- **Instant Fast-Start Playback** — Automatically picks the fastest, healthiest free stream (direct HTTP & P2P, no Debrid required) and rolls over smoothly if a source stalls.
-- **Borderless Cinema Player** — Clean edge-fade controls, Night Mode audio balancing, chapter navigation, lossless PNG screenshots (`F12`), and built-in visual clarity presets for movies and anime.
-- **Free One-Click Subtitle Translation** — Translate English subtitles into natural Turkish in one click with zero setup (Reverso Neural, Google Translate, or built-in offline GPU AI) — or optionally plug in Ollama, Gemini, Groq, or OpenRouter.
-- **Smart Discovery & Search** — Instant search across movies, series, actors, directors, and 16+ curated themes (Post-Apocalyptic, Time Travel, Cyberpunk, and more), with inline trailer previews and clickable filmographies.
-- **Series Release Calendar** — Track recently aired and upcoming episodes for the shows you follow in a weekly calendar view.
-- **Stremio Cloud Sync & Local Stats** — Sign in with one click via Stremio Link to mirror your library and addons, get private on-device recommendations, and view your watch stats.
-- **5 OLED Themes & Smooth Controls** — Switch between 5 dark themes and 4 UI sizes anytime, jump anywhere with `Ctrl+K`, and scroll effortlessly even through large libraries.
+- **5-Source Smart Auto-Play & Instant Recovery** — Automatically picks the fastest free stream (direct HTTP & P2P, no Debrid required), rolls over seamlessly across up to 5 sources if one stalls, and lets you switch streams or episodes anytime with one-click **Kaynak / Bölüm Seç**.
+- **Self-Healing Turkish Subtitles** — Searches 4+ free subtitle sources (OpenSubtitles, TheSubtitleDB, YIFYSubtitles, Gestdown) with automatic encoding repair, one-click **"Bozuk / Uyumsuz? Sonrakini Dene"** recovery, and inline timing sync right inside the player.
+- **Ultra-Fast Turbo AI Translation** — Translate English subtitles into natural Turkish in seconds right from your current playback position — free out of the box (Reverso Neural, Google Translate, or built-in offline GPU AI) with optional Gemini, Groq, OpenRouter, or Ollama keys.
+- **Borderless Cinema Player** — Clean edge-fade controls, Night Mode audio balancing, automatic intro skipping, chapter navigation, lossless PNG screenshots (`F12`), and built-in visual clarity presets for movies and anime.
+- **Fresh Discovery & Fluid 120Hz Library** — Explore curated 1-click mood chips, filter-aware **Ne İzlesem?** picks, instant search across titles and actors, inline trailer previews, and effortless 120Hz scrolling even across massive libraries.
+- **Series Calendar, Cloud Sync & Backup Vault** — Follow upcoming episodes in a weekly calendar, mirror your Stremio library in one click, and keep automatic portable JSON + CSV backups in `Documents\AetherPlayer`.
+- **5 OLED Themes & Instant Controls** — Switch between 5 dark themes and 4 UI sizes anytime, jump anywhere with `Ctrl+K`, and enjoy responsive layouts from laptops to 4K monitors.
 
 ## Screenshots
 
@@ -61,20 +61,20 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
       <a href="assets/screenshots/ai_subtitles.png">
         <img src="assets/screenshots/ai_subtitles.png" alt="AI Subtitle Studio" width="100%" />
       </a>
-      <p align="center"><sub><strong>AI Subtitle Studio</strong> — One-click contextual English to Turkish translation</sub></p>
+      <p align="center"><sub><strong>Subtitle &amp; AI Studio</strong> — Self-healing Turkish sources, inline sync &amp; Turbo AI</sub></p>
     </td>
     <td width="50%">
       <a href="assets/screenshots/discover.png">
         <img src="assets/screenshots/discover.png" alt="Theme Discovery" width="100%" />
       </a>
-      <p align="center"><sub><strong>Smart Discovery</strong> — Curated themes, filters &amp; clean poster walls</sub></p>
+      <p align="center"><sub><strong>Fresh Discovery</strong> — 1-click mood chips, filters &amp; Ne İzlesem? picks</sub></p>
     </td>
   </tr>
 </table>
 
 ## Download & Run
 
-1. **Download & Extract** `AetherPlayer-v0.3.1-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases).
+1. **Download & Extract** `AetherPlayer-v0.4.0-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases).
 2. **`libmpv-2.dll` (one-time setup)** — Automatically detected if Stremio is already installed. Otherwise, download `libmpv-2.dll` from [`mpv-player-windows`](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) and drop it beside `aether-gpui.exe` (an in-app setup guide walks you through it if missing).
 3. **Launch `aether-gpui.exe`** — Browse immediately as a guest, or connect your Stremio account in one click.
 

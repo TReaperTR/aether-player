@@ -1,6 +1,6 @@
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, AnyElement, Context,
-    FontWeight, ObjectFit, ScrollEvent, SharedString,
+    FontWeight, MouseButton, ObjectFit, ScrollEvent, SharedString,
 };
 
 use crate::api::stremio::{
@@ -1215,17 +1215,7 @@ fn format_continue_watching_subtitle(entry: &LibraryEntry) -> String {
             "<1 dk kaldı".to_string()
         } else {
             let mins = (remaining_sec / 60.0).round() as u64;
-            if mins >= 60 {
-                let h = mins / 60;
-                let m = mins % 60;
-                if m == 0 {
-                    format!("{h} sa kaldı")
-                } else {
-                    format!("{h} sa {m} dk kaldı")
-                }
-            } else {
-                format!("{mins} dk kaldı")
-            }
+            format!("{} kaldı", format_runtime_tr(&format!("{mins} min")))
         }
     } else {
         let progress = entry.progress_ratio().max(0.06);
@@ -1266,6 +1256,20 @@ fn render_continue_row(
             let sub_label = format_continue_watching_subtitle(entry);
             let fallback_bg = t.bg_elevated;
             let title_copy = entry.title.clone();
+            let resume_item = MetaSummary {
+                id: entry.id.clone(),
+                media_type: entry.media_type.clone(),
+                name: entry.title.clone(),
+                poster: entry.poster.clone(),
+                background: entry.background.clone(),
+                logo: None,
+                description: None,
+                release_info: entry.year.clone(),
+                imdb_rating: entry.imdb_rating.clone(),
+                genres: entry.genres.clone(),
+                runtime: entry.runtime_min.map(|m| format!("{m} min")),
+            };
+            let play_btn_id = SharedString::from(format!("cw-play-{}", entry.id));
 
             div()
                 .id(SharedString::from(format!("cw-card-{}", entry.id)))
@@ -1314,23 +1318,40 @@ fn render_continue_row(
                                 linear_color_stop(rgba(0x09090cc4), 1.0),
                             )),
                         )
-                        // Quiet translucent circular play indicator above the progress edge
+                        // Interactive 1-click resume circular Play badge (stops propagation so card body still opens Detail!)
                         .child(
                             div()
+                                .id(play_btn_id)
                                 .absolute()
                                 .left(px(12.0))
                                 .bottom(px(12.0))
-                                .w(t.s(34.0))
-                                .h(t.s(34.0))
+                                .w(t.s(36.0))
+                                .h(t.s(36.0))
                                 .rounded_full()
-                                .bg(rgba(0x0b0c12a8))
+                                .bg(rgba(0x0b0c12c4))
                                 .border_1()
-                                .border_color(rgba(0xffffff30))
+                                .border_color(rgba(0xffffff38))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .pl(px(1.5))
-                                .child(icon_play_solid(t.s(11.5), rgba(0xf5f5f7f0))),
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x1b1e2af2)).border_color(rgba(0xffffff88)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.should_suppress_rail_click() {
+                                        return;
+                                    }
+                                    this.close_hover_stage(cx);
+                                    this.resume_continue_watching_item(&resume_item, cx);
+                                }))
+                                .child(icon_play_solid(t.s(12.0), rgba(0xf5f5f7f5))),
                         )
                         // Crisp 3px progress bar flush at artwork bottom
                         .child(
@@ -1426,8 +1447,8 @@ fn render_stremio_library_row(
                 description: None,
                 release_info: e.year.clone(),
                 imdb_rating: e.imdb_rating.clone(),
-                genres: Vec::new(),
-                runtime: None,
+                genres: e.genres.clone(),
+                runtime: e.runtime_min.map(|m| format!("{m} min")),
             };
             render_cinema_poster_card_sized(
                 &format!("stremio-lib-row-{idx}-{}", item.id),

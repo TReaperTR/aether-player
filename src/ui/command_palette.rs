@@ -1,4 +1,4 @@
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, SharedString};
 
 use crate::api::discover::DiscoverTheme;
 use crate::app::{AetherApp, OpenDropdown, Route, SettingsTab};
@@ -379,11 +379,22 @@ pub fn render_command_palette(
             .absolute()
             .inset_0()
             .bg(t.bg_scrim)
+            .occlude()
             .flex()
             .justify_center()
             .items_start()
             .pt(t.s(84.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_scroll(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
                 this.close_palette(cx);
             }))
             .child(
@@ -397,10 +408,22 @@ pub fn render_command_palette(
                     .border_color(t.border_strong)
                     .shadow(t.modal_shadow())
                     .overflow_hidden()
+                    .occlude()
                     .flex()
                     .flex_col()
-                    // Stop backdrop click-through on card surface
-                    .on_click(cx.listener(|_, _, _, _| {}))
+                    // Stop backdrop click-through and scroll bleed on card surface
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_scroll(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
                     // Search header
                     .child(
                         div()

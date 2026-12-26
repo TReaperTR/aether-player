@@ -1543,7 +1543,7 @@ pub fn evaluate_first_frame_ready(
 }
 
 /// Maximum number of deduplicated candidates attempted by automatic failover.
-pub const FAILOVER_MAX_CANDIDATES: usize = 3;
+pub const FAILOVER_MAX_CANDIDATES: usize = 5;
 /// Per-candidate failover timeout in seconds for direct HTTP/HTTPS streams.
 pub const FAILOVER_HTTP_TIMEOUT_SECS: u64 = 5;
 /// Per-candidate failover timeout in seconds for local P2P Stremio server streams.
@@ -1582,6 +1582,7 @@ struct MpvControllerInner {
     frame_sink: Arc<FrameSink>,
     next_session_id: AtomicU64,
     failover_gen: AtomicU64,
+    failover_skip_seq: AtomicU64,
     last_load_started: Mutex<Option<Instant>>,
     state: RwLock<MpvState>,
     state_tx: watch::Sender<MpvState>,
@@ -1632,6 +1633,7 @@ impl MpvController {
                 frame_sink: Arc::new(FrameSink::new()),
                 next_session_id: AtomicU64::new(1),
                 failover_gen: AtomicU64::new(0),
+                failover_skip_seq: AtomicU64::new(0),
                 last_load_started: Mutex::new(None),
                 state: RwLock::new(initial_state),
                 state_tx,
@@ -1660,6 +1662,7 @@ impl MpvController {
                 frame_sink: Arc::new(FrameSink::new()),
                 next_session_id: AtomicU64::new(1),
                 failover_gen: AtomicU64::new(0),
+                failover_skip_seq: AtomicU64::new(0),
                 last_load_started: Mutex::new(None),
                 state: RwLock::new(initial_state),
                 state_tx,
@@ -2267,9 +2270,11 @@ impl MpvController {
         let _ = raw.set_property_string("force-media-title", display_title);
         let _ = raw.set_property_string("title", &format!("{display_title} — AetherPlayer"));
 
-        // Reset pause & audio-delay cleanly on new playback
+        // Reset pause, audio-delay, sub-delay & secondary-sid cleanly on new playback
         let _ = raw.set_property_flag("pause", false);
         let _ = raw.set_property_f64("audio-delay", 0.0);
+        let _ = raw.set_property_f64("sub-delay", 0.0);
+        let _ = raw.set_property_string("secondary-sid", "no");
 
         *self.inner.last_load_started.lock() = Some(Instant::now());
         self.inner.telemetry_throttle.lock().reset_readiness();
@@ -2285,6 +2290,14 @@ impl MpvController {
             s.idle = false;
             s.paused = false;
             s.audio_delay = 0.0;
+            s.sub_delay = 0.0;
+            s.tracks.clear();
+            s.active_sid = None;
+            s.secondary_sid = None;
+            s.active_aid = None;
+            s.video_fps = 0.0;
+            s.render_fps = 0.0;
+            s.dropped_frames = 0;
             s.time_pos = 0.0;
             s.duration = 0.0;
             s.width = 0;
@@ -2306,6 +2319,8 @@ impl MpvController {
         self.inner.telemetry_throttle.lock().reset_readiness();
         if let Some(raw) = self.current_raw() {
             let _ = raw.set_property_f64("audio-delay", 0.0);
+            let _ = raw.set_property_f64("sub-delay", 0.0);
+            let _ = raw.set_property_string("secondary-sid", "no");
             raw.command_async(0, &["stop"])?;
         }
         self.mutate_state(|s| {
@@ -2315,6 +2330,14 @@ impl MpvController {
             s.idle = true;
             s.active_url = None;
             s.audio_delay = 0.0;
+            s.sub_delay = 0.0;
+            s.tracks.clear();
+            s.active_sid = None;
+            s.secondary_sid = None;
+            s.active_aid = None;
+            s.video_fps = 0.0;
+            s.render_fps = 0.0;
+            s.dropped_frames = 0;
             s.time_pos = 0.0;
             s.duration = 0.0;
             s.chapters.clear();
@@ -2893,12 +2916,16 @@ impl MpvController {
     // Automatic Failover & Stall Detection Engine
     // ------------------------------------------------------------------------
 
-    /// Starts playback across up to 3 prioritized [`FailoverCandidate`] streams.
+    /// Starts playback across up to 5 prioritized [`FailoverCandidate`] streams.
     ///
+    /// Always runs the stall watchdog thread (including when `candidates.len() == 1` so
+    /// manual picks and single-stream titles time out cleanly instead of hanging forever).
     /// Waits for genuine first-frame playback (`MpvState::first_frame_ready == true`) with
     /// adaptive per-candidate timeouts (`5s` direct HTTP, `9s` local P2P torrent server).
-    /// If the active candidate errors or stalls without rendering a real frame, advances
-    /// automatically to the next candidate and emits [`MpvPlaybackEvent::FailoverSwitching`].
+    /// If the active candidate errors, stalls, or is skipped via
+    /// [`Self::skip_current_failover_candidate`], advances automatically to the next
+    /// candidate and emits [`MpvPlaybackEvent::FailoverSwitching`] (or
+    /// [`MpvPlaybackEvent::FailoverExhausted`] once all candidates are tried).
     pub fn start_with_failover(
         &self,
         mut candidates: Vec<FailoverCandidate>,
@@ -2910,12 +2937,13 @@ impl MpvController {
         candidates.truncate(FAILOVER_MAX_CANDIDATES);
 
         let gen = self.inner.failover_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut skip_baseline = self.inner.failover_skip_seq.load(Ordering::SeqCst);
         let total = candidates.len();
 
         let first = &candidates[0];
         self.mutate_state(|s| {
             s.failover = FailoverStatus {
-                active: total > 1,
+                active: true,
                 current_index: 0,
                 total_candidates: total,
                 current_label: Some(first.label.clone()),
@@ -2932,15 +2960,19 @@ impl MpvController {
 
         if total == 1 {
             if let Some(err) = first_err {
+                let err_msg = err.to_string();
                 self.mutate_state(|s| {
                     s.failover.active = false;
                     s.failover.exhausted = true;
-                    s.failover.last_reason = Some(err.to_string());
-                    s.error = Some(err.to_string());
+                    s.failover.last_reason = Some(err_msg.clone());
+                    s.error = Some(err_msg.clone());
                 });
+                let _ = self
+                    .inner
+                    .event_tx
+                    .send(MpvPlaybackEvent::FailoverExhausted { last_error: err_msg });
                 return Err(err);
             }
-            return Ok(());
         }
 
         let controller = self.clone();
@@ -2960,13 +2992,14 @@ impl MpvController {
                     let candidate_timeout =
                         adaptive_candidate_timeout(&candidates[idx].url, timeout_secs);
 
-                    let failure_reason: Option<String> = if let Some(err) = immediate_error.take() {
-                        Some(err)
+                    let outcome = if let Some(err) = immediate_error.take() {
+                        CandidateOutcome::Failed(err)
                     } else {
                         wait_for_candidate_outcome(
                             &controller,
                             &mut events_rx,
                             gen,
+                            skip_baseline,
                             &candidates[idx].url,
                             candidate_timeout,
                         )
@@ -2976,8 +3009,9 @@ impl MpvController {
                         return;
                     }
 
-                    match failure_reason {
-                        None => {
+                    match outcome {
+                        CandidateOutcome::Cancelled => return,
+                        CandidateOutcome::Ready => {
                             // Candidate loaded successfully!
                             controller.mutate_state(|s| {
                                 s.failover.active = false;
@@ -2988,17 +3022,34 @@ impl MpvController {
                             });
                             return;
                         }
-                        Some(reason) => {
+                        CandidateOutcome::Skipped | CandidateOutcome::Failed(_) => {
+                            let reason = match outcome {
+                                CandidateOutcome::Skipped => {
+                                    "kullanıcı tarafından atlandı".to_string()
+                                }
+                                CandidateOutcome::Failed(r) => r,
+                                _ => unreachable!(),
+                            };
+                            skip_baseline =
+                                controller.inner.failover_skip_seq.load(Ordering::SeqCst);
+
                             let next_idx = idx + 1;
                             if next_idx >= candidates.len() {
+                                if let Some(raw) = controller.current_raw() {
+                                    let _ = raw.command_async(0, &["stop"]);
+                                }
                                 controller.mutate_state(|s| {
+                                    s.playing = false;
+                                    s.buffering = false;
                                     s.failover.active = false;
                                     s.failover.switching = false;
                                     s.failover.exhausted = true;
                                     s.failover.last_reason = Some(reason.clone());
-                                    s.error = Some(format!(
-                                        "Tüm kaynaklar başarısız oldu ({reason})"
-                                    ));
+                                    s.error = Some(if candidates.len() == 1 {
+                                        format!("Kaynak yanıt vermedi ({reason})")
+                                    } else {
+                                        format!("Tüm kaynaklar başarısız oldu ({reason})")
+                                    });
                                 });
                                 let _ = controller.inner.event_tx.send(
                                     MpvPlaybackEvent::FailoverExhausted { last_error: reason },
@@ -3024,16 +3075,6 @@ impl MpvController {
                                 },
                             );
 
-                            let _ = controller.show_osd_message(
-                                &format!(
-                                    "Kaynak yanıt vermedi · #{}/{} ({}) deneniyor",
-                                    next_idx + 1,
-                                    candidates.len(),
-                                    next.label
-                                ),
-                                3500,
-                            );
-
                             idx = next_idx;
                             if let Err(err) = controller.play_url_internal(
                                 &next.url,
@@ -3049,6 +3090,13 @@ impl MpvController {
             .context("failed to spawn failover watcher thread")?;
 
         Ok(())
+    }
+
+    /// Immediately skips the currently connecting failover candidate and advances the
+    /// watchdog to the next candidate (or marks `failover.exhausted = true` on the last
+    /// candidate) without cancelling automatic failover.
+    pub fn skip_current_failover_candidate(&self) {
+        self.inner.failover_skip_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Convenience helper accepting resolved streams + display labels directly from
@@ -3213,20 +3261,33 @@ fn urls_roughly_match(observed: Option<&str>, expected: &str) -> bool {
     norm_obs.eq_ignore_ascii_case(&norm_exp)
 }
 
+enum CandidateOutcome {
+    Ready,
+    Cancelled,
+    Skipped,
+    Failed(String),
+}
+
 /// Blocks inside the failover monitor thread until the active candidate reaches true
-/// first-frame readiness (`MpvState::first_frame_ready == true`, returning `None`) or
-/// fails/stalls (`Some(reason)` = trigger next candidate).
+/// first-frame readiness (`MpvState::first_frame_ready == true`, returning `Ready`),
+/// is manually skipped via [`MpvController::skip_current_failover_candidate`] (`Skipped`),
+/// cancelled (`Cancelled`), or fails/stalls (`Failed(reason)`).
 fn wait_for_candidate_outcome(
     controller: &MpvController,
     events_rx: &mut broadcast::Receiver<MpvPlaybackEvent>,
     gen: u64,
+    skip_baseline: u64,
     expected_url: &str,
     timeout: Duration,
-) -> Option<String> {
+) -> CandidateOutcome {
     let deadline = Instant::now() + timeout;
     loop {
         if controller.inner.failover_gen.load(Ordering::SeqCst) != gen {
-            return None;
+            return CandidateOutcome::Cancelled;
+        }
+
+        if controller.inner.failover_skip_seq.load(Ordering::SeqCst) != skip_baseline {
+            return CandidateOutcome::Skipped;
         }
 
         // Wait ONLY for true first-frame readiness — NEVER exit early on premature `s.playing`
@@ -3234,7 +3295,7 @@ fn wait_for_candidate_outcome(
         {
             let st = controller.inner.state.read();
             if urls_roughly_match(st.active_url.as_deref(), expected_url) && st.first_frame_ready {
-                return None;
+                return CandidateOutcome::Ready;
             }
         }
 
@@ -3243,16 +3304,16 @@ fn wait_for_candidate_outcome(
             match events_rx.try_recv() {
                 Ok(MpvPlaybackEvent::PlaybackError { url, reason }) => {
                     if urls_roughly_match(url.as_deref(), expected_url) {
-                        return Some(reason);
+                        return CandidateOutcome::Failed(reason);
                     }
                 }
                 Ok(MpvPlaybackEvent::WindowClosed) => {
-                    return None;
+                    return CandidateOutcome::Cancelled;
                 }
                 Ok(_) => continue,
                 Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Closed) => return None,
+                Err(broadcast::error::TryRecvError::Closed) => return CandidateOutcome::Cancelled,
             }
         }
 
@@ -3266,7 +3327,7 @@ fn wait_for_candidate_outcome(
                     url: Some(expected_url.to_string()),
                     elapsed_secs,
                 });
-            return Some(format!("stream timed out after {elapsed_secs}s"));
+            return CandidateOutcome::Failed(format!("stream timed out after {elapsed_secs}s"));
         }
 
         let sleep_for = (deadline - now).min(Duration::from_millis(50));
@@ -3716,6 +3777,8 @@ fn mpv_event_loop(
 
             MPV_EVENT_START_FILE => {
                 inner.telemetry_throttle.lock().reset_all();
+                let _ = raw.set_property_f64("sub-delay", 0.0);
+                let _ = raw.set_property_string("secondary-sid", "no");
                 let url = raw
                     .get_property_string("path")
                     .ok()
@@ -3727,6 +3790,13 @@ fn mpv_event_loop(
                     s.eof_reached = false;
                     s.idle = false;
                     s.error = None;
+                    s.sub_delay = 0.0;
+                    s.tracks.clear();
+                    s.active_sid = None;
+                    s.secondary_sid = None;
+                    s.active_aid = None;
+                    s.video_fps = 0.0;
+                    s.render_fps = 0.0;
                     s.dropped_frames = 0;
                     if let Some(u) = url.clone() {
                         s.active_url = Some(u);
@@ -5061,7 +5131,9 @@ mod tests {
                 "Working #2",
             ),
             FailoverCandidate::new("http://127.0.0.1:1/unused3.mkv", "Backup #3"),
-            FailoverCandidate::new("http://127.0.0.1:1/truncated4.mkv", "Truncated #4"),
+            FailoverCandidate::new("http://127.0.0.1:1/unused4.mkv", "Backup #4"),
+            FailoverCandidate::new("http://127.0.0.1:1/unused5.mkv", "Backup #5"),
+            FailoverCandidate::new("http://127.0.0.1:1/truncated6.mkv", "Truncated #6"),
         ];
 
         // Candidate #1 stalls -> must time out in 2s (NOT exit early on playing) and switch to #2
@@ -5089,7 +5161,7 @@ mod tests {
                     let st = ctrl.state();
                     assert_eq!(
                         st.failover.total_candidates, FAILOVER_MAX_CANDIDATES,
-                        "failover must cap candidates to 3"
+                        "failover must cap candidates to 5"
                     );
                     if saw_switch
                         && st.first_frame_ready
@@ -5511,6 +5583,272 @@ mod tests {
         assert_eq!(img_sub.dimensions(), (640, 360));
 
         ctrl.detach_host_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_stream_watchdog_times_out_and_flips_exhausted_without_hanging() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind single stall listener");
+        let stall_addr = listener.local_addr().unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+        let server_thread = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut held_sockets = Vec::new();
+            while !stop_clone.load(Ordering::SeqCst) {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 256];
+                    let _ = sock.read(&mut buf);
+                    held_sockets.push(sock);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            drop(held_sockets);
+        });
+
+        let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
+        ctrl.ensure_session().expect("software_embedded init");
+        let mut ev_rx = ctrl.subscribe_events();
+
+        ctrl.start_with_failover(
+            vec![FailoverCandidate::new(
+                format!("http://{stall_addr}/single_hang.mkv"),
+                "Single Dead Stream",
+            )],
+            1,
+        )
+        .expect("single-stream start_with_failover");
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_exhausted = false;
+        while Instant::now() < deadline && !saw_exhausted {
+            match ev_rx.try_recv() {
+                Ok(MpvPlaybackEvent::FailoverExhausted { .. }) => {
+                    saw_exhausted = true;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+
+        assert!(
+            saw_exhausted,
+            "single stalled stream MUST time out and emit FailoverExhausted: {:?}",
+            ctrl.state()
+        );
+        let st = ctrl.state();
+        assert_eq!(st.failover.total_candidates, 1);
+        assert!(st.failover.exhausted);
+        assert!(!st.failover.active);
+        assert!(st.error.is_some());
+
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn skip_current_failover_candidate_immediately_advances_to_next_candidate() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind skip stall listener");
+        let stall_addr = listener.local_addr().unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+        let server_thread = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut held_sockets = Vec::new();
+            while !stop_clone.load(Ordering::SeqCst) {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 256];
+                    let _ = sock.read(&mut buf);
+                    held_sockets.push(sock);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            drop(held_sockets);
+        });
+
+        let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
+        ctrl.ensure_session().expect("software_embedded init");
+        let mut ev_rx = ctrl.subscribe_events();
+
+        // Give a long timeout (5s) so only an immediate skip can switch within ~1s
+        let candidates = vec![
+            FailoverCandidate::new(format!("http://{stall_addr}/slow1.mkv"), "Slow #1"),
+            FailoverCandidate::new(
+                "av://lavfi:testsrc2=size=320x180:rate=30:duration=10",
+                "Working #2",
+            ),
+        ];
+        let started = Instant::now();
+        ctrl.start_with_failover(candidates, 5)
+            .expect("start_with_failover for skip");
+
+        thread::sleep(Duration::from_millis(150));
+        ctrl.skip_current_failover_candidate();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_switch_at: Option<Duration> = None;
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            match ev_rx.try_recv() {
+                Ok(MpvPlaybackEvent::FailoverSwitching {
+                    from_index,
+                    to_index,
+                    label,
+                    ..
+                }) => {
+                    assert_eq!(from_index, 0);
+                    assert_eq!(to_index, 1);
+                    assert_eq!(label, "Working #2");
+                    saw_switch_at = Some(started.elapsed());
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    let st = ctrl.state();
+                    if saw_switch_at.is_some()
+                        && st.first_frame_ready
+                        && !st.failover.active
+                        && !st.failover.exhausted
+                        && st.failover.current_index == 1
+                    {
+                        ready = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+
+        let switch_elapsed = saw_switch_at.expect("skip must emit FailoverSwitching");
+        assert!(
+            switch_elapsed < Duration::from_secs(3),
+            "skip_current_failover_candidate must switch well before the 5s timeout (took {:?})",
+            switch_elapsed
+        );
+        assert!(ready, "candidate #2 must reach first_frame_ready after skip");
+
+        ctrl.shutdown();
+    }
+
+    #[test]
+    fn play_url_and_stop_reset_stale_tracks_secondary_sid_video_fps_and_sub_delay() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
+        ctrl.ensure_session().expect("software_embedded init");
+
+        // Load a real lavfi stream so tracks + video_fps populate
+        ctrl.play_url(
+            "av://lavfi:testsrc2=size=320x180:rate=24:duration=120",
+            Some("Episode 1"),
+        )
+        .expect("play ep 1");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let st = ctrl.state();
+            if st.first_frame_ready && !st.tracks.is_empty() && st.video_fps > 1.0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Episode 1 readiness: {:?}",
+                st
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-mpv-reset-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sub1 = dir.join("ep1_tr.vtt");
+        let sub2 = dir.join("ep1_en.vtt");
+        std::fs::write(&sub1, "WEBVTT\n\n00:00:00.100 --> 00:00:05.000\nMerhaba\n\n").unwrap();
+        std::fs::write(&sub2, "WEBVTT\n\n00:00:00.100 --> 00:00:05.000\nHello\n\n").unwrap();
+
+        ctrl.add_subtitle(&sub1.to_string_lossy(), true)
+            .expect("add primary sub");
+        let sec_sid = ctrl
+            .add_secondary_subtitle(&sub2.to_string_lossy())
+            .expect("add secondary sub");
+        assert!(sec_sid.is_some());
+        ctrl.set_sub_delay(1.75).expect("set sub delay");
+
+        let before = ctrl.state();
+        assert!(!before.tracks.is_empty());
+        assert!(before.active_sid.is_some());
+        assert!(before.secondary_sid.is_some());
+        assert!(before.video_fps > 1.0);
+        assert!((before.sub_delay - 1.75).abs() < 0.01);
+
+        // Switching to Episode 2 (nonexistent path so FILE_LOADED does not repopulate) must clear all stale state immediately
+        ctrl.play_url(
+            r"C:\__aether_ep2_reset_check__.mkv",
+            Some("Episode 2"),
+        )
+        .expect("play ep 2");
+        let after_ep2 = ctrl.state();
+        assert!(after_ep2.tracks.is_empty(), "tracks must be cleared on new stream");
+        assert_eq!(after_ep2.active_sid, None);
+        assert_eq!(after_ep2.secondary_sid, None);
+        assert!(after_ep2.video_fps.abs() < 0.01, "video_fps must reset to 0.0");
+        assert!(after_ep2.sub_delay.abs() < 0.01, "sub_delay must reset to 0.0");
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            let live_sub_delay = raw.get_property_f64("sub-delay").unwrap_or(99.0);
+            assert!(
+                live_sub_delay.abs() < 0.01,
+                "mpv sub-delay property must reset to 0.0, got {live_sub_delay}"
+            );
+            let live_sec_sid = raw.get_property_string("secondary-sid").ok().flatten();
+            assert!(
+                matches!(live_sec_sid.as_deref(), None | Some("no")),
+                "mpv secondary-sid must reset to no, got {:?}",
+                live_sec_sid
+            );
+        }
+
+        // Now set sub_delay again and verify stop() also resets sub-delay, secondary-sid, tracks, and video_fps
+        ctrl.set_sub_delay(-2.25).expect("set sub delay before stop");
+        ctrl.stop().expect("stop resets state");
+        let after_stop = ctrl.state();
+        assert!(after_stop.tracks.is_empty());
+        assert_eq!(after_stop.active_sid, None);
+        assert_eq!(after_stop.secondary_sid, None);
+        assert!(after_stop.video_fps.abs() < 0.01);
+        assert!(after_stop.sub_delay.abs() < 0.01);
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            let live_sub_delay = raw.get_property_f64("sub-delay").unwrap_or(99.0);
+            assert!(live_sub_delay.abs() < 0.01);
+        }
+
+        ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

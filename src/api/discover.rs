@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use chrono::{NaiveDate, Utc};
 use futures::future::select_ok;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -1183,8 +1184,17 @@ fn normalized_query_cache_key(query: &AdvancedDiscoverQuery) -> String {
         .unwrap_or_default();
     let cursor = query.after_cursor.as_deref().map(str::trim).unwrap_or_default();
     let limit = query.limit.clamp(1, 50);
+    let date_cap = if matches!(
+        query.year_range,
+        DiscoverYearRange::Recent2025_2026 | DiscoverYearRange::Decade2020s
+    ) || query.sort == DiscoverSort::NewestDesc
+    {
+        Utc::now().date_naive().format("%Y-%m-%d").to_string()
+    } else {
+        String::new()
+    };
     format!(
-        "mt={mt}|g={genre}|eg={extra_genres}|th={theme}|kw={kw}|yr={:?}|imdb={min_imdb}|mv={min_votes}|sort={:?}|cur={cursor}|lim={limit}",
+        "mt={mt}|g={genre}|eg={extra_genres}|th={theme}|kw={kw}|yr={:?}|imdb={min_imdb}|mv={min_votes}|sort={:?}|cur={cursor}|lim={limit}|cap={date_cap}",
         query.year_range, query.sort
     )
 }
@@ -1385,15 +1395,33 @@ fn title_type_ids_for_media_type(mt: &str) -> &'static [&'static str] {
     }
 }
 
-fn year_range_dates(yr: DiscoverYearRange) -> Option<(&'static str, &'static str)> {
+fn release_date_range_for_query(
+    yr: DiscoverYearRange,
+    sort: DiscoverSort,
+    today: NaiveDate,
+) -> Option<(Option<&'static str>, String)> {
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let cap_end = |max_end: &str| -> String {
+        if today_str.as_str() < max_end {
+            today_str.clone()
+        } else {
+            max_end.to_string()
+        }
+    };
     match yr {
-        DiscoverYearRange::All => None,
-        DiscoverYearRange::Recent2025_2026 => Some(("2025-01-01", "2026-12-31")),
-        DiscoverYearRange::Years2023_2024 => Some(("2023-01-01", "2024-12-31")),
-        DiscoverYearRange::Decade2020s => Some(("2020-01-01", "2029-12-31")),
-        DiscoverYearRange::Decade2010s => Some(("2010-01-01", "2019-12-31")),
-        DiscoverYearRange::Decade2000s => Some(("2000-01-01", "2009-12-31")),
-        DiscoverYearRange::Classics => Some(("1920-01-01", "1999-12-31")),
+        DiscoverYearRange::All => {
+            if sort == DiscoverSort::NewestDesc {
+                Some((None, today_str))
+            } else {
+                None
+            }
+        }
+        DiscoverYearRange::Recent2025_2026 => Some((Some("2025-01-01"), cap_end("2026-12-31"))),
+        DiscoverYearRange::Years2023_2024 => Some((Some("2023-01-01"), cap_end("2024-12-31"))),
+        DiscoverYearRange::Decade2020s => Some((Some("2020-01-01"), cap_end("2029-12-31"))),
+        DiscoverYearRange::Decade2010s => Some((Some("2010-01-01"), cap_end("2019-12-31"))),
+        DiscoverYearRange::Decade2000s => Some((Some("2000-01-01"), cap_end("2009-12-31"))),
+        DiscoverYearRange::Classics => Some((Some("1920-01-01"), cap_end("1999-12-31"))),
     }
 }
 
@@ -1427,8 +1455,17 @@ fn sanitize_genre_list(genres: &[String], max_count: usize) -> Vec<String> {
     out
 }
 
-/// Builds the exact verified `advancedTitleSearch` GraphQL `variables` payload for `query`.
+/// Builds the exact verified `advancedTitleSearch` GraphQL `variables` payload for `query`,
+/// capping open-ended / recent release date ranges dynamically to `Utc::now().date_naive()`.
 pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value {
+    build_advanced_discover_variables_as_of(query, Utc::now().date_naive())
+}
+
+/// Deterministic date-parameterized builder behind [`build_advanced_discover_variables`].
+pub fn build_advanced_discover_variables_as_of(
+    query: &AdvancedDiscoverQuery,
+    today: NaiveDate,
+) -> Value {
     let first = query.limit.clamp(1, 50) as i64;
     let mt = normalize_media_type(&query.media_type);
     let mut constraints = Map::new();
@@ -1448,6 +1485,7 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
 
     let mut any_keywords: Vec<String> = Vec::new();
     let mut any_genres: Vec<String> = Vec::new();
+    let mut concept_only_genres: Vec<String> = Vec::new();
 
     if let Some(theme) = query.theme {
         let theme_genres = theme.imdb_any_genres();
@@ -1473,15 +1511,19 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
         .filter(|s| !s.is_empty())
     {
         if let Some(concept) = resolve_concept_keywords(raw_custom) {
+            let concept_is_genre_only = concept.imdb_keywords.is_empty();
             for kw in concept.imdb_keywords {
                 if !any_keywords.iter().any(|k| k == &kw) {
                     any_keywords.push(kw);
                 }
             }
-            if explicit_genre.is_none() && clean_extra_genres.is_empty() && any_keywords.is_empty() {
+            if concept_is_genre_only {
                 for g in concept.imdb_genres {
-                    if !any_genres.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
-                        any_genres.push(g);
+                    if !concept_only_genres
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&g))
+                    {
+                        concept_only_genres.push(g);
                     }
                 }
             }
@@ -1507,6 +1549,14 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
                 all_genres.push(extra.clone());
             }
         }
+        for cg in &concept_only_genres {
+            if !all_genres
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(cg))
+            {
+                all_genres.push(cg.clone());
+            }
+        }
         has_multi_genre_intersection = all_genres.len() > 1;
         constraints.insert(
             "genreConstraint".to_string(),
@@ -1519,6 +1569,14 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
                 .any(|existing| existing.eq_ignore_ascii_case(extra))
             {
                 any_genres.push(extra.clone());
+            }
+        }
+        for cg in &concept_only_genres {
+            if !any_genres
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(cg))
+            {
+                any_genres.push(cg.clone());
             }
         }
         if !any_genres.is_empty() {
@@ -1536,10 +1594,19 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
         );
     }
 
-    if let Some((start, end)) = year_range_dates(query.year_range) {
+    if let Some((start_opt, end)) =
+        release_date_range_for_query(query.year_range, query.sort, today)
+    {
+        let mut range = Map::new();
+        if let Some(start) = start_opt {
+            if start <= end.as_str() {
+                range.insert("start".to_string(), json!(start));
+            }
+        }
+        range.insert("end".to_string(), json!(end));
         constraints.insert(
             "releaseDateConstraint".to_string(),
-            json!({ "releaseDateRange": { "start": start, "end": end } }),
+            json!({ "releaseDateRange": Value::Object(range) }),
         );
     }
 
@@ -1579,7 +1646,7 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
             5_000
         })
     } else if query.sort == DiscoverSort::NewestDesc {
-        Some(if is_narrow { 200 } else { 500 })
+        Some(if is_narrow { 300 } else { 500 })
     } else if !is_narrow {
         Some(if is_very_recent { 300 } else { 1_000 })
     } else if query.theme.is_some() {
@@ -2541,6 +2608,198 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "tt3333333");
+    }
+
+    #[test]
+    fn recent_2025_2026_and_newest_desc_cap_release_date_end_to_today() {
+        let fixed_today = NaiveDate::from_ymd_opt(2026, 4, 20).unwrap();
+
+        // 1. Recent2025_2026 caps end dynamically to `today` (never hardcoded "2026-12-31"!)
+        let recent_q = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            year_range: DiscoverYearRange::Recent2025_2026,
+            sort: DiscoverSort::Recommended,
+            ..Default::default()
+        };
+        let recent_vars = build_advanced_discover_variables_as_of(&recent_q, fixed_today);
+        assert_eq!(
+            recent_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["start"],
+            "2025-01-01"
+        );
+        assert_eq!(
+            recent_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["end"],
+            "2026-04-20"
+        );
+        assert_ne!(
+            recent_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["end"],
+            "2026-12-31"
+        );
+
+        // Live Utc::now() wrapper must always cap `end <= today`
+        let live_today_str = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+        let live_recent_vars = build_advanced_discover_variables(&recent_q);
+        let live_end = live_recent_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]
+            ["end"]
+            .as_str()
+            .expect("Recent2025_2026 must include releaseDateRange.end");
+        assert!(
+            live_end <= live_today_str.as_str(),
+            "Recent2025_2026 end {live_end} must be <= today {live_today_str}"
+        );
+
+        // 2. DiscoverSort::NewestDesc with YearRange::All MUST cap releaseDateRange.end <= today
+        //    and enforce min_votes >= 300 (500 broad, 300 narrow)
+        let newest_all_q = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            year_range: DiscoverYearRange::All,
+            sort: DiscoverSort::NewestDesc,
+            ..Default::default()
+        };
+        let newest_all_vars = build_advanced_discover_variables_as_of(&newest_all_q, fixed_today);
+        assert_eq!(
+            newest_all_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["end"],
+            "2026-04-20"
+        );
+        assert!(
+            newest_all_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]
+                .get("start")
+                .is_none()
+        );
+        assert!(
+            newest_all_vars["constraints"]["userRatingsConstraint"]["ratingsCountRange"]["min"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 300
+        );
+
+        // Narrow NewestDesc (with theme) also enforces min_votes >= 300 and end <= today
+        let newest_narrow_q = AdvancedDiscoverQuery {
+            media_type: "series".to_string(),
+            theme: Some(DiscoverTheme::PostApocalyptic),
+            year_range: DiscoverYearRange::All,
+            sort: DiscoverSort::NewestDesc,
+            ..Default::default()
+        };
+        let newest_narrow_vars =
+            build_advanced_discover_variables_as_of(&newest_narrow_q, fixed_today);
+        assert_eq!(
+            newest_narrow_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["end"],
+            "2026-04-20"
+        );
+        assert!(
+            newest_narrow_vars["constraints"]["userRatingsConstraint"]["ratingsCountRange"]["min"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 300
+        );
+
+        // 3. Decade2020s also caps end to today (never future "2029-12-31"!)
+        let decade_q = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            year_range: DiscoverYearRange::Decade2020s,
+            sort: DiscoverSort::NewestDesc,
+            ..Default::default()
+        };
+        let decade_vars = build_advanced_discover_variables_as_of(&decade_q, fixed_today);
+        assert_eq!(
+            decade_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["start"],
+            "2020-01-01"
+        );
+        assert_eq!(
+            decade_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["end"],
+            "2026-04-20"
+        );
+    }
+
+    #[test]
+    fn custom_topic_genre_only_concept_merges_cleanly_with_explicit_genre() {
+        // 1. Explicit genre "Action" + genre-only custom topic "korku" -> allGenreIds: ["Action", "Horror"]
+        let q1 = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            genre: Some("Action".to_string()),
+            custom_keyword: Some("korku".to_string()),
+            ..Default::default()
+        };
+        let v1 = build_advanced_discover_variables(&q1);
+        assert_eq!(
+            v1["constraints"]["genreConstraint"]["allGenreIds"],
+            json!(["Action", "Horror"])
+        );
+        assert!(v1["constraints"].get("keywordConstraint").is_none());
+
+        // 2. Explicit genre "Thriller" + genre-only custom topic "bilim kurgu" -> allGenreIds: ["Thriller", "Sci-Fi"]
+        let q2 = AdvancedDiscoverQuery {
+            media_type: "series".to_string(),
+            genre: Some("Thriller".to_string()),
+            custom_keyword: Some("bilim kurgu".to_string()),
+            ..Default::default()
+        };
+        let v2 = build_advanced_discover_variables(&q2);
+        assert_eq!(
+            v2["constraints"]["genreConstraint"]["allGenreIds"],
+            json!(["Thriller", "Sci-Fi"])
+        );
+
+        // 3. Explicit genre "Drama" + genre-only custom topic "komedi" -> allGenreIds: ["Drama", "Comedy"]
+        let q3 = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            genre: Some("Drama".to_string()),
+            custom_keyword: Some("komedi".to_string()),
+            ..Default::default()
+        };
+        let v3 = build_advanced_discover_variables(&q3);
+        assert_eq!(
+            v3["constraints"]["genreConstraint"]["allGenreIds"],
+            json!(["Drama", "Comedy"])
+        );
+
+        // 4. Dedup case-insensitively when explicit genre matches custom topic genre
+        let q4 = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            genre: Some("Horror".to_string()),
+            custom_keyword: Some("korku".to_string()),
+            ..Default::default()
+        };
+        let v4 = build_advanced_discover_variables(&q4);
+        assert_eq!(
+            v4["constraints"]["genreConstraint"]["allGenreIds"],
+            json!(["Horror"])
+        );
+
+        // 5. Theme + genre-only custom topic without explicit genre still preserves concept genre in anyGenreIds
+        let q5 = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            theme: Some(DiscoverTheme::PostApocalyptic),
+            custom_keyword: Some("komedi".to_string()),
+            ..Default::default()
+        };
+        let v5 = build_advanced_discover_variables(&q5);
+        assert_eq!(
+            v5["constraints"]["keywordConstraint"]["anyKeywords"][0],
+            "post-apocalypse"
+        );
+        assert_eq!(
+            v5["constraints"]["genreConstraint"]["anyGenreIds"],
+            json!(["Comedy"])
+        );
+
+        // 6. Theme + explicit genre + genre-only custom topic preserves keywords AND merges allGenreIds
+        let q6 = AdvancedDiscoverQuery {
+            media_type: "movie".to_string(),
+            genre: Some("Sci-Fi".to_string()),
+            theme: Some(DiscoverTheme::PostApocalyptic),
+            custom_keyword: Some("korku".to_string()),
+            ..Default::default()
+        };
+        let v6 = build_advanced_discover_variables(&q6);
+        assert_eq!(
+            v6["constraints"]["keywordConstraint"]["anyKeywords"][0],
+            "post-apocalypse"
+        );
+        assert_eq!(
+            v6["constraints"]["genreConstraint"]["allGenreIds"],
+            json!(["Sci-Fi", "Horror"])
+        );
     }
 
     #[test]

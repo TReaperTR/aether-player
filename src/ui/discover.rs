@@ -6,11 +6,143 @@ use crate::app::{ActiveInput, AetherApp, DiscoverCatalogSource, OpenDropdown};
 use crate::ui::home::render_skeleton_row_responsive;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    compute_responsive_poster_card_size, format_tr_number, icon_search_glass, icon_shuffle,
-    render_active_filter_chip, render_cinema_poster_card_sized, render_dropdown_trigger,
-    render_popover_item, render_popover_menu, render_pro_text_input, render_text_tab,
-    truncate_words, ProTextInputSpec,
+    compute_responsive_grid_columns, compute_responsive_poster_card_size, format_tr_number,
+    icon_search_glass, icon_shuffle, render_active_filter_chip, render_cinema_poster_card_sized,
+    render_dropdown_trigger, render_popover_item, render_popover_menu, render_pro_text_input,
+    render_text_tab, truncate_words, ProTextInputSpec,
 };
+
+/// Overscan rows kept mounted above and below the visible Discover viewport to keep 120Hz scrolling
+/// buttery while staying far below the 260-image GPU LRU texture cap.
+const DISCOVER_VIRTUAL_OVERSCAN_ROWS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DiscoverVirtualWindow {
+    first_row: usize,
+    last_row: usize,
+    top_spacer_px: f32,
+    bottom_spacer_px: f32,
+}
+
+fn compute_discover_virtual_window(
+    total_items: usize,
+    cols: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    row_stride: f32,
+    overscan: usize,
+) -> Option<DiscoverVirtualWindow> {
+    if total_items == 0 || cols == 0 || !row_stride.is_finite() || row_stride <= 1.0 {
+        return None;
+    }
+    let total_rows = total_items.div_ceil(cols);
+    let safe_scroll = if scroll_y.is_finite() {
+        scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_vp = if viewport_h.is_finite() && viewport_h > row_stride {
+        viewport_h
+    } else {
+        900.0_f32.max(row_stride)
+    };
+    let raw_first = (safe_scroll / row_stride).floor() as usize;
+    let first_row = raw_first.saturating_sub(overscan).min(total_rows - 1);
+    let raw_last = ((safe_scroll + safe_vp) / row_stride).ceil() as usize;
+    let last_row = raw_last
+        .saturating_add(overscan)
+        .max(first_row)
+        .min(total_rows - 1);
+    let top_spacer_px = (first_row as f32) * row_stride;
+    let remaining_rows = total_rows.saturating_sub(last_row + 1);
+    let bottom_spacer_px = (remaining_rows as f32) * row_stride;
+    Some(DiscoverVirtualWindow {
+        first_row,
+        last_row,
+        top_spacer_px,
+        bottom_spacer_px,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum QuickMoodAction {
+    Mood {
+        mood_id: &'static str,
+        app_mood_label: &'static str,
+    },
+    Theme(DiscoverTheme),
+}
+
+struct QuickMoodPreset {
+    id: &'static str,
+    label: &'static str,
+    action: QuickMoodAction,
+}
+
+/// Calm 1-row Quick Mood / Theme Strip presets wired cleanly to `apply_discover_mood` and `DiscoverTheme`.
+const DISCOVER_QUICK_MOODS: &[QuickMoodPreset] = &[
+    QuickMoodPreset {
+        id: "imdb8",
+        label: "IMDb 8+ Başyapıtlar",
+        action: QuickMoodAction::Mood {
+            mood_id: "imdb8",
+            app_mood_label: "IMDb 8+ Başyapıtlar",
+        },
+    },
+    QuickMoodPreset {
+        id: "new",
+        label: "Yeni Çıkanlar",
+        action: QuickMoodAction::Mood {
+            mood_id: "new",
+            app_mood_label: "Yeni Çıkanlar",
+        },
+    },
+    QuickMoodPreset {
+        id: "post-apoc",
+        label: "Post-Apokaliptik",
+        action: QuickMoodAction::Theme(DiscoverTheme::PostApocalyptic),
+    },
+    QuickMoodPreset {
+        id: "dark",
+        label: "Karanlık Gerilim",
+        action: QuickMoodAction::Mood {
+            mood_id: "dark",
+            app_mood_label: "Karanlık Gerilim",
+        },
+    },
+    QuickMoodPreset {
+        id: "scifi",
+        label: "Bilim Kurgu",
+        action: QuickMoodAction::Mood {
+            mood_id: "scifi",
+            app_mood_label: "Uzay & Bilim Kurgu",
+        },
+    },
+    QuickMoodPreset {
+        id: "action",
+        label: "Hızlı Aksiyon",
+        action: QuickMoodAction::Mood {
+            mood_id: "action",
+            app_mood_label: "Hızlı Aksiyon",
+        },
+    },
+    QuickMoodPreset {
+        id: "binge",
+        label: "Dizi Maratonu",
+        action: QuickMoodAction::Mood {
+            mood_id: "binge",
+            app_mood_label: "Binge-Watch Diziler",
+        },
+    },
+    QuickMoodPreset {
+        id: "anim",
+        label: "Animasyon",
+        action: QuickMoodAction::Mood {
+            mood_id: "anim",
+            app_mood_label: "Animasyon",
+        },
+    },
+];
 
 /// 17 curated Turkish genres mapped cleanly to verified Cinemeta v3 & IMDb genre names.
 pub const DISCOVER_TURKISH_GENRES: &[(&str, &str)] = &[
@@ -79,7 +211,9 @@ pub fn render_discover(
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
     let filtered_items = app.filtered_discover_items();
+    let cols = compute_responsive_grid_columns(app.viewport_width_px, t).max(1);
     let (card_w, poster_h) = compute_responsive_poster_card_size(app.viewport_width_px, t);
+    let is_compact_toolbar = app.viewport_width_px < 1380.0;
 
     let extra_filter_count = usize::from(app.discover_filter.year_range != DiscoverYearRange::All)
         + usize::from(app.discover_filter.min_imdb.is_some())
@@ -132,6 +266,8 @@ pub fn render_discover(
 
     let hover_control = t.bg_control_hover;
     let hover_surface = t.bg_surface_hover;
+    let cta_hover = t.cta_bg_hover;
+    let border_strong = t.border_strong;
     let text_primary = t.text_primary;
 
     div()
@@ -141,30 +277,34 @@ pub fn render_discover(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // 1. Sticky 48px Minimalist Single-Line Toolbar (OUTSIDE smooth-scroll so popovers NEVER clip!)
+        // 1. Sticky Responsive Header Toolbar (wraps cleanly at 1280px, OUTSIDE smooth-scroll so popovers NEVER clip!)
         .child(
             div()
                 .flex_shrink_0()
                 .w_full()
-                .h(t.s(48.0))
+                .min_h(t.s(48.0))
                 .px(t.s(28.0))
+                .py(t.s(6.0))
                 .border_b_1()
                 .border_color(t.border_hairline)
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(t.s(14.0))
+                .gap_x(t.s(14.0))
+                .gap_y(t.s(8.0))
                 // Left: Quiet title + Borderless Text Tabs (Filmler | Diziler | Tümü) + live count
                 .child(
                     div()
-                        .h_full()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(t.s(18.0))
+                        .gap(t.s(16.0))
+                        .min_w_0()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(t.s(19.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text_primary)
@@ -172,11 +312,10 @@ pub fn render_discover(
                         )
                         .child(
                             div()
-                                .h_full()
                                 .flex()
                                 .flex_row()
-                                .items_end()
-                                .gap(t.s(14.0))
+                                .items_center()
+                                .gap(t.s(12.0))
                                 .child(render_text_tab(
                                     "disc-tab-movie",
                                     "Filmler",
@@ -216,16 +355,18 @@ pub fn render_discover(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(t.s(11.5))
                                 .text_color(t.text_muted)
                                 .child(count_text),
                         ),
                 )
-                // Right: 5 Quiet 34px Dropdown Triggers + Ghost Rastgele Trigger
+                // Right: 5 Quiet 34px Dropdown Triggers + Refined Filter-Aware "Ne İzlesem?" Trigger
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(t.s(7.0))
                         // Dropdown 1: Tema (2-Column Apple/Zed Popover with Inline Custom Topic Search + 16 Themes)
@@ -457,7 +598,7 @@ pub fn render_discover(
                                     el.child(render_popover_menu(
                                         "pop-disc-catalog-menu",
                                         t.s(248.0),
-                                        true,
+                                        !is_compact_toolbar,
                                         t,
                                         menu_body,
                                         cx,
@@ -537,30 +678,123 @@ pub fn render_discover(
                                     ))
                                 }),
                         )
-                        // Quiet Ghost Rastgele Trigger -> opens Quick-Preview Cinema Sheet directly!
+                        // Refined Filter-Aware "Ne İzlesem?" Trigger -> picks exclusively from active filters!
                         .child(
                             div()
                                 .id("disc-random-preview-btn")
+                                .flex_shrink_0()
                                 .h(t.s(34.0))
-                                .px(t.s(10.0))
+                                .px(t.s(12.0))
                                 .rounded(px(8.0))
+                                .bg(rgba(0xffffff0a))
+                                .border_1()
+                                .border_color(t.border_subtle)
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(t.s(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_secondary)
+                                .text_color(t.text_primary)
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(hover_control).text_color(text_primary))
+                                .hover(move |s| {
+                                    s.bg(hover_control)
+                                        .border_color(border_strong)
+                                        .text_color(text_primary)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_dropdown(cx);
                                     this.open_random_preview(cx);
                                 }))
-                                .child(icon_shuffle(t.s(13.0), t.text_secondary))
-                                .child("Rastgele"),
+                                .child(icon_shuffle(t.s(13.0), t.text_primary))
+                                .child("Ne İzlesem?"),
                         ),
                 ),
+        )
+        // 1b. Sleek 1-Row Quick Mood / Theme Strip (compact, calm, flex-wraps cleanly on 1280px)
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .px(t.s(28.0))
+                .py(t.s(7.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(t.s(6.0))
+                .children(DISCOVER_QUICK_MOODS.iter().map(|preset| {
+                    let is_active = match preset.action {
+                        QuickMoodAction::Mood { app_mood_label, .. } => {
+                            app.discover_mood.as_deref() == Some(app_mood_label)
+                        }
+                        QuickMoodAction::Theme(theme) => app.discover_theme == Some(theme),
+                    };
+                    let action = preset.action;
+                    div()
+                        .id(SharedString::from(format!("disc-mood-{}", preset.id)))
+                        .flex_shrink_0()
+                        .h(t.s(27.0))
+                        .px(t.s(10.5))
+                        .rounded(px(7.0))
+                        .bg(if is_active {
+                            t.cta_bg
+                        } else {
+                            t.bg_control
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            t.cta_bg
+                        } else {
+                            t.border_hairline
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(t.s(11.5))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            t.cta_text
+                        } else {
+                            t.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if is_active {
+                                s.bg(cta_hover)
+                            } else {
+                                s.bg(hover_control)
+                                    .border_color(border_strong)
+                                    .text_color(text_primary)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_dropdown(cx);
+                            match action {
+                                QuickMoodAction::Mood { mood_id, .. } => {
+                                    if is_active {
+                                        this.reset_discover_filters(cx);
+                                    } else {
+                                        this.apply_discover_mood(mood_id, cx);
+                                    }
+                                }
+                                QuickMoodAction::Theme(theme) => {
+                                    if is_active {
+                                        this.clear_discover_topic(cx);
+                                    } else {
+                                        this.select_discover_theme(Some(theme), cx);
+                                    }
+                                }
+                            }
+                        }))
+                        .child(preset.label)
+                })),
         )
         // 2. Conditional Active Filter Chips Strip — ONLY visible when >= 1 filter is non-default (0px at rest!)
         .when(has_active_chips, |el| {
@@ -713,6 +947,120 @@ pub fn render_discover(
                         .pb(t.s(56.0))
                         .child(if app.discover_loading && filtered_items.is_empty() {
                             render_skeleton_row_responsive(app.viewport_width_px, t)
+                        } else if filtered_items.is_empty() && app.discover_error.is_some() {
+                            let err_msg = truncate_words(
+                                app.discover_error.as_deref().unwrap_or_default().trim(),
+                                220,
+                            );
+                            div()
+                                .w_full()
+                                .py(t.s(56.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(t.s(520.0))
+                                        .px(t.s(24.0))
+                                        .py(t.s(22.0))
+                                        .rounded(t.panel_radius())
+                                        .bg(t.status_err_bg)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(t.s(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(t.status_err),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(15.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.text_primary)
+                                                        .child("Keşfet kataloğu yüklenemedi"),
+                                                ),
+                                        )
+                                        .when(!err_msg.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_center()
+                                                    .text_size(t.s(12.5))
+                                                    .line_height(t.s(18.5))
+                                                    .text_color(t.text_secondary)
+                                                    .child(err_msg),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .mt(t.s(6.0))
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(t.s(8.0))
+                                                .child(
+                                                    div()
+                                                        .id("disc-error-retry-btn")
+                                                        .h(t.s(36.0))
+                                                        .px(t.s(18.0))
+                                                        .rounded(t.pill_radius())
+                                                        .bg(t.cta_bg)
+                                                        .text_color(t.cta_text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(t.s(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(cta_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.retry_discover_fetch(cx);
+                                                        }))
+                                                        .child("Yeniden Dene"),
+                                                )
+                                                .when(has_active_chips, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("disc-error-reset-btn")
+                                                            .h(t.s(36.0))
+                                                            .px(t.s(15.0))
+                                                            .rounded(t.pill_radius())
+                                                            .bg(t.bg_control)
+                                                            .border_1()
+                                                            .border_color(t.border_subtle)
+                                                            .text_color(t.text_primary)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(t.s(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_control))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.reset_discover_filters(cx);
+                                                                },
+                                                            ))
+                                                            .child("Filtreleri Sıfırla"),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .into_any_element()
                         } else if filtered_items.is_empty() {
                             div()
                                 .py(t.s(64.0))
@@ -747,6 +1095,7 @@ pub fn render_discover(
                                         .text_size(t.s(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()
+                                        .hover(move |s| s.bg(cta_hover))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.reset_discover_filters(cx);
                                         }))
@@ -754,37 +1103,148 @@ pub fn render_discover(
                                 )
                                 .into_any_element()
                         } else {
+                            // Viewport Row Virtualization: mounts ONLY visible rows + 2-row overscan
+                            // so 100+ Discover cards never thrash the 260-image GPU texture LRU!
+                            let handle = app.discover_scroll.handle();
+                            let raw_scroll_y = (-handle.offset().y.as_f32()).max(0.0);
+                            let top_pad_px = t.s(20.0).as_f32();
+                            let grid_scroll_y = (raw_scroll_y - top_pad_px).max(0.0);
+                            let handle_vp_h = handle.bounds().size.height.as_f32();
+                            let viewport_h = if handle_vp_h.is_finite() && handle_vp_h > 64.0 {
+                                handle_vp_h
+                            } else if app.viewport_height_px.is_finite()
+                                && app.viewport_height_px > 200.0
+                            {
+                                app.viewport_height_px
+                            } else {
+                                900.0
+                            };
+
+                            let card_height = poster_h.as_f32() + (48.0 * t.factor).round();
+                            let row_gap = (24.0 * t.factor).round();
+                            let row_stride = card_height + row_gap;
+                            let col_gap = t.s(16.0);
+
+                            let window = compute_discover_virtual_window(
+                                filtered_items.len(),
+                                cols,
+                                grid_scroll_y,
+                                viewport_h,
+                                row_stride,
+                                DISCOVER_VIRTUAL_OVERSCAN_ROWS,
+                            );
+
+                            let mut grid_col = div().w_full().flex().flex_col();
+                            if let Some(win) = window {
+                                if win.top_spacer_px > 0.0 {
+                                    grid_col = grid_col.child(
+                                        div()
+                                            .w_full()
+                                            .h(px(win.top_spacer_px))
+                                            .flex_shrink_0(),
+                                    );
+                                }
+                                for row_idx in win.first_row..=win.last_row {
+                                    let start = row_idx * cols;
+                                    let end = (start + cols).min(filtered_items.len());
+                                    if start >= end {
+                                        break;
+                                    }
+                                    grid_col = grid_col.child(
+                                        div()
+                                            .id(SharedString::from(format!("disc-vrow-{row_idx}")))
+                                            .w_full()
+                                            .h(px(row_stride))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_start()
+                                            .gap(col_gap)
+                                            .children(
+                                                filtered_items[start..end].iter().enumerate().map(
+                                                    |(col_offset, item)| {
+                                                        let idx = start + col_offset;
+                                                        let progress = app
+                                                            .library
+                                                            .get(&item.id)
+                                                            .map(|e| e.progress_ratio())
+                                                            .filter(|&r| r > 0.02 && r < 0.96);
+                                                        render_cinema_poster_card_sized(
+                                                            &format!("disc-card-{idx}-{}", item.id),
+                                                            item,
+                                                            progress,
+                                                            None,
+                                                            card_w,
+                                                            poster_h,
+                                                            t,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ),
+                                            ),
+                                    );
+                                }
+                                if win.bottom_spacer_px > 0.0 {
+                                    grid_col = grid_col.child(
+                                        div()
+                                            .w_full()
+                                            .h(px(win.bottom_spacer_px))
+                                            .flex_shrink_0(),
+                                    );
+                                }
+                            }
+
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(t.s(28.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap_x(t.s(16.0))
-                                        .gap_y(t.s(24.0))
-                                        .children(filtered_items.iter().enumerate().map(
-                                            |(idx, item)| {
-                                                let progress = app
-                                                    .library
-                                                    .get(&item.id)
-                                                    .map(|e| e.progress_ratio())
-                                                    .filter(|&r| r > 0.02 && r < 0.96);
-                                                render_cinema_poster_card_sized(
-                                                    &format!("disc-card-{idx}-{}", item.id),
-                                                    item,
-                                                    progress,
-                                                    None,
-                                                    card_w,
-                                                    poster_h,
-                                                    t,
-                                                    cx,
-                                                )
-                                            },
-                                        )),
-                                )
+                                .gap(t.s(20.0))
+                                .child(grid_col)
+                                .when_some(app.discover_error.as_ref(), |el, err| {
+                                    let err_msg = truncate_words(err.trim(), 160);
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .px(t.s(14.0))
+                                            .py(t.s(10.0))
+                                            .rounded(t.card_radius())
+                                            .bg(t.status_err_bg)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(t.s(10.0))
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(12.0))
+                                                    .text_color(t.text_primary)
+                                                    .child(format!(
+                                                        "Ek içerikler yüklenemedi: {err_msg}"
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("disc-inline-error-retry")
+                                                    .h(t.s(30.0))
+                                                    .px(t.s(12.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.cta_bg)
+                                                    .text_color(t.cta_text)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(t.s(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(cta_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.retry_discover_fetch(cx);
+                                                    }))
+                                                    .child("Yeniden Dene"),
+                                            ),
+                                    )
+                                })
                                 .when(app.discover_has_more, |el| {
                                     el.child(
                                         div().flex().justify_center().pt(t.s(4.0)).child(
@@ -1218,4 +1678,49 @@ fn render_discover_filters_popover(
         .into_any_element();
 
     render_popover_menu("pop-disc-filters-menu", t.s(336.0), true, t, body, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_discover_virtual_window;
+
+    #[test]
+    fn discover_virtual_window_bounds_mounted_cards_and_preserves_total_height() {
+        let total_items: usize = 200;
+        let cols: usize = 8;
+        let total_rows = total_items.div_ceil(cols); // 25
+        let stride = 359.0;
+
+        // Top of page
+        let top = compute_discover_virtual_window(total_items, cols, 0.0, 900.0, stride, 2)
+            .expect("window");
+        assert_eq!(top.first_row, 0);
+        assert_eq!(top.last_row, 5);
+        assert_eq!(top.top_spacer_px, 0.0);
+        let mounted_top = top.last_row - top.first_row + 1;
+        assert!(mounted_top * cols < 100);
+        assert!(
+            ((top.top_spacer_px + mounted_top as f32 * stride + top.bottom_spacer_px)
+                - (total_rows as f32 * stride))
+                .abs()
+                < 0.01
+        );
+
+        // Mid-scroll
+        let mid = compute_discover_virtual_window(total_items, cols, 4200.0, 900.0, stride, 2)
+            .expect("window");
+        assert_eq!(mid.first_row, 9);
+        assert_eq!(mid.last_row, 17);
+        let mounted_mid = mid.last_row - mid.first_row + 1;
+        assert!(mounted_mid * cols < 120);
+        assert!(
+            ((mid.top_spacer_px + mounted_mid as f32 * stride + mid.bottom_spacer_px)
+                - (total_rows as f32 * stride))
+                .abs()
+                < 0.01
+        );
+
+        // Empty list
+        assert!(compute_discover_virtual_window(0, cols, 0.0, 900.0, stride, 2).is_none());
+    }
 }

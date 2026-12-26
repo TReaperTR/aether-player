@@ -4,7 +4,7 @@ use gpui::{
     FontWeight, MouseButton, ObjectFit, Pixels, ScrollEvent, SharedString,
 };
 
-use crate::api::stremio::{metahub_background_url, DiscoverSort, DiscoverYearRange};
+use crate::api::stremio::{metahub_background_url, DiscoverSort, DiscoverYearRange, MetaSummary};
 use crate::app::AetherApp;
 use crate::core::calendar::{
     turkish_month_short, turkish_weekday_short, CalendarBucket, CalendarDaySummary,
@@ -145,9 +145,11 @@ fn render_calendar_header(
         .border_color(t.border_hairline)
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(t.s(16.0))
+        .gap_x(t.s(16.0))
+        .gap_y(t.s(8.0))
         // Left: Title + muted tracked series count
         .child(
             div()
@@ -451,6 +453,7 @@ fn render_week_strip(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(t.s(8.0))
                 .children(days.iter().copied().map(|day| {
@@ -690,6 +693,22 @@ fn render_episode_grid(
         .into_any_element()
 }
 
+fn calendar_episode_to_summary(ep: &CalendarEpisodeItem) -> MetaSummary {
+    MetaSummary {
+        id: ep.series_id.clone(),
+        media_type: "series".to_string(),
+        name: ep.series_title.clone(),
+        poster: ep.poster.clone(),
+        background: ep.background.clone(),
+        logo: None,
+        description: ep.overview.clone(),
+        release_info: Some(ep.air_date.year().to_string()),
+        imdb_rating: None,
+        genres: Vec::new(),
+        runtime: None,
+    }
+}
+
 /// Borderless 16:9 widescreen calendar episode card (matching `detail.rs` still craft):
 /// - Full-bleed 16:9 still with bottom feather scrim, `S2 E4` bottom-left, crisp countdown bottom-right
 /// - Top-right frosted `Oynat` micro-button (`stop_propagation()` -> `play_calendar_episode`)
@@ -799,8 +818,14 @@ fn render_calendar_episode_card(
         None
     };
 
-    let ep_for_still = ep.clone();
-    let ep_for_title = ep.clone();
+    let ep_summary_still = calendar_episode_to_summary(ep);
+    let ep_summary_title = ep_summary_still.clone();
+    let ep_summary_heading = ep_summary_still.clone();
+    let ep_season = ep.season;
+    let ep_number = ep.episode;
+    let ep_id_still = (!ep.ep_id.trim().is_empty()).then(|| ep.ep_id.clone());
+    let ep_id_title = ep_id_still.clone();
+    let ep_id_heading = ep_id_still.clone();
     let ep_for_play = ep.clone();
     let play_btn_id = SharedString::from(format!(
         "cal-play-{scope}-{idx}-{}-s{}e{}",
@@ -837,7 +862,13 @@ fn render_calendar_episode_card(
                 .cursor_pointer()
                 .hover(move |s| s.border_color(hover_border))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_calendar_series_detail(&ep_for_still, cx);
+                    this.open_calendar_episode(
+                        &ep_summary_still,
+                        ep_season,
+                        ep_number,
+                        ep_id_still.clone(),
+                        cx,
+                    );
                 }))
                 .child(div().absolute().inset_0().child(backdrop_layer))
                 .when_some(aired_thumb_layer, |still, thumb| {
@@ -979,7 +1010,7 @@ fn render_calendar_episode_card(
                 .flex()
                 .flex_col()
                 .gap(px(3.5))
-                // Show title (muted hover-underline -> open_calendar_series_detail)
+                // Show title (muted hover-underline -> deep-links directly into this episode's Detail view)
                 .child(
                     div()
                         .id(SharedString::from(format!(
@@ -995,13 +1026,23 @@ fn render_calendar_episode_card(
                         .hover(move |s| s.text_color(text_primary).underline())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.open_calendar_series_detail(&ep_for_title, cx);
+                            this.open_calendar_episode(
+                                &ep_summary_title,
+                                ep_season,
+                                ep_number,
+                                ep_id_title.clone(),
+                                cx,
+                            );
                         }))
                         .child(series_title),
                 )
-                // Episode title
+                // Episode title (clickable deep-link directly to this exact (season, episode))
                 .child(
                     div()
+                        .id(SharedString::from(format!(
+                            "cal-ep-{scope}-{idx}-{}-s{}e{}",
+                            ep.series_id, ep.season, ep.episode
+                        )))
                         .w_full()
                         .text_size(t.s(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1011,6 +1052,18 @@ fn render_calendar_episode_card(
                             t.text_primary
                         })
                         .truncate()
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(text_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_calendar_episode(
+                                &ep_summary_heading,
+                                ep_season,
+                                ep_number,
+                                ep_id_heading.clone(),
+                                cx,
+                            );
+                        }))
                         .child(ep_heading),
                 )
                 // 2-line Turkish overview

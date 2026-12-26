@@ -1,15 +1,12 @@
-use std::cell::RefCell;
-
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, AnyElement, Context,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollEvent,
-    SharedString,
+    FontWeight, MouseButton, ObjectFit, Pixels, ScrollEvent, SharedString,
 };
 
 use crate::api::stremio::{
     metahub_background_url, metahub_logo_url, EpisodeInfo, MetaDetail,
 };
-use crate::app::{AetherApp, OpenDropdown};
+use crate::app::{AetherApp, OpenDropdown, Route};
 use crate::core::library::WatchStatus;
 use crate::core::stream_ranker::{
     RankedStream, Resolution, SpeedTier, StreamFilter, StreamMetadata,
@@ -17,7 +14,7 @@ use crate::core::stream_ranker::{
 use crate::core::translate::decode_html_entities;
 use crate::ui::home::render_skeleton_row_responsive;
 use crate::ui::reviews::{format_date_tr, render_reviews_editorial_section};
-use crate::ui::scroll::{RailDragState, RAIL_ARROW_STEP_PX};
+use crate::ui::scroll::RAIL_ARROW_STEP_PX;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_grid_columns, format_runtime_tr, icon_check, icon_chevron,
@@ -25,10 +22,6 @@ use crate::ui::{
     localize_genre_tr, render_cinema_poster_card, render_dropdown_trigger, render_popover_item,
     render_popover_menu, render_text_tab, sanitize_synopsis_source, truncate_words,
 };
-
-thread_local! {
-    static DETAIL_SIMILAR_DRAG: RefCell<Option<RailDragState>> = const { RefCell::new(None) };
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EpisodeWatchState {
@@ -327,38 +320,164 @@ fn format_stream_right_stack(m: &StreamMetadata) -> (String, String) {
 /// 5. On-Demand Right Slide-Over `Kaynaklar` Cinema Sheet (`app.detail_sources_open`).
 pub fn render_detail(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let Some(meta) = app.detail_meta.as_ref() else {
+        let retry_target = match &app.route {
+            Route::Detail { media_type, id } => Some((media_type.clone(), id.clone())),
+            _ => None,
+        };
+        let cta_hover = t.cta_bg_hover;
+        let control_hover = t.bg_control_hover;
+        let text_primary = t.text_primary;
+
+        if app.detail_loading && app.detail_error.is_none() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(10.0))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(t.accent))
+                        .child(
+                            div()
+                                .text_size(t.s(15.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child("İçerik detayları yükleniyor..."),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let has_error = app.detail_error.is_some();
+        let heading = if has_error {
+            "İçerik detayları yüklenemedi"
+        } else {
+            "İçerik bulunamadı"
+        };
+        let detail_message = app.detail_error.clone().unwrap_or_else(|| {
+            "İstenen yapım bilgilerine şu an ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyebilirsiniz.".to_string()
+        });
+
         return div()
             .flex_1()
             .min_h_0()
             .w_full()
+            .px(t.s(28.0))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
+                    .id("detail-error-card")
+                    .w_full()
+                    .max_w(t.s(460.0))
+                    .p(t.s(28.0))
+                    .rounded(t.panel_radius())
+                    .bg(t.bg_elevated)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow(t.modal_shadow())
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(t.s(8.0))
+                    .gap(t.s(12.0))
                     .child(
                         div()
-                            .text_size(t.s(15.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_primary)
-                            .child(if app.detail_loading {
-                                "İçerik detayları yükleniyor..."
-                            } else {
-                                "İçerik bulunamadı"
-                            }),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.s(8.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(if has_error { t.status_err } else { t.text_muted }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.s(16.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(heading),
+                            ),
                     )
-                    .when_some(app.detail_error.as_ref(), |el, err| {
-                        el.child(
-                            div()
-                                .text_size(t.s(12.5))
-                                .text_color(t.status_err)
-                                .child(err.clone()),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(t.s(12.5))
+                            .line_height(t.s(19.0))
+                            .text_color(if has_error {
+                                t.text_secondary
+                            } else {
+                                t.text_muted
+                            })
+                            .child(detail_message),
+                    )
+                    .child(
+                        div()
+                            .pt(t.s(6.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(t.s(10.0))
+                            .when_some(retry_target, |row, (mt, id)| {
+                                row.child(
+                                    div()
+                                        .id("detail-error-retry-btn")
+                                        .h(t.s(38.0))
+                                        .px(t.s(20.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(t.cta_bg)
+                                        .text_color(t.cta_text)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(cta_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_detail(mt.clone(), id.clone(), cx);
+                                        }))
+                                        .child("Yeniden Dene"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("detail-error-back-btn")
+                                    .h(t.s(38.0))
+                                    .px(t.s(16.0))
+                                    .rounded(t.pill_radius())
+                                    .bg(t.bg_control)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_color(t.text_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(t.s(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(control_hover).text_color(text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.can_go_back() {
+                                            this.go_back(cx);
+                                        } else {
+                                            this.navigate(Route::Home, cx);
+                                        }
+                                    }))
+                                    .child("Geri Dön"),
+                            ),
+                    ),
             )
             .into_any_element();
     };
@@ -487,7 +606,14 @@ fn render_detail_hero(
         None
     };
 
-    let primary_cta_label = if let Some((s, e, _)) = target_ep.as_ref() {
+    let play_preparing = app.detail_play_preparing;
+    let primary_cta_label = if play_preparing {
+        if let Some((s, e, _)) = target_ep.as_ref() {
+            format!("Hazırlanıyor... · S{s} E{e}")
+        } else {
+            "Hazırlanıyor...".to_string()
+        }
+    } else if let Some((s, e, _)) = target_ep.as_ref() {
         let ep_resumable = has_active_resume
             && match last_watched_ep {
                 Some((ls, le)) => ls == *s && le == *e,
@@ -583,24 +709,30 @@ fn render_detail_hero(
         "Kaynaklar".to_string()
     };
 
-    let best_caption_parts: Option<(String, Option<(SpeedTier, String)>)> = app
-        .stream_rank
-        .best
-        .as_ref()
-        .map(|b| {
-            let spec = format_hero_smart_pick_spec(&b.meta);
-            let prefix = if spec.is_empty() {
-                "Akıllı Seçim".to_string()
-            } else {
-                format!("Akıllı Seçim · {spec}")
-            };
-            let speed = b.meta.speed_tag_tr().map(|tag| (b.meta.speed_tier, tag));
-            (prefix, speed)
-        })
-        .or_else(|| {
-            app.streams_loading
-                .then(|| ("En iyi kaynaklar taranıyor...".to_string(), None))
-        });
+    let best_caption_parts: Option<(String, Option<(SpeedTier, String)>)> = if play_preparing {
+        Some((
+            "En hızlı kaynaklar taranıyor, video otomatik başlayacak...".to_string(),
+            None,
+        ))
+    } else {
+        app.stream_rank
+            .best
+            .as_ref()
+            .map(|b| {
+                let spec = format_hero_smart_pick_spec(&b.meta);
+                let prefix = if spec.is_empty() {
+                    "Akıllı Seçim".to_string()
+                } else {
+                    format!("Akıllı Seçim · {spec}")
+                };
+                let speed = b.meta.speed_tag_tr().map(|tag| (b.meta.speed_tier, tag));
+                (prefix, speed)
+            })
+            .or_else(|| {
+                app.streams_loading
+                    .then(|| ("En iyi kaynaklar taranıyor...".to_string(), None))
+            })
+    };
 
     // Clean decoded credits lists (clickable -> Person Filmography Sheet)
     let cast_names: Vec<String> = meta
@@ -827,14 +959,21 @@ fn render_detail_hero(
                                 .flex_wrap()
                                 .items_center()
                                 .gap(t.s(10.0))
-                                // Pure-White Primary CTA: Devam Et / Oynat
+                                // Pure-White Primary CTA: Devam Et / Oynat / Hazırlanıyor...
                                 .child(
                                     div()
                                         .id("detail-smart-play-cta")
                                         .h(t.s(44.0))
                                         .px(t.s(26.0))
                                         .rounded(t.pill_radius())
-                                        .bg(t.cta_bg)
+                                        .bg(if play_preparing {
+                                            t.cta_bg.alpha(0.90)
+                                        } else {
+                                            t.cta_bg
+                                        })
+                                        .when(play_preparing, |btn| {
+                                            btn.border_1().border_color(t.accent.alpha(0.65))
+                                        })
                                         .text_color(t.cta_text)
                                         .flex()
                                         .flex_row()
@@ -843,9 +982,13 @@ fn render_detail_hero(
                                         .gap(t.s(8.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_size(t.s(13.5))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(cta_hover))
+                                        .when(!play_preparing, |btn| {
+                                            btn.cursor_pointer().hover(move |s| s.bg(cta_hover))
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.detail_play_preparing {
+                                                return;
+                                            }
                                             if let Some((s, e, ep_id)) = target_ep_for_cta.as_ref()
                                             {
                                                 this.play_episode_smart(*s, *e, ep_id.clone(), cx);
@@ -853,7 +996,17 @@ fn render_detail_hero(
                                                 this.play_best_stream(cx);
                                             }
                                         }))
-                                        .child(icon_play_solid(t.s(12.5), t.cta_text))
+                                        .child(if play_preparing {
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .bg(t.accent)
+                                                .flex_shrink_0()
+                                                .into_any_element()
+                                        } else {
+                                            icon_play_solid(t.s(12.5), t.cta_text)
+                                        })
                                         .child(primary_cta_label),
                                 )
                                 // Frosted Secondary CTA: Fragman
@@ -1700,7 +1853,10 @@ fn render_episode_card(
         render_atmospheric_episode_fallback(atmospheric_url, fallback_bg)
     };
 
-    let rest_border = if selected {
+    let ep_preparing = selected && app.detail_play_preparing;
+    let rest_border = if ep_preparing {
+        t.accent.alpha(0.80)
+    } else if selected {
         rgba(0xffffff3d)
     } else {
         rgba(0xffffff0e)
@@ -1801,8 +1957,38 @@ fn render_episode_card(
                                 .text_color(rgba(0xf5f5f7e8))
                                 .child(format!("BÖLÜM {ep_e}")),
                         )
+                        .when(ep_preparing, |row| {
+                            row.child(
+                                div()
+                                    .px(t.s(8.0))
+                                    .py(px(2.5))
+                                    .rounded(t.pill_radius())
+                                    .bg(rgba(0x09090cd8))
+                                    .border_1()
+                                    .border_color(t.accent.alpha(0.55))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded_full()
+                                            .bg(t.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf5f5f7))
+                                            .child("Hazırlanıyor..."),
+                                    ),
+                            )
+                        })
                         .when(
-                            matches!(watch_state, EpisodeWatchState::Current { .. }),
+                            !ep_preparing
+                                && matches!(watch_state, EpisodeWatchState::Current { .. }),
                             |row| {
                                 row.child(
                                     div()
@@ -1827,7 +2013,7 @@ fn render_episode_card(
                                 )
                             },
                         )
-                        .when(watch_state == EpisodeWatchState::Watched, |row| {
+                        .when(!ep_preparing && watch_state == EpisodeWatchState::Watched, |row| {
                             row.child(
                                 div()
                                     .flex()
@@ -2177,6 +2363,7 @@ fn render_detail_sources_sheet(
                                 || mq.meta.is_dv)
                     });
 
+                    let best_blacklisted = app.is_stream_blacklisted(&best.stream);
                     sheet.child(
                         div()
                             .mx(t.s(20.0))
@@ -2189,6 +2376,7 @@ fn render_detail_sources_sheet(
                                 "ÖNERİLEN",
                                 best,
                                 true,
+                                best_blacklisted,
                                 cta_hover,
                                 t,
                                 cx,
@@ -2199,11 +2387,13 @@ fn render_detail_sources_sheet(
                                 } else {
                                     "MAKS KALİTE"
                                 };
+                                let mq_blacklisted = app.is_stream_blacklisted(&mq.stream);
                                 col.child(render_smart_pick_card(
                                     "detail-sources-max4k-play",
                                     mq_kicker,
                                     mq,
                                     false,
+                                    mq_blacklisted,
                                     cta_hover,
                                     t,
                                     cx,
@@ -2459,7 +2649,15 @@ fn render_detail_sources_sheet(
                                         .children(
                                             filtered_streams.iter().take(60).enumerate().map(
                                                 |(idx, ranked)| {
-                                                    render_stream_row(idx, ranked, t, cx)
+                                                    let blacklisted =
+                                                        app.is_stream_blacklisted(&ranked.stream);
+                                                    render_stream_row(
+                                                        idx,
+                                                        ranked,
+                                                        blacklisted,
+                                                        t,
+                                                        cx,
+                                                    )
                                                 },
                                             ),
                                         )
@@ -2513,11 +2711,13 @@ fn render_detail_sources_sheet(
 
 /// Renders a clean monochrome smart-pick card (`ÖNERİLEN` / `MAKS 4K`) inside the Slide-Over
 /// `Kaynaklar` sheet with `speed_tag_tr()` and a quiet `6px` semantic dot (ZERO neon pills).
+#[allow(clippy::too_many_arguments)]
 fn render_smart_pick_card(
     button_id: &'static str,
     kicker: &'static str,
     ranked: &RankedStream,
     primary: bool,
+    blacklisted: bool,
     cta_hover: gpui::Rgba,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
@@ -2560,10 +2760,21 @@ fn render_smart_pick_card(
                 .gap(px(2.5))
                 .child(
                     div()
-                        .text_size(t.s(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_muted)
-                        .child(kicker),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(t.s(6.0))
+                        .child(
+                            div()
+                                .text_size(t.s(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child(kicker),
+                        )
+                        .when(blacklisted, |row| {
+                            row.child(render_blacklisted_source_chip(t))
+                        }),
                 )
                 .child(
                     div()
@@ -2711,10 +2922,42 @@ fn render_smart_pick_card(
         .into_any_element()
 }
 
+/// Subtle muted chip indicating a stream timed out or failed earlier in this session (still retryable).
+fn render_blacklisted_source_chip(t: &ThemeTokens) -> AnyElement {
+    div()
+        .px(t.s(7.0))
+        .py(px(1.5))
+        .rounded(px(5.0))
+        .bg(rgba(0xffffff0a))
+        .border_1()
+        .border_color(t.border_hairline)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .w(px(5.0))
+                .h(px(5.0))
+                .rounded_full()
+                .bg(t.status_warn.alpha(0.80))
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .text_size(t.s(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_muted)
+                .child("Son denemede yanıt vermedi"),
+        )
+        .into_any_element()
+}
+
 /// Monochrome hairline-divided stream row with quiet `6px` `SpeedTier` dot (ZERO boxes / neon pills).
 fn render_stream_row(
     idx: usize,
     ranked: &RankedStream,
+    blacklisted: bool,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
@@ -2771,7 +3014,11 @@ fn render_stream_row(
                     div()
                         .text_size(t.s(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
+                        .text_color(if blacklisted {
+                            t.text_secondary
+                        } else {
+                            t.text_primary
+                        })
                         .truncate()
                         .child(headline),
                 )
@@ -2782,6 +3029,16 @@ fn render_stream_row(
                             .text_color(t.text_muted)
                             .truncate()
                             .child(subline),
+                    )
+                })
+                .when(blacklisted, |col| {
+                    col.child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(render_blacklisted_source_chip(t)),
                     )
                 }),
         )
@@ -2894,7 +3151,7 @@ fn render_detail_reviews_section(
 }
 
 /// 4b. Full-Width Lazy Horizontal "Benzer Yapımlar" Poster Rail backed by `app.detail_similar_scroll`
-/// with smooth horizontal wheel gliding, click-and-drag panning, and floating `<` / `>` arrows.
+/// with smooth horizontal wheel gliding and floating `<` / `>` arrows.
 fn render_detail_similar_section(
     app: &AetherApp,
     t: &ThemeTokens,
@@ -2992,63 +3249,6 @@ fn render_detail_similar_section(
                                 cx.notify();
                             }
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                                this.begin_rail_drag("detail-similar-rail", ev.position.x);
-                                DETAIL_SIMILAR_DRAG.with(|slot| {
-                                    *slot.borrow_mut() = Some(RailDragState::begin(
-                                        "detail-similar-rail",
-                                        ev.position.x,
-                                    ));
-                                });
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                            if !ev.dragging() {
-                                let vel = DETAIL_SIMILAR_DRAG
-                                    .with(|slot| slot.borrow_mut().take())
-                                    .and_then(RailDragState::finish);
-                                if let Some(v) = vel {
-                                    this.detail_similar_scroll.release_drag_inertia_x(v);
-                                    cx.notify();
-                                }
-                                return;
-                            }
-                            let step = DETAIL_SIMILAR_DRAG.with(|slot| {
-                                let mut borrow = slot.borrow_mut();
-                                borrow.as_mut().and_then(|d| d.update(ev.position.x))
-                            });
-                            if let Some(dx) = step {
-                                this.detail_similar_scroll.drag_x_by(dx);
-                                this.note_scroll_activity();
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                let vel = DETAIL_SIMILAR_DRAG
-                                    .with(|slot| slot.borrow_mut().take())
-                                    .and_then(RailDragState::finish);
-                                if let Some(v) = vel {
-                                    this.detail_similar_scroll.release_drag_inertia_x(v);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                let vel = DETAIL_SIMILAR_DRAG
-                                    .with(|slot| slot.borrow_mut().take())
-                                    .and_then(RailDragState::finish);
-                                if let Some(v) = vel {
-                                    this.detail_similar_scroll.release_drag_inertia_x(v);
-                                    cx.notify();
-                                }
-                            }),
-                        )
                         .children(cards)
                         .child(div().flex_shrink_0().w(t.s(36.0)).h(px(1.0)));
 

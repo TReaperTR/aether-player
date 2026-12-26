@@ -12,14 +12,18 @@
 //! - `OpenAiCompatible` (OpenAI, DeepSeek, LM Studio, llama-server, custom gateways)
 //!
 //! Features:
-//! - Context-aware cinema Turkish prompting with rolling `context_window` dialogue continuity
-//! - Multi-stage JSON + fallback line parser with 1-time targeted missing-ID retry
+//! - Context-aware cinema Turkish prompting with compact `id|text` cloud protocol (~45-50% fewer output tokens)
+//! - Gemini zero-overhead `thinkingConfig` tuning with automatic HTTP 400 fallback for legacy/custom models
+//! - Whole-episode exact-string deduplication with instant multi-timestamp fan-out
+//! - Playback-cursor priority batch ordering (first subtitles at current scene in ~1s, ripple forward, then backfill)
+//! - True bounded-concurrency parallel waves (`FuturesUnordered`) with adaptive 429 AIMD backoff
+//! - Multi-stage compact/JSON/fallback line parser with 1-time targeted missing-ID retry
 //! - Reverso Neural Context & Google GTX 1-to-1 cue alignment with recursive bisection fallback on line mismatch
-//! - Fast-start progressive batching (12/18 FreeCloud, 15/25 Google GTX, 8/14 BuiltinLocal, 15/35 Cloud LLM) with atomic disk cache
 //! - Cooperative cancellation via `Arc<AtomicBool>`
 //! - Online subtitle fetcher (gzip/zip/UTF-8/UTF-16/Windows-1254/1252)
 //! - Embedded MKV/MP4 English text subtitle extraction via FFmpeg (`CREATE_NO_WINDOW`)
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,7 +33,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,19 +51,19 @@ use crate::core::subtitles::{
 };
 
 pub const FAST_START_BATCH_SIZE: usize = 15;
+pub const MULTILINE_SENTINEL: &str = " \u{23CE} ";
+const MULTILINE_SENTINEL_CHAR: char = '\u{23CE}';
 pub const BUILTIN_LOCAL_FIRST_BATCH_SIZE: usize = 8;
 pub const BUILTIN_LOCAL_STEADY_BATCH_SIZE: usize = 14;
 pub const BUILTIN_LOCAL_TEMPERATURE: f64 = 0.25;
 pub const FREE_CLOUD_REVERSO_URL: &str = "https://api.reverso.net/translate/v1/translation";
 pub const FREE_CLOUD_MODEL_ID: &str = "reverso-neural-context";
 pub const FREE_CLOUD_FIRST_BATCH_SIZE: usize = 12;
-pub const FREE_CLOUD_STEADY_BATCH_SIZE: usize = 18;
-const FREE_CLOUD_BATCH_PACING_MS: u64 = 120;
+pub const FREE_CLOUD_STEADY_BATCH_SIZE: usize = 24;
 pub const GOOGLE_TRANSLATE_GTX_URL: &str = "https://translate.googleapis.com/translate_a/single";
 pub const GOOGLE_TRANSLATE_MODEL_ID: &str = "google-gtx";
 pub const GOOGLE_TRANSLATE_FIRST_BATCH_SIZE: usize = 15;
-pub const GOOGLE_TRANSLATE_STEADY_BATCH_SIZE: usize = 25;
-const GOOGLE_TRANSLATE_BATCH_PACING_MS: u64 = 80;
+pub const GOOGLE_TRANSLATE_STEADY_BATCH_SIZE: usize = 35;
 const FREE_CLOUD_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const MAX_SUBTITLE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 30;
@@ -68,14 +72,14 @@ const AI_SUBTITLE_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VE
 /// Process-wide pooled HTTP client for AI subtitle translation, Ollama model discovery,
 /// provider health checks, and online subtitle downloads.
 ///
-/// Shares TCP keep-alive connections and TLS sessions across batches and user actions
+/// Shares TCP keep-alive connections and TLS sessions across parallel waves and user actions
 /// instead of constructing an unpooled `reqwest::Client::new()` per request.
 pub fn ai_subtitle_pooled_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(12)
             .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(10))
             .user_agent(AI_SUBTITLE_USER_AGENT)
@@ -935,8 +939,105 @@ pub async fn resolve_active_backend(
 }
 
 // ============================================================================
-// CONTEXT-AWARE CINEMA PROMPTING & MULTI-STAGE ROBUST PARSER
+// TURBO TUNING: THINKING CONFIG, COMPACT PROTOCOL & MULTI-STAGE ROBUST PARSER
 // ============================================================================
+
+/// Returns zero-overhead `thinkingConfig` JSON for Gemini reasoning-capable models:
+/// - `gemini-2.5-flash*` -> `{"thinkingBudget": 0}` (disables hidden thinking tokens -> 4x-6x faster)
+/// - `gemini-2.5-pro*` -> `{"thinkingBudget": 128}` (minimum allowed budget)
+/// - `gemini-3*` -> `{"thinkingLevel": "minimal"}`
+/// - Other/legacy models (e.g. `gemini-2.0-flash`, `gemini-1.5-*`) -> `None`
+pub fn gemini_thinking_config_for_model(model: &str) -> Option<Value> {
+    let lower = model.trim().to_ascii_lowercase();
+    let normalized = lower.strip_prefix("models/").unwrap_or(&lower);
+    if normalized.starts_with("gemini-2.5-flash") {
+        Some(json!({ "thinkingBudget": 0 }))
+    } else if normalized.starts_with("gemini-2.5-pro") {
+        Some(json!({ "thinkingBudget": 128 }))
+    } else if normalized.starts_with("gemini-3") {
+        Some(json!({ "thinkingLevel": "minimal" }))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` for cloud LLM backends that benefit from the compact `<id>|<text>` line protocol
+/// (cutting output tokens by ~45-50% and avoiding constrained-JSON decoder slowdown).
+pub fn uses_compact_line_protocol(provider: AiSubtitleProvider) -> bool {
+    matches!(
+        provider,
+        AiSubtitleProvider::Gemini
+            | AiSubtitleProvider::OpenRouter
+            | AiSubtitleProvider::OpenAiCompatible
+            | AiSubtitleProvider::Groq
+    )
+}
+
+fn encode_compact_cue_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', MULTILINE_SENTINEL)
+}
+
+fn restore_multiline_sentinel(raw: &str) -> String {
+    if !raw.contains(MULTILINE_SENTINEL_CHAR) {
+        return raw.to_string();
+    }
+    static RE_SENTINEL: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SENTINEL.get_or_init(|| Regex::new(r"[ \t]*\u{23CE}[ \t]*").unwrap());
+    re.replace_all(raw, "\n").into_owned()
+}
+
+pub fn build_compact_system_prompt(tone: AiSubtitleTone) -> String {
+    format!(
+        "Sen profesyonel bir film/dizi Türkçe altyazı çevirmenisin.\n\
+         Ton: {tone_rule}\n\
+         Kurallar:\n\
+         1. Her giriş satırı `<id>|<İngilizce>` biçimindedir. Yanıt olarak SADECE `<id>|<Türkçe çeviri>` satırları döndür.\n\
+         2. Her id numarasını birebir koru; satır atlama, birleştirme, bölme, açıklama, markdown veya JSON ekleme.\n\
+         3. Biçim etiketlerini (`<i>`, `</i>`, `<b>`, `</b>`) ve satır sonu işaretini (`{sentinel}`) aynen koru.\n\
+         4. Özel isimleri yerleşik Türkçe karşılığı yoksa çevirme; kısa ve doğal sinema Türkçesi kur.",
+        tone_rule = tone.prompt_instruction(),
+        sentinel = MULTILINE_SENTINEL,
+    )
+}
+
+pub fn build_compact_user_prompt(
+    batch: &[IndexedCue],
+    media_ctx: &MediaSubtitleContext,
+    prev_en_context: &[String],
+) -> String {
+    let mut out = String::with_capacity(batch.len() * 48 + 128);
+    let header = media_ctx.prompt_header();
+    if !header.is_empty() {
+        out.push_str("Yapım: ");
+        out.push_str(&header);
+        out.push('\n');
+    }
+    if !prev_en_context.is_empty() {
+        out.push_str("Önceki bağlam (çevirme):\n");
+        for line in prev_en_context {
+            let clean = line
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .to_string();
+            if !clean.is_empty() {
+                out.push_str("- ");
+                out.push_str(&clean);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str("Satırlar:\n");
+    for cue in batch {
+        out.push_str(&cue.id.to_string());
+        out.push('|');
+        out.push_str(&encode_compact_cue_text(&cue.text));
+        out.push('\n');
+    }
+    out
+}
 
 pub fn build_system_prompt(tone: AiSubtitleTone) -> String {
     format!(
@@ -997,8 +1098,8 @@ fn strip_think_and_fences(raw: &str) -> String {
     let trimmed = without_think.trim();
 
     static RE_FENCE: OnceLock<Regex> = OnceLock::new();
-    let re_fence =
-        RE_FENCE.get_or_init(|| Regex::new(r"(?is)```(?:json)?\s*(.*?)\s*```").unwrap());
+    let re_fence = RE_FENCE
+        .get_or_init(|| Regex::new(r"(?is)```[a-zA-Z0-9_-]*\s*(.*?)\s*```").unwrap());
     if let Some(caps) = re_fence.captures(trimmed) {
         if let Some(inner) = caps.get(1) {
             return inner.as_str().trim().to_string();
@@ -1023,7 +1124,8 @@ fn parse_id_value(v: &Value) -> Option<usize> {
 fn parse_translated_text_field(obj: &serde_json::Map<String, Value>) -> Option<String> {
     for key in ["tr", "t", "text", "translation", "translated", "turkish"] {
         if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-            let clean = normalize_translated_line(s);
+            let restored = restore_multiline_sentinel(s);
+            let clean = normalize_translated_line(&restored);
             if !clean.is_empty() {
                 return Some(clean);
             }
@@ -1073,7 +1175,8 @@ fn extract_items_from_json_value(
             if out.is_empty() {
                 for (k, v) in map {
                     if let (Ok(id), Some(s)) = (k.trim().parse::<usize>(), v.as_str()) {
-                        let clean = normalize_translated_line(s);
+                        let restored = restore_multiline_sentinel(s);
+                        let clean = normalize_translated_line(&restored);
                         if expected.contains(&id) && !clean.is_empty() {
                             out.insert(id, clean);
                         }
@@ -1085,23 +1188,37 @@ fn extract_items_from_json_value(
     }
 }
 
-/// Multi-stage LLM response parser:
-/// 1. Strips optional `<think>...</think>` blocks and markdown code fences (` ```json ... ``` `)
-/// 2. Extracts and parses `{"items":[{"id":1,"tr":"..."}]}` (also accepting bare arrays,
-///    `"t"`/`"text"` keys, string IDs, and `{"1":"..."}` object maps)
-/// 3. Falls back to numbered line regex (`[1] ...`, `1. ...`, `1: ...`) for any unparsed IDs.
-pub fn parse_ai_batch_response(raw: &str, expected_ids: &[usize]) -> HashMap<usize, String> {
-    let expected: HashSet<usize> = expected_ids.iter().copied().collect();
-    let mut parsed: HashMap<usize, String> = HashMap::new();
-    if expected.is_empty() || raw.trim().is_empty() {
-        return parsed;
+fn parse_compact_pipe_lines(
+    cleaned: &str,
+    expected: &HashSet<usize>,
+    parsed: &mut HashMap<usize, String>,
+) {
+    static RE_PIPE: OnceLock<Regex> = OnceLock::new();
+    let re_pipe = RE_PIPE.get_or_init(|| Regex::new(r"^\s*(\d+)\s*\|\s*(.+?)\s*$").unwrap());
+
+    for line in cleaned.lines() {
+        if let Some(caps) = re_pipe.captures(line) {
+            if let Ok(id) = caps[1].parse::<usize>() {
+                if expected.contains(&id) && !parsed.contains_key(&id) {
+                    let restored = restore_multiline_sentinel(caps[2].trim()).replace("\\n", "\n");
+                    let clean = normalize_translated_line(&restored);
+                    if !clean.is_empty() {
+                        parsed.insert(id, clean);
+                    }
+                }
+            }
+        }
     }
+}
 
-    let cleaned = strip_think_and_fences(raw);
-
+fn parse_json_stages(
+    cleaned: &str,
+    expected: &HashSet<usize>,
+    parsed: &mut HashMap<usize, String>,
+) {
     // Stage 1a: Direct JSON parse
-    if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
-        extract_items_from_json_value(&val, &expected, &mut parsed);
+    if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
+        extract_items_from_json_value(&val, expected, parsed);
     }
 
     // Stage 1b: Extract outermost `{ ... }` object slice
@@ -1109,7 +1226,7 @@ pub fn parse_ai_batch_response(raw: &str, expected_ids: &[usize]) -> HashMap<usi
         if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
             if start < end {
                 if let Ok(val) = serde_json::from_str::<Value>(&cleaned[start..=end]) {
-                    extract_items_from_json_value(&val, &expected, &mut parsed);
+                    extract_items_from_json_value(&val, expected, parsed);
                 }
             }
         }
@@ -1120,9 +1237,38 @@ pub fn parse_ai_batch_response(raw: &str, expected_ids: &[usize]) -> HashMap<usi
         if let (Some(start), Some(end)) = (cleaned.find('['), cleaned.rfind(']')) {
             if start < end {
                 if let Ok(val) = serde_json::from_str::<Value>(&cleaned[start..=end]) {
-                    extract_items_from_json_value(&val, &expected, &mut parsed);
+                    extract_items_from_json_value(&val, expected, parsed);
                 }
             }
+        }
+    }
+}
+
+/// Multi-stage LLM response parser:
+/// 1. Strips optional `<think>...</think>` blocks and markdown code fences
+/// 2. Parses compact `<id>|<text>` lines (restoring `MULTILINE_SENTINEL` back to `\n`) AND/OR JSON
+///    `{"items":[{"id":1,"tr":"..."}]}` (accepting bare arrays, `"t"`/`"text"` keys, string IDs,
+///    and `{"1":"..."}` object maps)
+/// 3. Falls back to numbered line regex (`[1] ...`, `1. ...`, `1: ...`) for any unparsed IDs.
+pub fn parse_ai_batch_response(raw: &str, expected_ids: &[usize]) -> HashMap<usize, String> {
+    let expected: HashSet<usize> = expected_ids.iter().copied().collect();
+    let mut parsed: HashMap<usize, String> = HashMap::new();
+    if expected.is_empty() || raw.trim().is_empty() {
+        return parsed;
+    }
+
+    let cleaned = strip_think_and_fences(raw);
+    let looks_like_json = cleaned.starts_with('{') || cleaned.starts_with('[');
+
+    if looks_like_json {
+        parse_json_stages(&cleaned, &expected, &mut parsed);
+        if parsed.len() < expected.len() {
+            parse_compact_pipe_lines(&cleaned, &expected, &mut parsed);
+        }
+    } else {
+        parse_compact_pipe_lines(&cleaned, &expected, &mut parsed);
+        if parsed.len() < expected.len() {
+            parse_json_stages(&cleaned, &expected, &mut parsed);
         }
     }
 
@@ -1157,7 +1303,7 @@ pub fn parse_ai_batch_response(raw: &str, expected_ids: &[usize]) -> HashMap<usi
                         {
                             text = text[1..text.len() - 1].trim().to_string();
                         }
-                        let text = text.replace("\\n", "\n");
+                        let text = restore_multiline_sentinel(&text).replace("\\n", "\n");
                         let clean = normalize_translated_line(&text);
                         if !clean.is_empty() {
                             parsed.insert(id, clean);
@@ -1268,22 +1414,62 @@ async fn call_ollama_chat(
         .ok_or_else(|| AiSubtitleError::Parse("Ollama boş yanıt döndürdü.".to_string()))
 }
 
-async fn call_gemini_generate(
+fn drop_concurrency_aimd(limit: &AtomicUsize) {
+    let mut cur = limit.load(Ordering::Relaxed);
+    loop {
+        let next = (cur / 2).max(1);
+        match limit.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn raise_concurrency_aimd(limit: &AtomicUsize, max_concurrency: usize) {
+    let mut cur = limit.load(Ordering::Relaxed);
+    while cur < max_concurrency {
+        match limit.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+async fn call_gemini_generate_once(
     http: &reqwest::Client,
     backend: &ResolvedAiBackend,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<String, AiSubtitleError> {
+    use_json_mime: bool,
+    include_thinking_config: bool,
+) -> Result<String, (u16, String, AiSubtitleError)> {
     let api_key = backend
         .api_key
         .as_deref()
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| {
-            AiSubtitleError::NotConfigured("Google Gemini API anahtarı eksik.".to_string())
+            (
+                0,
+                String::new(),
+                AiSubtitleError::NotConfigured("Google Gemini API anahtarı eksik.".to_string()),
+            )
         })?;
 
     let base = backend.base_url.trim_end_matches('/');
     let url = format!("{base}/models/{}:generateContent", backend.model.trim());
+
+    let mut generation_config = json!({
+        "temperature": 0.2
+    });
+    if use_json_mime {
+        generation_config["responseMimeType"] = json!("application/json");
+    }
+    if include_thinking_config {
+        if let Some(thinking_cfg) = gemini_thinking_config_for_model(&backend.model) {
+            generation_config["thinkingConfig"] = thinking_cfg;
+        }
+    }
+
     let payload = json!({
         "systemInstruction": {
             "parts": [{ "text": system_prompt }]
@@ -1292,10 +1478,7 @@ async fn call_gemini_generate(
             "role": "user",
             "parts": [{ "text": user_prompt }]
         }],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json"
-        }
+        "generationConfig": generation_config
     });
 
     let resp = http
@@ -1305,19 +1488,26 @@ async fn call_gemini_generate(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+        .map_err(|e| (0, String::new(), AiSubtitleError::Network(e.to_string())))?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(AiSubtitleError::HttpStatus {
-            status: status.as_u16(),
+        let code = status.as_u16();
+        let err = AiSubtitleError::HttpStatus {
+            status: code,
             message: extract_error_message(&body),
-        });
+        };
+        return Err((code, body, err));
     }
 
-    let json: Value = serde_json::from_str(&body)
-        .map_err(|e| AiSubtitleError::Parse(format!("Gemini JSON hatası: {e}")))?;
+    let json: Value = serde_json::from_str(&body).map_err(|e| {
+        (
+            200,
+            body.clone(),
+            AiSubtitleError::Parse(format!("Gemini JSON hatası: {e}")),
+        )
+    })?;
 
     let mut combined = String::new();
     if let Some(parts) = json
@@ -1341,16 +1531,54 @@ async fn call_gemini_generate(
             .and_then(|f| f.get("blockReason"))
             .and_then(|r| r.as_str())
         {
-            return Err(AiSubtitleError::Parse(format!(
-                "Gemini güvenlik filtresi yanıtı engelledi ({reason})."
-            )));
+            return Err((
+                200,
+                body,
+                AiSubtitleError::Parse(format!(
+                    "Gemini güvenlik filtresi yanıtı engelledi ({reason})."
+                )),
+            ));
         }
-        return Err(AiSubtitleError::Parse(
-            "Gemini boş yanıt döndürdü.".to_string(),
+        return Err((
+            200,
+            body,
+            AiSubtitleError::Parse("Gemini boş yanıt döndürdü.".to_string()),
         ));
     }
 
     Ok(combined)
+}
+
+async fn call_gemini_generate(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+    use_json_mime: bool,
+) -> Result<String, AiSubtitleError> {
+    let has_thinking = gemini_thinking_config_for_model(&backend.model).is_some();
+    match call_gemini_generate_once(
+        http,
+        backend,
+        system_prompt,
+        user_prompt,
+        use_json_mime,
+        has_thinking,
+    )
+    .await
+    {
+        Ok(text) => Ok(text),
+        Err((status, raw_body, _err))
+            if has_thinking
+                && status == 400
+                && raw_body.to_ascii_lowercase().contains("thinking") =>
+        {
+            call_gemini_generate_once(http, backend, system_prompt, user_prompt, use_json_mime, false)
+                .await
+                .map_err(|(_, _, e)| e)
+        }
+        Err((_, _, err)) => Err(err),
+    }
 }
 
 async fn call_openai_compatible_chat(
@@ -1563,6 +1791,8 @@ async fn call_free_cloud_reverso_with_retry(
     endpoint: &str,
     input: &str,
     cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
 ) -> Result<String, AiSubtitleError> {
     let mut attempt: u32 = 0;
     let max_retries: u32 = 3;
@@ -1574,9 +1804,17 @@ async fn call_free_cloud_reverso_with_retry(
         match call_free_cloud_reverso_once(http, endpoint, input).await {
             Ok(text) => return Ok(text),
             Err(AiSubtitleError::HttpStatus {
-                status: 429 | 502 | 503 | 504,
+                status: status @ (429 | 502 | 503 | 504),
                 ..
             }) if attempt < max_retries => {
+                if status == 429 {
+                    if let Some(cap) = rate_limit_cap {
+                        drop_concurrency_aimd(cap);
+                    }
+                    if let Some(hits) = rate_limit_hits {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 attempt += 1;
                 let backoff_ms = 400u64 * (1u64 << (attempt - 1));
                 sleep_cancellable(Duration::from_millis(backoff_ms), cancel).await?;
@@ -1589,11 +1827,13 @@ async fn call_free_cloud_reverso_with_retry(
 /// Translates a batch of cues via FreeCloud (Reverso Neural Context API) with rock-solid 1-to-1
 /// alignment. If Reverso ever returns a mismatched line count on a multi-cue batch, automatically
 /// bisects the batch in half (down to 1 cue) so zero subtitle timestamps can ever shift.
-async fn translate_batch_free_cloud_reverso(
+async fn translate_batch_free_cloud_reverso_with_cap(
     http: &reqwest::Client,
     backend: &ResolvedAiBackend,
     batch: &[IndexedCue],
     cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
 ) -> Result<HashMap<usize, String>, AiSubtitleError> {
     let endpoint = {
         let trimmed = backend.base_url.trim();
@@ -1634,7 +1874,15 @@ async fn translate_batch_free_cloud_reverso(
             .collect::<Vec<_>>()
             .join("\n");
 
-        let translated = call_free_cloud_reverso_with_retry(http, endpoint, &joined, cancel).await?;
+        let translated = call_free_cloud_reverso_with_retry(
+            http,
+            endpoint,
+            &joined,
+            cancel,
+            rate_limit_cap,
+            rate_limit_hits,
+        )
+        .await?;
 
         if slice.len() == 1 {
             let clean = normalize_translated_line(&translated);
@@ -1659,6 +1907,16 @@ async fn translate_batch_free_cloud_reverso(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+async fn translate_batch_free_cloud_reverso(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    batch: &[IndexedCue],
+    cancel: &AtomicBool,
+) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    translate_batch_free_cloud_reverso_with_cap(http, backend, batch, cancel, None, None).await
 }
 
 /// Parses a Google Translate GTX JSON payload (`[[["translated", "orig", ...], ...], ...]`)
@@ -1833,6 +2091,8 @@ async fn call_google_translate_gtx_with_retry(
     base_url: &str,
     input: &str,
     cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
 ) -> Result<String, AiSubtitleError> {
     let mut attempt: u32 = 0;
     let max_retries: u32 = 3;
@@ -1844,9 +2104,17 @@ async fn call_google_translate_gtx_with_retry(
         match call_google_translate_gtx_once(http, base_url, input).await {
             Ok(text) => return Ok(text),
             Err(AiSubtitleError::HttpStatus {
-                status: 429 | 502 | 503 | 504,
+                status: status @ (429 | 502 | 503 | 504),
                 ..
             }) if attempt < max_retries => {
+                if status == 429 {
+                    if let Some(cap) = rate_limit_cap {
+                        drop_concurrency_aimd(cap);
+                    }
+                    if let Some(hits) = rate_limit_hits {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 attempt += 1;
                 let backoff_ms = 300u64 * (1u64 << (attempt - 1));
                 sleep_cancellable(Duration::from_millis(backoff_ms), cancel).await?;
@@ -1856,14 +2124,13 @@ async fn call_google_translate_gtx_with_retry(
     }
 }
 
-/// Translates a batch of subtitle cues via opt-in Google Translate GTX with strict 1-to-1 cue
-/// alignment: collapses internal cue newlines before joining with `\n` and automatically bisects
-/// on any line-count mismatch so subtitle timestamps never drift.
-pub async fn translate_batch_google_translate(
+async fn translate_batch_google_translate_with_cap(
     http: &reqwest::Client,
     cues: &[IndexedCue],
     base_url_override: Option<&str>,
     cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
 ) -> Result<HashMap<usize, String>, AiSubtitleError> {
     let base_url = base_url_override
         .map(str::trim)
@@ -1900,7 +2167,15 @@ pub async fn translate_batch_google_translate(
             .collect::<Vec<_>>()
             .join("\n");
 
-        let translated = call_google_translate_gtx_with_retry(http, base_url, &joined, cancel).await?;
+        let translated = call_google_translate_gtx_with_retry(
+            http,
+            base_url,
+            &joined,
+            cancel,
+            rate_limit_cap,
+            rate_limit_hits,
+        )
+        .await?;
 
         if slice.len() == 1 {
             let clean = normalize_translated_line(&translated);
@@ -1926,15 +2201,31 @@ pub async fn translate_batch_google_translate(
     Ok(out)
 }
 
+/// Translates a batch of subtitle cues via opt-in Google Translate GTX with strict 1-to-1 cue
+/// alignment: collapses internal cue newlines before joining with `\n` and automatically bisects
+/// on any line-count mismatch so subtitle timestamps never drift.
+pub async fn translate_batch_google_translate(
+    http: &reqwest::Client,
+    cues: &[IndexedCue],
+    base_url_override: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    translate_batch_google_translate_with_cap(http, cues, base_url_override, cancel, None, None)
+        .await
+}
+
 async fn invoke_llm_raw(
     http: &reqwest::Client,
     backend: &ResolvedAiBackend,
     system_prompt: &str,
     user_prompt: &str,
+    use_json_mode: bool,
     cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
 ) -> Result<String, AiSubtitleError> {
     let mut attempt: u32 = 0;
-    let max_retries: u32 = 2;
+    let max_retries: u32 = 3;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1956,28 +2247,39 @@ async fn invoke_llm_raw(
                 call_ollama_chat(http, backend, system_prompt, user_prompt).await
             }
             AiSubtitleProvider::Gemini => {
-                call_gemini_generate(http, backend, system_prompt, user_prompt).await
+                call_gemini_generate(http, backend, system_prompt, user_prompt, use_json_mode).await
             }
             AiSubtitleProvider::BuiltinLocal
             | AiSubtitleProvider::Groq
             | AiSubtitleProvider::OpenRouter
             | AiSubtitleProvider::OpenAiCompatible
             | AiSubtitleProvider::Auto => {
-                match call_openai_compatible_chat(http, backend, system_prompt, user_prompt, true)
+                if use_json_mode {
+                    match call_openai_compatible_chat(
+                        http,
+                        backend,
+                        system_prompt,
+                        user_prompt,
+                        true,
+                    )
                     .await
-                {
-                    Err(AiSubtitleError::HttpStatus { status: 400, .. }) => {
-                        // Automatic single retry without response_format for servers/models that reject json_object
-                        call_openai_compatible_chat(
-                            http,
-                            backend,
-                            system_prompt,
-                            user_prompt,
-                            false,
-                        )
-                        .await
+                    {
+                        Err(AiSubtitleError::HttpStatus { status: 400, .. }) => {
+                            // Automatic single retry without response_format for servers/models that reject json_object
+                            call_openai_compatible_chat(
+                                http,
+                                backend,
+                                system_prompt,
+                                user_prompt,
+                                false,
+                            )
+                            .await
+                        }
+                        other => other,
                     }
-                    other => other,
+                } else {
+                    call_openai_compatible_chat(http, backend, system_prompt, user_prompt, false)
+                        .await
                 }
             }
         };
@@ -1989,9 +2291,17 @@ async fn invoke_llm_raw(
         match res {
             Ok(text) => return Ok(text),
             Err(AiSubtitleError::HttpStatus {
-                status: 429 | 502 | 503 | 504,
+                status: status @ (429 | 502 | 503 | 504),
                 message,
             }) if attempt < max_retries => {
+                if status == 429 {
+                    if let Some(cap) = rate_limit_cap {
+                        drop_concurrency_aimd(cap);
+                    }
+                    if let Some(hits) = rate_limit_hits {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 attempt += 1;
                 let backoff_ms = 400u64 * (1u64 << (attempt - 1));
                 let _ = message;
@@ -2002,17 +2312,29 @@ async fn invoke_llm_raw(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn translate_batch_with_retry(
     http: &reqwest::Client,
     backend: &ResolvedAiBackend,
     batch: &[IndexedCue],
     media_ctx: &MediaSubtitleContext,
+    prev_en_context: &[String],
     rolling_context: &[(String, String)],
     tone: AiSubtitleTone,
     cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
 ) -> Result<HashMap<usize, String>, AiSubtitleError> {
     if backend.provider == AiSubtitleProvider::FreeCloud {
-        return translate_batch_free_cloud_reverso(http, backend, batch, cancel).await;
+        return translate_batch_free_cloud_reverso_with_cap(
+            http,
+            backend,
+            batch,
+            cancel,
+            rate_limit_cap,
+            rate_limit_hits,
+        )
+        .await;
     }
     if backend.provider == AiSubtitleProvider::GoogleTranslate {
         let base_override = {
@@ -2023,14 +2345,44 @@ async fn translate_batch_with_retry(
                 Some(trimmed)
             }
         };
-        return translate_batch_google_translate(http, batch, base_override, cancel).await;
+        return translate_batch_google_translate_with_cap(
+            http,
+            batch,
+            base_override,
+            cancel,
+            rate_limit_cap,
+            rate_limit_hits,
+        )
+        .await;
     }
 
     let expected_ids: Vec<usize> = batch.iter().map(|c| c.id).collect();
-    let system_prompt = build_system_prompt(tone);
-    let user_prompt = build_user_prompt(batch, media_ctx, rolling_context);
+    let compact_mode = uses_compact_line_protocol(backend.provider);
+    let (system_prompt, user_prompt, use_json_mode) = if compact_mode {
+        (
+            build_compact_system_prompt(tone),
+            build_compact_user_prompt(batch, media_ctx, prev_en_context),
+            false,
+        )
+    } else {
+        (
+            build_system_prompt(tone),
+            build_user_prompt(batch, media_ctx, rolling_context),
+            true,
+        )
+    };
 
-    let raw = invoke_llm_raw(http, backend, &system_prompt, &user_prompt, cancel).await?;
+    let raw = invoke_llm_raw(
+        http,
+        backend,
+        &system_prompt,
+        &user_prompt,
+        use_json_mode,
+        cancel,
+        rate_limit_cap,
+        rate_limit_hits,
+    )
+    .await?;
     let mut mapped = parse_ai_batch_response(&raw, &expected_ids);
 
     // Targeted 1-time retry for any missing/empty cue IDs in this batch
@@ -2047,9 +2399,22 @@ async fn translate_batch_with_retry(
 
     if !missing.is_empty() && !cancel.load(Ordering::Relaxed) {
         let missing_ids: Vec<usize> = missing.iter().map(|c| c.id).collect();
-        let retry_prompt = build_user_prompt(&missing, media_ctx, rolling_context);
-        if let Ok(retry_raw) =
-            invoke_llm_raw(http, backend, &system_prompt, &retry_prompt, cancel).await
+        let retry_prompt = if compact_mode {
+            build_compact_user_prompt(&missing, media_ctx, prev_en_context)
+        } else {
+            build_user_prompt(&missing, media_ctx, rolling_context)
+        };
+        if let Ok(retry_raw) = invoke_llm_raw(
+            http,
+            backend,
+            &system_prompt,
+            &retry_prompt,
+            use_json_mode,
+            cancel,
+            rate_limit_cap,
+            rate_limit_hits,
+        )
+        .await
         {
             let recovered = parse_ai_batch_response(&retry_raw, &missing_ids);
             for (id, tr) in recovered {
@@ -2064,8 +2429,247 @@ async fn translate_batch_with_retry(
 }
 
 // ============================================================================
-// PROGRESSIVE STREAMING PIPELINE + ATOMIC DISK CACHE + CANCELLATION
+// DEDUPLICATION, PRIORITY BATCHING, PARALLEL PIPELINE & ATOMIC DISK CACHE
 // ============================================================================
+
+/// Collapses identical non-empty trimmed cue texts across the entire episode into unique
+/// representative `IndexedCue`s, returning `(unique_cues, fanout_map)` where
+/// `fanout_map[representative_id]` holds EVERY `1-based` cue ID sharing that exact trimmed text.
+pub fn deduplicate_cues_for_translation(
+    cues: &[SubtitleCue],
+) -> (Vec<IndexedCue>, HashMap<usize, Vec<usize>>) {
+    let mut unique_cues = Vec::with_capacity(cues.len());
+    let mut fanout_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut text_to_rep: HashMap<String, usize> = HashMap::new();
+
+    for (idx, cue) in cues.iter().enumerate() {
+        let trimmed = cue.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cue_id = idx + 1;
+        if let Some(&rep_id) = text_to_rep.get(trimmed) {
+            fanout_map.entry(rep_id).or_default().push(cue_id);
+        } else {
+            text_to_rep.insert(trimmed.to_string(), cue_id);
+            unique_cues.push(IndexedCue {
+                id: cue_id,
+                start_sec: cue.start_sec,
+                end_sec: cue.end_sec,
+                text: cue.text.clone(),
+            });
+            fanout_map.insert(cue_id, vec![cue_id]);
+        }
+    }
+
+    (unique_cues, fanout_map)
+}
+
+/// Orders unique cues around the user's playback cursor (`priority_time_sec`):
+/// - Finds the first cue whose `end_sec >= priority_time_sec` (defaults to index 0 when `None` or `<= 1.0`).
+/// - **Batch 0 (`<= first_batch_size`)**: starts immediately at that scene for ~1s first subtitles.
+/// - **Batches `1..K`**: ripple forward from `priority_time_sec` to the end of the episode.
+/// - **Batches `K+1..N`**: backfill earlier cues (`00:00..priority_time_sec`).
+pub fn build_priority_batches(
+    unique_cues: &[IndexedCue],
+    priority_time_sec: Option<f64>,
+    first_batch_size: usize,
+    steady_batch_size: usize,
+) -> Vec<Vec<IndexedCue>> {
+    if unique_cues.is_empty() {
+        return Vec::new();
+    }
+
+    let steady = steady_batch_size.max(1);
+    let first_cap = first_batch_size.max(1).min(steady);
+
+    let pivot = match priority_time_sec {
+        Some(t) if t.is_finite() && t > 1.0 => unique_cues
+            .iter()
+            .position(|c| c.end_sec >= t)
+            .unwrap_or(0),
+        _ => 0,
+    };
+
+    let mut batches = Vec::new();
+
+    // Forward wave starting at playback cursor (Batch 0 fast-start + steady forward chunks)
+    let forward = &unique_cues[pivot..];
+    if !forward.is_empty() {
+        let split_at = first_cap.min(forward.len());
+        batches.push(forward[..split_at].to_vec());
+        let mut pos = split_at;
+        while pos < forward.len() {
+            let end = (pos + steady).min(forward.len());
+            batches.push(forward[pos..end].to_vec());
+            pos = end;
+        }
+    }
+
+    // Backfill earlier cues (0..pivot) in steady chunks
+    let earlier = &unique_cues[..pivot];
+    let mut pos = 0usize;
+    while pos < earlier.len() {
+        let end = (pos + steady).min(earlier.len());
+        batches.push(earlier[pos..end].to_vec());
+        pos = end;
+    }
+
+    batches
+}
+
+/// Returns `(first_batch_size, steady_batch_size)` tuned per backend for fast-start + high throughput.
+pub fn provider_batch_caps(
+    provider: AiSubtitleProvider,
+    cfg_batch_size: usize,
+) -> (usize, usize) {
+    match provider {
+        AiSubtitleProvider::Gemini => (12, 80),
+        AiSubtitleProvider::OpenRouter | AiSubtitleProvider::OpenAiCompatible => (12, 70),
+        AiSubtitleProvider::Groq => (12, 50),
+        AiSubtitleProvider::GoogleTranslate => (
+            GOOGLE_TRANSLATE_FIRST_BATCH_SIZE,
+            GOOGLE_TRANSLATE_STEADY_BATCH_SIZE,
+        ),
+        AiSubtitleProvider::FreeCloud => (
+            FREE_CLOUD_FIRST_BATCH_SIZE,
+            FREE_CLOUD_STEADY_BATCH_SIZE,
+        ),
+        AiSubtitleProvider::BuiltinLocal => (
+            BUILTIN_LOCAL_FIRST_BATCH_SIZE,
+            BUILTIN_LOCAL_STEADY_BATCH_SIZE,
+        ),
+        AiSubtitleProvider::Ollama | AiSubtitleProvider::Auto => (12, cfg_batch_size.clamp(15, 60)),
+    }
+}
+
+/// Returns the bounded parallel wave concurrency cap per backend.
+pub fn provider_max_concurrency(provider: AiSubtitleProvider) -> usize {
+    match provider {
+        AiSubtitleProvider::Gemini => 5,
+        AiSubtitleProvider::OpenRouter | AiSubtitleProvider::OpenAiCompatible => 5,
+        AiSubtitleProvider::FreeCloud | AiSubtitleProvider::GoogleTranslate => 4,
+        AiSubtitleProvider::Groq => 3,
+        AiSubtitleProvider::BuiltinLocal | AiSubtitleProvider::Ollama => 2,
+        AiSubtitleProvider::Auto => 4,
+    }
+}
+
+fn preceding_en_context(
+    cues_en: &[SubtitleCue],
+    batch: &[IndexedCue],
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let Some(first) = batch.first() else {
+        return Vec::new();
+    };
+    let first_idx = first.id.saturating_sub(1);
+    if first_idx == 0 {
+        return Vec::new();
+    }
+    let start = first_idx.saturating_sub(max_lines);
+    cues_en[start..first_idx]
+        .iter()
+        .map(|c| c.text.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+async fn await_next_or_cancel<Fut>(
+    in_flight: &mut FuturesUnordered<Fut>,
+    cancel: &AtomicBool,
+) -> Result<Option<Fut::Output>, AiSubtitleError>
+where
+    Fut: std::future::Future,
+{
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            item = in_flight.next() => return Ok(item),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_batch_with_failover(
+    http: &reqwest::Client,
+    primary_backend: &ResolvedAiBackend,
+    google_fallback: &ResolvedAiBackend,
+    allow_auto_google_fallback: bool,
+    google_failover_active: &AtomicBool,
+    batch: &[IndexedCue],
+    media_ctx: &MediaSubtitleContext,
+    prev_en_context: &[String],
+    rolling_ctx: &[(String, String)],
+    tone: AiSubtitleTone,
+    cancel: &AtomicBool,
+    rate_limit_cap: Option<&AtomicUsize>,
+    rate_limit_hits: Option<&AtomicUsize>,
+) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiSubtitleError::Cancelled);
+    }
+
+    let using_fallback = google_failover_active.load(Ordering::Relaxed);
+    let backend = if using_fallback {
+        google_fallback
+    } else {
+        primary_backend
+    };
+
+    if backend.provider == AiSubtitleProvider::BuiltinLocal {
+        touch_local_ai_activity();
+    }
+
+    match translate_batch_with_retry(
+        http,
+        backend,
+        batch,
+        media_ctx,
+        prev_en_context,
+        rolling_ctx,
+        tone,
+        cancel,
+        rate_limit_cap,
+        rate_limit_hits,
+    )
+    .await
+    {
+        Ok(map) => Ok(map),
+        Err(err)
+            if !err.is_cancelled()
+                && allow_auto_google_fallback
+                && !using_fallback
+                && primary_backend.provider == AiSubtitleProvider::FreeCloud =>
+        {
+            log::warn!(
+                "Auto FreeCloud (Reverso) batch failed ({err}); seamlessly switching parallel workers to Google Translate GTX"
+            );
+            google_failover_active.store(true, Ordering::Relaxed);
+            translate_batch_with_retry(
+                http,
+                google_fallback,
+                batch,
+                media_ctx,
+                prev_en_context,
+                rolling_ctx,
+                tone,
+                cancel,
+                rate_limit_cap,
+                rate_limit_hits,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// Splits cues into a fast-start Batch 0 (`<= first_batch_size` cues) followed by steady
 /// batches of `steady_batch_size` cues.
@@ -2151,6 +2755,7 @@ async fn translate_cues_with_resolved_backend_in_dir<F>(
     media_ctx: &MediaSubtitleContext,
     source_key: &str,
     generate_dual: bool,
+    priority_time_sec: Option<f64>,
     cancel: Arc<AtomicBool>,
     cache_dir: &Path,
     mut on_progress: F,
@@ -2212,102 +2817,66 @@ where
         }
     }
 
-    // Adaptive progressive batching per backend:
-    // - FreeCloud (Reverso): 12 -> 18 cues (~0.3s to first subtitles + 120ms polite pacing)
-    // - GoogleTranslate (GTX): 15 -> 25 cues (~0.15s to first subtitles + 80ms polite pacing)
-    // - BuiltinLocal (llama.cpp): 8 -> 14 cues (~2s to first subtitles)
-    // - Cloud/Ollama LLMs: 15 -> cfg.batch_size
-    let batches = match backend.provider {
-        AiSubtitleProvider::FreeCloud => build_fast_start_batches_with_caps(
-            cues_en,
-            FREE_CLOUD_FIRST_BATCH_SIZE,
-            FREE_CLOUD_STEADY_BATCH_SIZE,
-        ),
-        AiSubtitleProvider::GoogleTranslate => build_fast_start_batches_with_caps(
-            cues_en,
-            GOOGLE_TRANSLATE_FIRST_BATCH_SIZE,
-            GOOGLE_TRANSLATE_STEADY_BATCH_SIZE,
-        ),
-        AiSubtitleProvider::BuiltinLocal => build_fast_start_batches_with_caps(
-            cues_en,
-            BUILTIN_LOCAL_FIRST_BATCH_SIZE,
-            BUILTIN_LOCAL_STEADY_BATCH_SIZE,
-        ),
-        _ => build_fast_start_batches(cues_en, cfg.batch_size.clamp(10, 60)),
-    };
-    let ctx_window = cfg.context_window.clamp(0, 6);
-    let mut working_cues: Vec<SubtitleCue> = cues_en.to_vec();
-    let mut rolling_ctx: Vec<(String, String)> = Vec::new();
-    let mut translated_so_far = 0usize;
-    let mut active_backend = backend;
-    let allow_auto_google_fallback = cfg.provider == AiSubtitleProvider::Auto
-        && active_backend.provider == AiSubtitleProvider::FreeCloud
-        && active_backend.base_url.trim() == FREE_CLOUD_REVERSO_URL;
-
-    for (batch_idx, batch) in batches.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(AiSubtitleError::Cancelled);
-        }
-        if active_backend.provider == AiSubtitleProvider::FreeCloud && batch_idx > 0 {
-            sleep_cancellable(Duration::from_millis(FREE_CLOUD_BATCH_PACING_MS), &cancel).await?;
-        } else if active_backend.provider == AiSubtitleProvider::GoogleTranslate && batch_idx > 0 {
-            sleep_cancellable(
-                Duration::from_millis(GOOGLE_TRANSLATE_BATCH_PACING_MS),
-                &cancel,
-            )
-            .await?;
-        }
-        if active_backend.provider == AiSubtitleProvider::BuiltinLocal {
-            touch_local_ai_activity();
-        }
-
-        let translated_map = match translate_batch_with_retry(
-            http,
-            &active_backend,
-            batch,
-            media_ctx,
-            &rolling_ctx,
-            cfg.tone,
-            &cancel,
-        )
-        .await
-        {
-            Ok(map) => map,
-            Err(err)
-                if !err.is_cancelled()
-                    && allow_auto_google_fallback
-                    && active_backend.provider == AiSubtitleProvider::FreeCloud =>
-            {
-                log::warn!(
-                    "Auto FreeCloud (Reverso) batch failed ({err}); seamlessly switching to Google Translate GTX"
-                );
-                active_backend = ResolvedAiBackend {
-                    provider: AiSubtitleProvider::GoogleTranslate,
-                    base_url: GOOGLE_TRANSLATE_GTX_URL.to_string(),
-                    api_key: None,
-                    model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
-                    provider_label: "Google Translate".to_string(),
-                };
-                translate_batch_with_retry(
-                    http,
-                    &active_backend,
-                    batch,
-                    media_ctx,
-                    &rolling_ctx,
-                    cfg.tone,
-                    &cancel,
-                )
-                .await?
-            }
-            Err(err) => return Err(err),
+    // 1. Whole-episode exact-string deduplication
+    let (unique_cues, fanout_map) = deduplicate_cues_for_translation(cues_en);
+    if unique_cues.is_empty() {
+        let tr_vtt = cues_to_vtt(cues_en);
+        write_file_atomic(&final_tr_path, &tr_vtt)?;
+        let dual_opt = if generate_dual {
+            let dual_vtt = cues_to_dual_vtt(cues_en, cues_en);
+            write_file_atomic(&final_dual_path, &dual_vtt)?;
+            Some(final_dual_path)
+        } else {
+            None
         };
+        let done = AiTranslationProgress {
+            job_id,
+            translated_cues: total_cues,
+            total_cues,
+            percent: 100,
+            provider_label: backend.provider_label,
+            model: backend.model,
+            vtt_path: final_tr_path,
+            dual_vtt_path: dual_opt,
+            is_partial: false,
+            from_cache: false,
+        };
+        on_progress(done.clone());
+        return Ok(done);
+    }
 
-        if cancel.load(Ordering::Relaxed) {
-            return Err(AiSubtitleError::Cancelled);
-        }
+    // 2. Playback-cursor priority batch ordering + smart steady batch sizes
+    let (first_cap, steady_cap) = provider_batch_caps(backend.provider, cfg.batch_size);
+    let batches = build_priority_batches(&unique_cues, priority_time_sec, first_cap, steady_cap);
+    let total_batches = batches.len();
 
+    let fanout_total: usize = fanout_map.values().map(Vec::len).sum();
+    let mut translated_so_far: usize = total_cues.saturating_sub(fanout_total);
+    let mut working_cues: Vec<SubtitleCue> = cues_en.to_vec();
+    let ctx_window = cfg.context_window.clamp(0, 6);
+
+    let max_concurrency = provider_max_concurrency(backend.provider);
+    let active_limit = Arc::new(AtomicUsize::new(max_concurrency));
+    let rate_limit_hits = Arc::new(AtomicUsize::new(0));
+
+    let allow_auto_google_fallback = cfg.provider == AiSubtitleProvider::Auto
+        && backend.provider == AiSubtitleProvider::FreeCloud
+        && backend.base_url.trim() == FREE_CLOUD_REVERSO_URL;
+    let google_failover_active = Arc::new(AtomicBool::new(false));
+    let primary_backend = Arc::new(backend);
+    let google_fallback = Arc::new(ResolvedAiBackend {
+        provider: AiSubtitleProvider::GoogleTranslate,
+        base_url: GOOGLE_TRANSLATE_GTX_URL.to_string(),
+        api_key: None,
+        model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
+        provider_label: "Google Translate".to_string(),
+    });
+
+    let apply_and_fanout = |working: &mut [SubtitleCue],
+                            translated_count: &mut usize,
+                            batch: &[IndexedCue],
+                            translated_map: &HashMap<usize, String>| {
         for cue in batch {
-            let idx = cue.id.saturating_sub(1);
             let final_text = translated_map
                 .get(&cue.id)
                 .map(|s| s.trim())
@@ -2315,25 +2884,240 @@ where
                 .map(String::from)
                 .unwrap_or_else(|| cue.text.clone());
 
-            if let Some(slot) = working_cues.get_mut(idx) {
-                slot.text = final_text.clone();
-            }
-            if ctx_window > 0 {
-                rolling_ctx.push((cue.text.clone(), final_text));
+            if let Some(ids) = fanout_map.get(&cue.id) {
+                for &target_id in ids {
+                    if let Some(slot) = working.get_mut(target_id.saturating_sub(1)) {
+                        slot.text = final_text.clone();
+                    }
+                }
+                *translated_count = (*translated_count + ids.len()).min(total_cues);
+            } else {
+                if let Some(slot) = working.get_mut(cue.id.saturating_sub(1)) {
+                    slot.text = final_text;
+                }
+                *translated_count = (*translated_count + 1).min(total_cues);
             }
         }
-        if ctx_window > 0 && rolling_ctx.len() > ctx_window {
-            let excess = rolling_ctx.len() - ctx_window;
-            rolling_ctx.drain(0..excess);
-        }
+    };
 
-        translated_so_far = (translated_so_far + batch.len()).min(total_cues);
-        let is_last = batch_idx + 1 == batches.len();
+    let current_backend_labels = || -> (String, String) {
+        if google_failover_active.load(Ordering::Relaxed) {
+            (
+                google_fallback.provider_label.clone(),
+                google_fallback.model.clone(),
+            )
+        } else {
+            (
+                primary_backend.provider_label.clone(),
+                primary_backend.model.clone(),
+            )
+        }
+    };
+
+    // 3. Phase 1: Fast-Start Batch 0 (current playback cursor -> first subtitles in ~0.8-1.2s!)
+    let mut batch_iter = batches.into_iter();
+    let Some(batch0) = batch_iter.next() else {
+        return Err(AiSubtitleError::EmptySubtitles);
+    };
+    let prev_en_0 = preceding_en_context(cues_en, &batch0, 2);
+    let translated_map_0 = run_single_batch_with_failover(
+        http,
+        &primary_backend,
+        &google_fallback,
+        allow_auto_google_fallback,
+        &google_failover_active,
+        &batch0,
+        media_ctx,
+        &prev_en_0,
+        &[],
+        cfg.tone,
+        &cancel,
+        Some(&active_limit),
+        Some(&rate_limit_hits),
+    )
+    .await?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiSubtitleError::Cancelled);
+    }
+
+    // Seed rolling context for JSON-mode local runtimes (Ollama / BuiltinLocal) without serializing Phase 2
+    let mut phase1_rolling_ctx: Vec<(String, String)> = Vec::new();
+    if ctx_window > 0 && !uses_compact_line_protocol(primary_backend.provider) {
+        for cue in batch0.iter().rev().take(ctx_window).rev() {
+            let tr = translated_map_0
+                .get(&cue.id)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| cue.text.clone());
+            phase1_rolling_ctx.push((cue.text.clone(), tr));
+        }
+    }
+
+    apply_and_fanout(
+        &mut working_cues,
+        &mut translated_so_far,
+        &batch0,
+        &translated_map_0,
+    );
+    let mut completed_batches = 1usize;
+
+    {
+        let is_last = completed_batches == total_batches;
         let percent = if is_last {
             100
         } else {
             ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8
         };
+        let (provider_label, model) = current_backend_labels();
+        let tr_vtt = cues_to_vtt(&working_cues);
+        let dual_vtt = if generate_dual {
+            Some(cues_to_dual_vtt(&working_cues, cues_en))
+        } else {
+            None
+        };
+
+        if is_last {
+            write_file_atomic(&final_tr_path, &tr_vtt)?;
+            if partial_tr_path.is_file() {
+                let _ = write_file_atomic(&partial_tr_path, &tr_vtt);
+            }
+            let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
+                write_file_atomic(&final_dual_path, dual_content)?;
+                if partial_dual_path.is_file() {
+                    let _ = write_file_atomic(&partial_dual_path, dual_content);
+                }
+                Some(final_dual_path)
+            } else {
+                None
+            };
+            let final_progress = AiTranslationProgress {
+                job_id,
+                translated_cues: total_cues,
+                total_cues,
+                percent: 100,
+                provider_label,
+                model,
+                vtt_path: final_tr_path,
+                dual_vtt_path: dual_path_opt,
+                is_partial: false,
+                from_cache: false,
+            };
+            on_progress(final_progress.clone());
+            return Ok(final_progress);
+        }
+
+        write_file_atomic(&partial_tr_path, &tr_vtt)?;
+        let dual_path_opt = if let Some(ref dual_content) = dual_vtt {
+            write_file_atomic(&partial_dual_path, dual_content)?;
+            Some(partial_dual_path.clone())
+        } else {
+            None
+        };
+        on_progress(AiTranslationProgress {
+            job_id,
+            translated_cues: translated_so_far,
+            total_cues,
+            percent,
+            provider_label,
+            model,
+            vtt_path: partial_tr_path.clone(),
+            dual_vtt_path: dual_path_opt,
+            is_partial: true,
+            from_cache: false,
+        });
+    }
+
+    // 4. Phase 2: Bounded-Concurrency Parallel Waves (FuturesUnordered + Adaptive 429 AIMD)
+    let mut in_flight = FuturesUnordered::new();
+    let mut last_seen_429_hits = rate_limit_hits.load(Ordering::Relaxed);
+    let mut clean_streak = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+
+        let limit = active_limit.load(Ordering::Relaxed).max(1);
+        while in_flight.len() < limit {
+            let Some(batch) = batch_iter.next() else {
+                break;
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiSubtitleError::Cancelled);
+            }
+            let prev_en = preceding_en_context(cues_en, &batch, 2);
+            let http_c = http.clone();
+            let primary_c = Arc::clone(&primary_backend);
+            let fallback_c = Arc::clone(&google_fallback);
+            let failover_c = Arc::clone(&google_failover_active);
+            let media_c = media_ctx.clone();
+            let rolling_c = phase1_rolling_ctx.clone();
+            let cancel_c = Arc::clone(&cancel);
+            let limit_c = Arc::clone(&active_limit);
+            let hits_c = Arc::clone(&rate_limit_hits);
+            let tone = cfg.tone;
+
+            in_flight.push(async move {
+                let res = run_single_batch_with_failover(
+                    &http_c,
+                    &primary_c,
+                    &fallback_c,
+                    allow_auto_google_fallback,
+                    &failover_c,
+                    &batch,
+                    &media_c,
+                    &prev_en,
+                    &rolling_c,
+                    tone,
+                    &cancel_c,
+                    Some(&limit_c),
+                    Some(&hits_c),
+                )
+                .await;
+                (batch, res)
+            });
+        }
+
+        let Some((batch, batch_res)) = await_next_or_cancel(&mut in_flight, &cancel).await? else {
+            break;
+        };
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+
+        let translated_map = batch_res?;
+
+        // AIMD Additive Increase: after 3 consecutive clean completions without 429, recover +1 up to max_concurrency
+        let cur_hits = rate_limit_hits.load(Ordering::Relaxed);
+        if cur_hits > last_seen_429_hits {
+            last_seen_429_hits = cur_hits;
+            clean_streak = 0;
+        } else {
+            clean_streak += 1;
+            if clean_streak >= 3 {
+                raise_concurrency_aimd(&active_limit, max_concurrency);
+                clean_streak = 0;
+            }
+        }
+
+        apply_and_fanout(
+            &mut working_cues,
+            &mut translated_so_far,
+            &batch,
+            &translated_map,
+        );
+        completed_batches += 1;
+
+        let is_last = completed_batches == total_batches;
+        let percent = if is_last {
+            100
+        } else {
+            ((translated_so_far * 100) / total_cues).clamp(1, 99) as u8
+        };
+        let (provider_label, model) = current_backend_labels();
 
         let tr_vtt = cues_to_vtt(&working_cues);
         let dual_vtt = if generate_dual {
@@ -2355,8 +3139,8 @@ where
                 translated_cues: translated_so_far,
                 total_cues,
                 percent,
-                provider_label: active_backend.provider_label.clone(),
-                model: active_backend.model.clone(),
+                provider_label,
+                model,
                 vtt_path: partial_tr_path.clone(),
                 dual_vtt_path: dual_path_opt,
                 is_partial: true,
@@ -2383,8 +3167,8 @@ where
                 translated_cues: total_cues,
                 total_cues,
                 percent: 100,
-                provider_label: active_backend.provider_label.clone(),
-                model: active_backend.model.clone(),
+                provider_label,
+                model,
                 vtt_path: final_tr_path,
                 dual_vtt_path: dual_path_opt,
                 is_partial: false,
@@ -2408,6 +3192,7 @@ async fn translate_cues_with_ai_progressive_in_dir<F>(
     media_ctx: &MediaSubtitleContext,
     source_key: &str,
     generate_dual: bool,
+    priority_time_sec: Option<f64>,
     cancel: Arc<AtomicBool>,
     cache_dir: &Path,
     on_progress: F,
@@ -2432,8 +3217,47 @@ where
         media_ctx,
         source_key,
         generate_dual,
+        priority_time_sec,
         cancel,
         cache_dir,
+        on_progress,
+    )
+    .await
+}
+
+/// Progressively translates English cues to Turkish using the configured/discovered real LLM,
+/// prioritizing the user's current playback cursor (`priority_time_sec`) so Batch 0 appears on
+/// screen in ~1 second before rippling forward and backfilling earlier cues in parallel waves.
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_cues_with_ai_progressive_with_priority<F>(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    source_key: &str,
+    generate_dual: bool,
+    priority_time_sec: Option<f64>,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    let cache_dir = ai_subtitle_cache_dir();
+    translate_cues_with_ai_progressive_in_dir(
+        http,
+        cfg,
+        preferred_local_preset,
+        job_id,
+        cues_en,
+        media_ctx,
+        source_key,
+        generate_dual,
+        priority_time_sec,
+        cancel,
+        &cache_dir,
         on_progress,
     )
     .await
@@ -2457,8 +3281,7 @@ pub async fn translate_cues_with_ai_progressive_with_preset<F>(
 where
     F: FnMut(AiTranslationProgress),
 {
-    let cache_dir = ai_subtitle_cache_dir();
-    translate_cues_with_ai_progressive_in_dir(
+    translate_cues_with_ai_progressive_with_priority(
         http,
         cfg,
         preferred_local_preset,
@@ -2467,8 +3290,8 @@ where
         media_ctx,
         source_key,
         generate_dual,
+        None,
         cancel,
-        &cache_dir,
         on_progress,
     )
     .await
@@ -3236,8 +4059,11 @@ async fn test_resolved_ai_backend(
         &sample_batch,
         &media_ctx,
         &[],
+        &[],
         tone,
         &cancel,
+        None,
+        None,
     )
     .await?;
 
@@ -3393,27 +4219,127 @@ mod tests {
         (format!("http://127.0.0.1:{}", addr.port()), handle)
     }
 
+    /// Async-handler local HTTP/1.1 mock server for testing real parallel concurrency & latency.
+    async fn spawn_async_mock_http_server<F, Fut>(
+        handler: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, String)> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind async mock listener");
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    let Some(he) = header_end else { return };
+                    let hdr_str = String::from_utf8_lossy(&buf[..he - 4]).to_string();
+                    let req_line = hdr_str.lines().next().unwrap_or("");
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let body = String::from_utf8_lossy(&buf[he..he + content_len]).to_string();
+
+                    let (status, resp_body) = handler(path, hdr_str, body).await;
+                    let status_text = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        429 => "Too Many Requests",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
     fn extract_ids_and_en_from_prompt(prompt: &str) -> Vec<(usize, String)> {
-        let marker = "Çevrilecek satırlar (JSON):\n";
-        let Some(pos) = prompt.find(marker) else {
-            return Vec::new();
-        };
-        let slice = &prompt[pos + marker.len()..];
-        let Ok(v) = serde_json::from_str::<Value>(slice) else {
-            return Vec::new();
-        };
-        v.get("items")
-            .and_then(|i| i.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let id = item.get("id")?.as_u64()? as usize;
-                        let en = item.get("en")?.as_str()?.to_string();
-                        Some((id, en))
+        let json_marker = "Çevrilecek satırlar (JSON):\n";
+        if let Some(pos) = prompt.find(json_marker) {
+            let slice = &prompt[pos + json_marker.len()..];
+            if let Ok(v) = serde_json::from_str::<Value>(slice) {
+                return v
+                    .get("items")
+                    .and_then(|i| i.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let id = item.get("id")?.as_u64()? as usize;
+                                let en = item.get("en")?.as_str()?.to_string();
+                                Some((id, en))
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default()
+                    .unwrap_or_default();
+            }
+        }
+
+        let compact_marker = "Satırlar:\n";
+        if let Some(pos) = prompt.find(compact_marker) {
+            return prompt[pos + compact_marker.len()..]
+                .lines()
+                .filter_map(|line| {
+                    let (id_str, text) = line.split_once('|')?;
+                    let id = id_str.trim().parse::<usize>().ok()?;
+                    Some((id, text.trim().to_string()))
+                })
+                .collect();
+        }
+
+        Vec::new()
     }
 
     #[test]
@@ -3529,13 +4455,17 @@ mod tests {
                 );
                 let n = call_count_srv.fetch_add(1, Ordering::SeqCst);
                 let req: Value = serde_json::from_str(&body).unwrap();
+                assert!(
+                    req.get("response_format").is_none(),
+                    "OpenAiCompatible compact mode must omit response_format"
+                );
                 let user_msg = req["messages"][1]["content"].as_str().unwrap_or("");
                 let items = extract_ids_and_en_from_prompt(user_msg);
 
-                // On first call (Batch 0 of 15 cues), intentionally omit ID 15 to verify missing-ID retry!
-                let mut out_items = Vec::new();
+                // On first call (Batch 0 of 12 cues), intentionally omit ID 12 to verify missing-ID retry!
+                let mut out_lines = Vec::new();
                 for (id, en) in items {
-                    if n == 0 && id == 15 {
+                    if n == 0 && id == 12 {
                         continue;
                     }
                     let tr = if en.contains("<i>") {
@@ -3543,9 +4473,9 @@ mod tests {
                     } else {
                         format!("Türkçe satır {id}")
                     };
-                    out_items.push(json!({ "id": id, "tr": tr }));
+                    out_lines.push(format!("{id}|{tr}"));
                 }
-                let content = serde_json::to_string(&json!({ "items": out_items })).unwrap();
+                let content = out_lines.join("\n");
                 (
                     200,
                     serde_json::to_string(&json!({
@@ -3556,7 +4486,7 @@ mod tests {
             })
             .await;
 
-            // 32 cues with batch_size=20 -> Batch 0 = 15 cues (fast-start!), Batch 1 = 17 cues
+            // 32 cues on OpenAiCompatible (first=12, steady=70) -> Batch 0 = 12 cues, Batch 1 = 20 cues
             let cues_en: Vec<SubtitleCue> = (1..=32)
                 .map(|i| SubtitleCue {
                     start_sec: i as f64 * 2.0,
@@ -3603,6 +4533,7 @@ mod tests {
                 &media_ctx,
                 "mock://bb-s01e06.srt",
                 true,
+                None,
                 Arc::clone(&cancel),
                 &cache_dir,
                 |p| events.push(p),
@@ -3610,10 +4541,10 @@ mod tests {
             .await
             .expect("progressive translation succeeds");
 
-            // Batch 0 (15 cues) -> partial progress, then Batch 1 (17 cues) -> final 100%
+            // Batch 0 (12 cues) -> partial progress, then Batch 1 (20 cues) -> final 100%
             assert_eq!(events.len(), 2);
             assert!(events[0].is_partial);
-            assert_eq!(events[0].translated_cues, 15);
+            assert_eq!(events[0].translated_cues, 12);
             assert_eq!(events[0].total_cues, 32);
             assert!(events[0].vtt_path.is_file());
 
@@ -3624,14 +4555,14 @@ mod tests {
             assert!(final_res.vtt_path.is_file());
             assert!(final_res.dual_vtt_path.as_ref().unwrap().is_file());
 
-            // 3 HTTP calls: Batch 0 + targeted retry for missing ID 15 + Batch 1!
+            // 3 HTTP calls: Batch 0 + targeted retry for missing ID 12 + Batch 1!
             assert_eq!(call_count.load(Ordering::SeqCst), 3);
 
             let final_vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
             assert!(final_vtt.contains("<i>Türkçe 3</i>"), "must preserve <i> tags");
             assert!(
-                final_vtt.contains("Türkçe satır 15"),
-                "missing ID 15 must be recovered by targeted retry"
+                final_vtt.contains("Türkçe satır 12"),
+                "missing ID 12 must be recovered by targeted retry"
             );
             assert!(final_vtt.contains("Türkçe satır 32"));
 
@@ -3646,6 +4577,7 @@ mod tests {
                 &media_ctx,
                 "mock://bb-s01e06.srt",
                 true,
+                None,
                 Arc::clone(&cancel),
                 &cache_dir,
                 |_| {},
@@ -3666,6 +4598,7 @@ mod tests {
                 &media_ctx,
                 "mock://uncached.srt",
                 false,
+                None,
                 pre_cancelled,
                 &cache_dir,
                 |_| {},
@@ -3767,9 +4700,14 @@ mod tests {
                     "missing x-goog-api-key header"
                 );
                 let req: Value = serde_json::from_str(&body).unwrap();
+                assert!(
+                    req["generationConfig"].get("responseMimeType").is_none(),
+                    "Gemini compact mode must omit responseMimeType"
+                );
                 assert_eq!(
-                    req["generationConfig"]["responseMimeType"].as_str(),
-                    Some("application/json")
+                    req["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64(),
+                    Some(0),
+                    "gemini-2.5-flash must disable thinking tokens with thinkingBudget=0"
                 );
                 (
                     200,
@@ -3777,7 +4715,7 @@ mod tests {
                         "candidates": [{
                             "content": {
                                 "parts": [{
-                                    "text": "{\"items\":[{\"id\":1,\"tr\":\"Hava kararmadan çıkmamız lazım.\"}]}"
+                                    "text": "1|Hava kararmadan çıkmamız lazım."
                                 }]
                             }
                         }]
@@ -3884,8 +4822,9 @@ mod tests {
     #[test]
     fn mock_http_openrouter_400_response_format_fallback_and_429_retry() {
         crate::tokio_runtime().block_on(async {
-            let step = Arc::new(AtomicUsize::new(0));
-            let step_srv = Arc::clone(&step);
+            // Part A: OpenRouter compact mode (no response_format) + HTTP 429 retry + canonical headers
+            let compact_step = Arc::new(AtomicUsize::new(0));
+            let compact_step_srv = Arc::clone(&compact_step);
 
             let (base_url, srv) = spawn_mock_http_server(move |path, hdrs, body| {
                 assert!(path.ends_with("/chat/completions"));
@@ -3895,42 +4834,26 @@ mod tests {
                         && hdrs_low.contains("x-title: aetherplayer gpui"),
                     "OpenRouter must send canonical HTTP-Referer and X-Title headers"
                 );
-                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                let n = compact_step_srv.fetch_add(1, Ordering::SeqCst);
                 let req: Value = serde_json::from_str(&body).unwrap();
-                match n {
-                    // Attempt 0: reject response_format with HTTP 400
-                    0 => {
-                        assert!(req.get("response_format").is_some());
-                        (
-                            400,
-                            json!({"error":{"message":"response_format json_object not supported"}})
-                                .to_string(),
-                        )
-                    }
-                    // Attempt 1 (immediate retry without response_format): return transient 429
-                    1 => {
-                        assert!(req.get("response_format").is_none());
-                        (429, json!({"error":{"message":"rate limit"}}).to_string())
-                    }
-                    // Attempt 2 (backoff retry -> tries with response_format -> 400 -> retry without -> 200)
-                    2 => (
-                        400,
-                        json!({"error":{"message":"still no json_object"}}).to_string(),
-                    ),
-                    _ => {
-                        assert!(req.get("response_format").is_none());
-                        (
-                            200,
-                            json!({
-                                "choices": [{
-                                    "message": {
-                                        "content": "{\"items\":[{\"id\":1,\"tr\":\"Karanlık çökmeden yola çıkmalıyız.\"}]}"
-                                    }
-                                }]
-                            })
-                            .to_string(),
-                        )
-                    }
+                assert!(
+                    req.get("response_format").is_none(),
+                    "OpenRouter compact mode must omit response_format"
+                );
+                if n == 0 {
+                    (429, json!({"error":{"message":"rate limit"}}).to_string())
+                } else {
+                    (
+                        200,
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "1|Karanlık çökmeden yola çıkmalıyız."
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
                 }
             })
             .await;
@@ -3945,15 +4868,79 @@ mod tests {
             let http = reqwest::Client::new();
             let health = test_ai_connection(&http, &cfg)
                 .await
-                .expect("OpenRouter 400+429 recovery succeeds");
+                .expect("OpenRouter compact 429 recovery succeeds");
             assert_eq!(health.provider_label, "OpenRouter");
             assert_eq!(
                 health.sample_translation,
                 "Karanlık çökmeden yola çıkmalıyız."
             );
-            assert!(step.load(Ordering::SeqCst) >= 4);
-
+            assert_eq!(compact_step.load(Ordering::SeqCst), 2);
             srv.abort();
+
+            // Part B: JSON-mode HTTP 400 response_format fallback + 429 retry (used by BuiltinLocal/JSON callers)
+            let json_step = Arc::new(AtomicUsize::new(0));
+            let json_step_srv = Arc::clone(&json_step);
+            let (json_url, json_srv) = spawn_mock_http_server(move |path, _hdrs, body| {
+                assert!(path.ends_with("/chat/completions"));
+                let n = json_step_srv.fetch_add(1, Ordering::SeqCst);
+                let req: Value = serde_json::from_str(&body).unwrap();
+                match n {
+                    0 => {
+                        assert!(req.get("response_format").is_some());
+                        (
+                            400,
+                            json!({"error":{"message":"response_format json_object not supported"}})
+                                .to_string(),
+                        )
+                    }
+                    1 => {
+                        assert!(req.get("response_format").is_none());
+                        (429, json!({"error":{"message":"rate limit"}}).to_string())
+                    }
+                    2 => (
+                        400,
+                        json!({"error":{"message":"still no json_object"}}).to_string(),
+                    ),
+                    _ => {
+                        assert!(req.get("response_format").is_none());
+                        (
+                            200,
+                            json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": "{\"items\":[{\"id\":1,\"tr\":\"JSON yedek çalıştı.\"}]}"
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            })
+            .await;
+
+            let json_backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::OpenRouter,
+                base_url: format!("{json_url}/v1"),
+                api_key: Some("sk-or-v1-mock".into()),
+                model: "google/gemma-4-31b-it:free".into(),
+                provider_label: "OpenRouter".into(),
+            };
+            let raw = invoke_llm_raw(
+                &http,
+                &json_backend,
+                "sys",
+                "user",
+                true,
+                &AtomicBool::new(false),
+                None,
+                None,
+            )
+            .await
+            .expect("JSON-mode 400+429 fallback succeeds");
+            assert!(raw.contains("JSON yedek çalıştı."));
+            assert!(json_step.load(Ordering::SeqCst) >= 4);
+            json_srv.abort();
         });
     }
 
@@ -4346,6 +5333,7 @@ mod tests {
                 &MediaSubtitleContext::default(),
                 "mock://builtin-local.srt",
                 false,
+                None,
                 Arc::new(AtomicBool::new(false)),
                 &cache_dir,
                 |p| progress_cues.push((p.translated_cues, p.is_partial)),
@@ -4353,8 +5341,16 @@ mod tests {
             .await
             .expect("BuiltinLocal progressive translation succeeds");
 
-            assert_eq!(*batch_sizes.lock().unwrap(), vec![8, 14, 3]);
-            assert_eq!(progress_cues, vec![(8, true), (22, true), (25, false)]);
+            let recorded_sizes = batch_sizes.lock().unwrap().clone();
+            assert_eq!(recorded_sizes.len(), 3);
+            assert_eq!(recorded_sizes[0], 8, "Phase 1 Batch 0 must be 8 cues");
+            let mut phase2_sizes = recorded_sizes[1..].to_vec();
+            phase2_sizes.sort_unstable();
+            assert_eq!(phase2_sizes, vec![3, 14]);
+            assert_eq!(progress_cues.len(), 3);
+            assert_eq!(progress_cues[0], (8, true));
+            assert!(progress_cues[1] == (22, true) || progress_cues[1] == (11, true));
+            assert_eq!(progress_cues[2], (25, false));
             assert_eq!(final_res.provider_label, "Ücretsiz Yerel AI");
             assert_eq!(final_res.model, "gemma-3-4b");
 
@@ -4468,9 +5464,9 @@ mod tests {
             // Requested 6 (mismatched) -> bisected into 3 + 3!
             assert_eq!(*received_line_counts.lock().unwrap(), vec![6, 3, 3]);
 
-            // 3. Progressive batching on 32 cues uses 12 -> 18 -> 2!
+            // 3. Progressive batching on 40 cues uses 12 -> 24 -> 4!
             received_line_counts.lock().unwrap().clear();
-            let cues_32: Vec<SubtitleCue> = (1..=32)
+            let cues_40: Vec<SubtitleCue> = (1..=40)
                 .map(|i| SubtitleCue {
                     start_sec: i as f64 * 2.0,
                     end_sec: i as f64 * 2.0 + 1.5,
@@ -4487,10 +5483,11 @@ mod tests {
                 backend,
                 &free_cfg,
                 99,
-                &cues_32,
+                &cues_40,
                 &MediaSubtitleContext::default(),
                 "mock://free-cloud.srt",
                 false,
+                None,
                 Arc::new(AtomicBool::new(false)),
                 &cache_dir,
                 |p| progress_steps.push((p.translated_cues, p.is_partial)),
@@ -4498,12 +5495,20 @@ mod tests {
             .await
             .expect("FreeCloud progressive translation succeeds");
 
-            assert_eq!(*received_line_counts.lock().unwrap(), vec![12, 18, 2]);
-            assert_eq!(progress_steps, vec![(12, true), (30, true), (32, false)]);
+            let recorded = received_line_counts.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[0], 12);
+            let mut phase2 = recorded[1..].to_vec();
+            phase2.sort_unstable();
+            assert_eq!(phase2, vec![4, 24]);
+            assert_eq!(progress_steps.len(), 3);
+            assert_eq!(progress_steps[0], (12, true));
+            assert!(progress_steps[1] == (36, true) || progress_steps[1] == (16, true));
+            assert_eq!(progress_steps[2], (40, false));
             assert_eq!(final_res.provider_label, "Ücretsiz Bulut");
             let vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
             assert!(vtt.contains("TR::Subtitle line 1"));
-            assert!(vtt.contains("TR::Subtitle line 32"));
+            assert!(vtt.contains("TR::Subtitle line 40"));
 
             srv.abort();
             let _ = fs::remove_dir_all(&cache_dir);
@@ -4606,7 +5611,7 @@ mod tests {
             assert_eq!(aligned.get(&6).map(String::as_str), Some("GTR::Cue 6"));
             assert_eq!(*received_line_counts.lock().unwrap(), vec![6, 3, 3]);
 
-            // 3. Progressive batching on 45 cues uses 15 -> 25 -> 5!
+            // 3. Progressive batching on 60 cues uses 15 -> 35 -> 10!
             received_line_counts.lock().unwrap().clear();
             let backend = ResolvedAiBackend {
                 provider: AiSubtitleProvider::GoogleTranslate,
@@ -4615,7 +5620,7 @@ mod tests {
                 model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
                 provider_label: "Google Translate".to_string(),
             };
-            let cues_45: Vec<SubtitleCue> = (1..=45)
+            let cues_60: Vec<SubtitleCue> = (1..=60)
                 .map(|i| SubtitleCue {
                     start_sec: i as f64 * 2.0,
                     end_sec: i as f64 * 2.0 + 1.5,
@@ -4632,10 +5637,11 @@ mod tests {
                 backend,
                 &google_cfg,
                 101,
-                &cues_45,
+                &cues_60,
                 &MediaSubtitleContext::default(),
                 "mock://google-gtx.srt",
                 false,
+                None,
                 Arc::new(AtomicBool::new(false)),
                 &cache_dir,
                 |p| progress_steps.push((p.translated_cues, p.is_partial)),
@@ -4643,13 +5649,21 @@ mod tests {
             .await
             .expect("GoogleTranslate progressive translation succeeds");
 
-            assert_eq!(*received_line_counts.lock().unwrap(), vec![15, 25, 5]);
-            assert_eq!(progress_steps, vec![(15, true), (40, true), (45, false)]);
+            let recorded = received_line_counts.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[0], 15);
+            let mut phase2 = recorded[1..].to_vec();
+            phase2.sort_unstable();
+            assert_eq!(phase2, vec![10, 35]);
+            assert_eq!(progress_steps.len(), 3);
+            assert_eq!(progress_steps[0], (15, true));
+            assert!(progress_steps[1] == (50, true) || progress_steps[1] == (25, true));
+            assert_eq!(progress_steps[2], (60, false));
             assert_eq!(final_res.provider_label, "Google Translate");
             assert_eq!(final_res.model, GOOGLE_TRANSLATE_MODEL_ID);
             let vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
             assert!(vtt.contains("GTR::Google line 1"));
-            assert!(vtt.contains("GTR::Google line 45"));
+            assert!(vtt.contains("GTR::Google line 60"));
 
             srv.abort();
             let _ = fs::remove_dir_all(&cache_dir);
@@ -4726,5 +5740,505 @@ mod tests {
         });
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_thinking_config_mapping_and_http_400_fallback() {
+        assert_eq!(
+            gemini_thinking_config_for_model("gemini-2.5-flash"),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            gemini_thinking_config_for_model("gemini-2.5-flash-lite"),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            gemini_thinking_config_for_model("GEMINI-2.5-FLASH-preview-05-20"),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            gemini_thinking_config_for_model("gemini-2.5-pro"),
+            Some(json!({ "thinkingBudget": 128 }))
+        );
+        assert_eq!(
+            gemini_thinking_config_for_model("gemini-3-flash"),
+            Some(json!({ "thinkingLevel": "minimal" }))
+        );
+        assert_eq!(
+            gemini_thinking_config_for_model("gemini-3.0-pro"),
+            Some(json!({ "thinkingLevel": "minimal" }))
+        );
+        assert_eq!(gemini_thinking_config_for_model("gemini-2.0-flash"), None);
+        assert_eq!(gemini_thinking_config_for_model("gemini-1.5-pro"), None);
+        assert_eq!(gemini_thinking_config_for_model("custom-model"), None);
+
+        // Mock Gemini server returns HTTP 400 mentioning "thinking" on first request -> retries once without thinkingConfig
+        crate::tokio_runtime().block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_srv = Arc::clone(&calls);
+
+            let (base_url, srv) = spawn_mock_http_server(move |path, _hdrs, body| {
+                assert!(path.ends_with("/models/gemini-2.5-flash-custom:generateContent"));
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let req: Value = serde_json::from_str(&body).unwrap();
+                if n == 0 {
+                    assert_eq!(
+                        req["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64(),
+                        Some(0)
+                    );
+                    (
+                        400,
+                        json!({
+                            "error": {
+                                "message": "Invalid JSON payload: unknown field thinkingConfig"
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    assert!(
+                        req["generationConfig"].get("thinkingConfig").is_none(),
+                        "retry must omit thinkingConfig after HTTP 400 thinking error"
+                    );
+                    (
+                        200,
+                        json!({
+                            "candidates": [{
+                                "content": {
+                                    "parts": [{ "text": "1|Karanlık çökmeden çıkmalıyız." }]
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                }
+            })
+            .await;
+
+            let http = reqwest::Client::new();
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Gemini,
+                api_key: "AIza-test-400-fallback".into(),
+                base_url,
+                model: "gemini-2.5-flash-custom".into(),
+                ..Default::default()
+            };
+            let res = test_ai_connection(&http, &cfg)
+                .await
+                .expect("Gemini HTTP 400 thinkingConfig fallback succeeds");
+            assert_eq!(res.sample_translation, "Karanlık çökmeden çıkmalıyız.");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn compact_protocol_prompt_and_parser_multiline_sentinel_and_html_tags() {
+        assert_eq!(MULTILINE_SENTINEL, " \u{23CE} ");
+
+        let sys = build_compact_system_prompt(AiSubtitleTone::NaturalCinema);
+        assert!(sys.contains("<id>|"));
+        assert!(sys.contains(MULTILINE_SENTINEL));
+
+        let batch = vec![
+            IndexedCue {
+                id: 1,
+                start_sec: 1.0,
+                end_sec: 3.0,
+                text: "<i>First line</i>\n<b>Second line</b>".to_string(),
+            },
+            IndexedCue {
+                id: 2,
+                start_sec: 4.0,
+                end_sec: 6.0,
+                text: "Wait for me!".to_string(),
+            },
+            IndexedCue {
+                id: 3,
+                start_sec: 7.0,
+                end_sec: 9.0,
+                text: "[Door slams]".to_string(),
+            },
+        ];
+        let media = MediaSubtitleContext {
+            title: "Severance".into(),
+            media_type: "series".into(),
+            season: Some(2),
+            episode: Some(1),
+            extra_note: None,
+        };
+        let prompt = build_compact_user_prompt(&batch, &media, &["Previously on the floor.".into()]);
+        assert!(prompt.contains("Severance"));
+        assert!(prompt.contains("Previously on the floor."));
+        assert!(prompt.contains(&format!(
+            "1|<i>First line</i>{MULTILINE_SENTINEL}<b>Second line</b>"
+        )));
+        assert!(prompt.contains("2|Wait for me!"));
+
+        // Roundtrip with spaces around sentinel, tight sentinel without spaces, brackets, and fences
+        let raw_response = format!(
+            "<think>ignored</think>\n```text\n1|<i>İlk satır</i>{MULTILINE_SENTINEL}<b>İkinci satır</b>\n2|Beni bekle!\u{23CE}Hemen geliyorum.\n3|[Kapı çarpar] | Sessizlik\n```"
+        );
+        let parsed = parse_ai_batch_response(&raw_response, &[1, 2, 3]);
+        assert_eq!(
+            parsed.get(&1).map(String::as_str),
+            Some("<i>İlk satır</i>\n<b>İkinci satır</b>")
+        );
+        assert_eq!(
+            parsed.get(&2).map(String::as_str),
+            Some("Beni bekle!\nHemen geliyorum.")
+        );
+        assert_eq!(
+            parsed.get(&3).map(String::as_str),
+            Some("[Kapı çarpar] | Sessizlik")
+        );
+    }
+
+    #[test]
+    fn deduplication_collapses_identical_cues_and_fans_out_to_all_timestamps() {
+        let cues = vec![
+            SubtitleCue { start_sec: 1.0, end_sec: 2.0, text: "Okay.".into() },
+            SubtitleCue { start_sec: 3.0, end_sec: 4.0, text: "Let's go.".into() },
+            SubtitleCue { start_sec: 5.0, end_sec: 6.0, text: "  Okay.  ".into() },
+            SubtitleCue { start_sec: 7.0, end_sec: 8.0, text: "   ".into() },
+            SubtitleCue { start_sec: 9.0, end_sec: 10.0, text: "Okay.".into() },
+            SubtitleCue { start_sec: 11.0, end_sec: 12.0, text: "Let's go.".into() },
+        ];
+
+        let (unique, fanout) = deduplicate_cues_for_translation(&cues);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(unique[0].id, 1);
+        assert_eq!(unique[1].id, 2);
+        assert_eq!(fanout.get(&1), Some(&vec![1, 3, 5]));
+        assert_eq!(fanout.get(&2), Some(&vec![2, 6]));
+
+        // End-to-end mock translation: server ONLY sees 2 unique cues, yet all 5 non-empty timestamps get Turkish!
+        crate::tokio_runtime().block_on(async {
+            let received_ids = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let received_srv = Arc::clone(&received_ids);
+
+            let (base_url, srv) = spawn_mock_http_server(move |_path, _hdrs, body| {
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let user_text = req["contents"][0]["parts"][0]["text"].as_str().unwrap_or("");
+                let items = extract_ids_and_en_from_prompt(user_text);
+                let mut lines = Vec::new();
+                for (id, en) in items {
+                    received_srv.lock().unwrap().push(id);
+                    let tr = match en.trim() {
+                        "Okay." => "Tamam.",
+                        "Let's go." => "Hadi gidelim.",
+                        other => other,
+                    };
+                    lines.push(format!("{id}|{tr}"));
+                }
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": { "parts": [{ "text": lines.join("\n") }] }
+                        }]
+                    })
+                    .to_string(),
+                )
+            })
+            .await;
+
+            let http = reqwest::Client::new();
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Gemini,
+                api_key: "AIza-dedup-test".into(),
+                base_url,
+                model: "gemini-2.5-flash".into(),
+                ..Default::default()
+            };
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-dedup-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let res = translate_cues_with_ai_progressive_in_dir(
+                &http,
+                &cfg,
+                LocalAiModelPreset::default(),
+                501,
+                &cues,
+                &MediaSubtitleContext::default(),
+                "mock://dedup.srt",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| {},
+            )
+            .await
+            .expect("dedup translation succeeds");
+
+            assert_eq!(*received_ids.lock().unwrap(), vec![1, 2]);
+            let vtt = fs::read_to_string(&res.vtt_path).unwrap();
+            assert_eq!(vtt.matches("Tamam.").count(), 3);
+            assert_eq!(vtt.matches("Hadi gidelim.").count(), 2);
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    #[test]
+    fn priority_batches_start_at_playback_cursor_ripple_forward_then_backfill() {
+        // 50 unique cues spanning 2s..102s (cue i covers [2*i, 2*i + 1.5])
+        let unique: Vec<IndexedCue> = (1..=50)
+            .map(|i| IndexedCue {
+                id: i,
+                start_sec: i as f64 * 2.0,
+                end_sec: i as f64 * 2.0 + 1.5,
+                text: format!("Cue {i}"),
+            })
+            .collect();
+
+        // Playback cursor at 50.0s -> cue 25 has start=50.0, end=51.5 (first cue with end_sec >= 50.0)
+        let batches = build_priority_batches(&unique, Some(50.0), 6, 15);
+        // Forward from cue 25..=50 (26 cues): Batch 0 = 25..=30 (6), Batch 1 = 31..=45 (15), Batch 2 = 46..=50 (5)
+        // Backfill cue 1..=24 (24 cues): Batch 3 = 1..=15 (15), Batch 4 = 16..=24 (9)
+        assert_eq!(batches.len(), 5);
+        assert_eq!(batches[0].first().unwrap().id, 25);
+        assert_eq!(batches[0].last().unwrap().id, 30);
+        assert_eq!(batches[1].first().unwrap().id, 31);
+        assert_eq!(batches[1].last().unwrap().id, 45);
+        assert_eq!(batches[2].first().unwrap().id, 46);
+        assert_eq!(batches[2].last().unwrap().id, 50);
+        assert_eq!(batches[3].first().unwrap().id, 1);
+        assert_eq!(batches[3].last().unwrap().id, 15);
+        assert_eq!(batches[4].first().unwrap().id, 16);
+        assert_eq!(batches[4].last().unwrap().id, 24);
+
+        // Total coverage: every cue ID 1..=50 appears exactly once
+        let mut all_ids: Vec<usize> = batches
+            .iter()
+            .flat_map(|b| b.iter().map(|c| c.id))
+            .collect();
+        all_ids.sort_unstable();
+        assert_eq!(all_ids, (1..=50).collect::<Vec<_>>());
+
+        // None or <= 1.0 starts from cue 1
+        let from_start = build_priority_batches(&unique, Some(0.5), 6, 15);
+        assert_eq!(from_start[0].first().unwrap().id, 1);
+        assert_eq!(from_start[0].len(), 6);
+
+        // Past-end timestamp safely falls back to cue 1 (never drops cues)
+        let past_end = build_priority_batches(&unique, Some(9999.0), 6, 15);
+        assert_eq!(past_end[0].first().unwrap().id, 1);
+        assert_eq!(past_end.iter().map(Vec::len).sum::<usize>(), 50);
+
+        // Live pipeline check: Batch 0 partial VTT immediately translates scene at priority_time_sec!
+        crate::tokio_runtime().block_on(async {
+            let (base_url, srv) = spawn_mock_http_server(move |_path, _hdrs, body| {
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let user_text = req["contents"][0]["parts"][0]["text"].as_str().unwrap_or("");
+                let items = extract_ids_and_en_from_prompt(user_text);
+                let lines: Vec<String> = items
+                    .into_iter()
+                    .map(|(id, _)| format!("{id}|SahneTR-{id}"))
+                    .collect();
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": { "parts": [{ "text": lines.join("\n") }] }
+                        }]
+                    })
+                    .to_string(),
+                )
+            })
+            .await;
+
+            let cues_en: Vec<SubtitleCue> = (1..=40)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64 * 2.0,
+                    end_sec: i as f64 * 2.0 + 1.5,
+                    text: format!("Scene EN {i}"),
+                })
+                .collect();
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Gemini,
+                api_key: "AIza-priority-test".into(),
+                base_url,
+                model: "gemini-2.5-flash".into(),
+                ..Default::default()
+            };
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-priority-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let http = reqwest::Client::new();
+            let mut batch0_vtt: Option<String> = None;
+            let final_res = translate_cues_with_ai_progressive_in_dir(
+                &http,
+                &cfg,
+                LocalAiModelPreset::default(),
+                502,
+                &cues_en,
+                &MediaSubtitleContext::default(),
+                "mock://priority.srt",
+                false,
+                Some(50.0),
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |p| {
+                    if batch0_vtt.is_none() && p.is_partial {
+                        batch0_vtt = fs::read_to_string(&p.vtt_path).ok();
+                    }
+                },
+            )
+            .await
+            .expect("priority translation succeeds");
+
+            let partial = batch0_vtt.expect("must emit partial VTT right after Batch 0");
+            assert!(
+                partial.contains("SahneTR-25") && partial.contains("SahneTR-36"),
+                "Batch 0 partial VTT must immediately translate playback cursor cues 25..=36"
+            );
+            assert!(
+                partial.contains("Scene EN 1"),
+                "Earlier cues must remain untranslated until backfill runs"
+            );
+            let final_vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
+            assert!(final_vtt.contains("SahneTR-1") && final_vtt.contains("SahneTR-40"));
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    #[test]
+    fn mock_http_parallel_bounded_concurrency_and_aimd_429_backoff() {
+        // Pure AIMD multiplicative decrease check
+        let limit = AtomicUsize::new(provider_max_concurrency(AiSubtitleProvider::Gemini));
+        assert_eq!(limit.load(Ordering::Relaxed), 5);
+        drop_concurrency_aimd(&limit);
+        assert_eq!(limit.load(Ordering::Relaxed), 2);
+        drop_concurrency_aimd(&limit);
+        assert_eq!(limit.load(Ordering::Relaxed), 1);
+        drop_concurrency_aimd(&limit);
+        assert_eq!(limit.load(Ordering::Relaxed), 1);
+
+        // Real parallel HTTP concurrency verification:
+        // 412 unique cues on Gemini (first=12, steady=80, max_concurrency=5) => 6 batches (12 + 5x80).
+        // Each mock HTTP request sleeps 80ms asynchronously:
+        // - Serial would take >= 6 * 80ms = 480ms with peak_in_flight == 1.
+        // - Parallel Phase 1 (80ms) + Phase 2 (5 concurrent = 80ms) takes ~170-260ms with peak_in_flight >= 3!
+        crate::tokio_runtime().block_on(async {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak_in_flight = Arc::new(AtomicUsize::new(0));
+            let total_requests = Arc::new(AtomicUsize::new(0));
+
+            let in_flight_srv = Arc::clone(&in_flight);
+            let peak_srv = Arc::clone(&peak_in_flight);
+            let reqs_srv = Arc::clone(&total_requests);
+
+            let (base_url, srv) = spawn_async_mock_http_server(move |_path, _hdrs, body| {
+                let in_flight_c = Arc::clone(&in_flight_srv);
+                let peak_c = Arc::clone(&peak_srv);
+                let reqs_c = Arc::clone(&reqs_srv);
+                async move {
+                    reqs_c.fetch_add(1, Ordering::SeqCst);
+                    let cur = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(cur, Ordering::SeqCst);
+
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+
+                    in_flight_c.fetch_sub(1, Ordering::SeqCst);
+
+                    let req: Value = serde_json::from_str(&body).unwrap();
+                    let user_text = req["contents"][0]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or("");
+                    let items = extract_ids_and_en_from_prompt(user_text);
+                    let lines: Vec<String> = items
+                        .into_iter()
+                        .map(|(id, _)| format!("{id}|TurboTR-{id}"))
+                        .collect();
+                    (
+                        200,
+                        json!({
+                            "candidates": [{
+                                "content": { "parts": [{ "text": lines.join("\n") }] }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                }
+            })
+            .await;
+
+            let cues_en: Vec<SubtitleCue> = (1..=412)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64 * 2.0,
+                    end_sec: i as f64 * 2.0 + 1.5,
+                    text: format!("Unique episode dialogue line #{i}"),
+                })
+                .collect();
+
+            let cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Gemini,
+                api_key: "AIza-turbo-parallel".into(),
+                base_url,
+                model: "gemini-2.5-flash-lite".into(),
+                ..Default::default()
+            };
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-parallel-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let http = reqwest::Client::builder()
+                .pool_max_idle_per_host(12)
+                .build()
+                .unwrap();
+
+            let started = Instant::now();
+            let mut progress_events = 0usize;
+            let final_res = translate_cues_with_ai_progressive_in_dir(
+                &http,
+                &cfg,
+                LocalAiModelPreset::default(),
+                503,
+                &cues_en,
+                &MediaSubtitleContext::default(),
+                "mock://turbo-parallel.srt",
+                false,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |_| progress_events += 1,
+            )
+            .await
+            .expect("parallel wave translation succeeds");
+            let elapsed = started.elapsed();
+
+            let peak = peak_in_flight.load(Ordering::SeqCst);
+            assert_eq!(total_requests.load(Ordering::SeqCst), 6);
+            assert_eq!(progress_events, 6);
+            assert!(
+                peak >= 3,
+                "expected true parallel Phase 2 concurrency (peak_in_flight >= 3), got {peak}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(430),
+                "expected parallel execution significantly faster than serial 6x80ms (480ms), took {:?}",
+                elapsed
+            );
+
+            let vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
+            let parsed_vtt = parse_subtitle_cues(&vtt);
+            assert_eq!(parsed_vtt.len(), 412);
+            for i in 1..=412 {
+                assert_eq!(
+                    parsed_vtt[i - 1].text,
+                    format!("TurboTR-{i}"),
+                    "cue #{i} mismatch after parallel merge"
+                );
+            }
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
     }
 }

@@ -2,7 +2,7 @@ use gpui::{
     div, prelude::*, px, rgba, AnyElement, Context, FontWeight, MouseButton, SharedString,
 };
 
-use crate::app::{ActiveInput, AetherApp, Route};
+use crate::app::{ActiveInput, AetherApp, Route, SettingsTab};
 use crate::core::config::{ThemeId, UiScale};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
@@ -201,7 +201,7 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
         ),
     ];
 
-    let mpv_active = app.has_active_playback_session();
+    let mpv_active = app.has_active_playback_session() || app.has_active_player_video();
     let server_online = app.server_health.as_ref().map(|h| h.online).unwrap_or(false);
     let is_auth = app.session.is_authenticated();
 
@@ -547,23 +547,31 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                         } else {
                             t.text_muted
                         };
+                        let status_label = if mpv_active {
+                            "Aktif"
+                        } else if app.libmpv_available {
+                            "Hazır"
+                        } else {
+                            "Kurulum"
+                        };
                         div()
                             .id("sidebar-player-studio-btn")
-                            .h(t.s(34.0))
                             .px(t.s(10.0))
+                            .py(t.s(8.0))
                             .rounded(px(7.0))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(2.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.has_active_playback_session() {
+                                if this.has_active_playback_session()
+                                    || this.has_active_player_video()
+                                {
                                     this.enter_player_route(Some(window), cx);
                                 } else {
-                                    this.player_bar_expanded = !this.player_bar_expanded;
-                                    cx.notify();
+                                    this.player_bar_expanded = false;
+                                    this.open_settings_tab(SettingsTab::PlaybackGpu, cx);
                                 }
                             }))
                             .child(
@@ -571,32 +579,58 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(t.s(8.0))
-                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                                    .justify_between()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
-                                            .text_size(t.s(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_secondary)
-                                            .child(if mpv_active {
-                                                "Oynatıcıya Dön"
-                                            } else {
-                                                "Oynatıcı"
-                                            }),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(t.s(7.0))
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text_primary)
+                                                    .child(if mpv_active {
+                                                        "Oynatıcıya Dön"
+                                                    } else {
+                                                        "Oynatıcı"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(10.5))
+                                            .text_color(t.text_muted)
+                                            .child(status_label),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(t.s(10.5))
-                                    .text_color(t.text_muted)
-                                    .child(if mpv_active {
-                                        "Aktif"
-                                    } else if app.player_bar_expanded {
-                                        "Gizle"
-                                    } else {
-                                        "Hazır"
-                                    }),
-                            )
+                            .when(!mpv_active, |card| {
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.s(10.5))
+                                                .text_color(t.text_muted)
+                                                .truncate()
+                                                .child("Oynatma ayarları"),
+                                        )
+                                        .child(icon_chevron(t.s(10.0), t.text_muted, true)),
+                                )
+                            })
                             .into_any_element()
                     }
                 })
@@ -690,11 +724,6 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
         "Film, dizi, oyuncu veya konu ara...".to_string()
     } else {
         app.search_query.clone()
-    };
-    let search_box_w = if app.viewport_width_px >= 1800.0 {
-        t.s(490.0)
-    } else {
-        t.s(430.0)
     };
 
     let hover_control = t.bg_control_hover;
@@ -874,8 +903,9 @@ pub fn render_topbar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherAp
                 } else {
                     div()
                         .id("topbar-search-input")
-                        .w(search_box_w)
-                        .max_w_full()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .max_w(px(460.0))
                         .h(t.s(34.0))
                         .px(t.s(11.0))
                         .rounded(px(8.0))
