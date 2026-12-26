@@ -310,6 +310,12 @@ fn reviews_cache() -> &'static RwLock<ReviewsCacheStore> {
     CACHE.get_or_init(|| RwLock::new(ReviewsCacheStore::load_from(&reviews_cache_path())))
 }
 
+/// Pre-warms the persistent `reviews_cache.json` `OnceLock` store so app startup can load it on a
+/// background thread before GPUI initializes Frame 1.
+pub fn warm_cache() {
+    let _ = reviews_cache();
+}
+
 static REVIEWS_CACHE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 static REVIEWS_CACHE_WRITER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -421,7 +427,7 @@ fn reviews_pooled_http2_client() -> &'static reqwest::Client {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(REVIEWS_FETCH_TIMEOUT_SECS))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -438,7 +444,7 @@ fn reviews_pooled_http1_client() -> &'static reqwest::Client {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(REVIEWS_FETCH_TIMEOUT_SECS))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })

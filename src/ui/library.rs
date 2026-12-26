@@ -5,7 +5,7 @@ use gpui::{
 
 use crate::api::stremio::{parse_meta_imdb, MetaSummary};
 use crate::app::{ActiveInput, AetherApp, OpenDropdown, Route};
-use crate::core::library::{LibraryEntry, LibraryFilterTab, LibrarySort};
+use crate::core::library::{LibraryEntry, LibraryFilterTab, LibrarySort, WatchStatus};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_poster_card_size, format_relative_time_tr, icon_close, icon_plus,
@@ -137,8 +137,11 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
     let hover_surface = t.bg_surface_hover;
     let cta_hover = t.cta_bg_hover;
     let text_primary = t.text_primary;
+    let show_stats_btn = counts.all > 0;
+    let stats_modal_open = app.open_dropdown == OpenDropdown::LibraryStatsModal;
 
     div()
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
@@ -147,9 +150,9 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
         .overflow_hidden()
         // 1. Slim 52px Single-Row Stremio Connect Bar (Guest) OR Quiet Header Account Strip (Logged In)
         .child(if !is_auth {
-            render_slim_guest_connect_bar(app, t, cx)
+            render_slim_guest_connect_bar(app, show_stats_btn, t, cx)
         } else {
-            render_authenticated_account_bar(app, counts.stremio_library, t, cx)
+            render_authenticated_account_bar(app, counts.stremio_library, show_stats_btn, t, cx)
         })
         // 2. ONE Single Clean 48px Sticky Toolbar (OUTSIDE smooth-scroll viewport so popovers NEVER clip!)
         .child(
@@ -782,12 +785,66 @@ pub fn render_library(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                         }),
                 ),
         )
+        // 5. Minimalist Apple Health x Letterboxd Sinefil Watch Stats Modal
+        .when(stats_modal_open, |el| {
+            el.child(render_library_stats_modal(app, t, cx))
+        })
+        .into_any_element()
+}
+
+/// Quiet `30px` ghost trigger button opening `OpenDropdown::LibraryStatsModal`.
+fn render_library_stats_trigger(
+    is_open: bool,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let control_hover = t.bg_control_hover;
+    let text_primary = t.text_primary;
+    div()
+        .id("lib-stats-modal-trigger")
+        .h(t.s(30.0))
+        .px(t.s(11.0))
+        .rounded(px(8.0))
+        .bg(if is_open {
+            t.bg_control_hover
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if is_open {
+            t.border_subtle
+        } else {
+            t.border_hairline
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(t.s(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if is_open {
+            t.text_primary
+        } else {
+            t.text_secondary
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(control_hover).text_color(text_primary))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_dropdown(OpenDropdown::LibraryStatsModal, cx);
+        }))
+        .child("İstatistikler")
         .into_any_element()
 }
 
 /// Slim 52px Single-Row Stremio Connect Hairline Bar shown in Guest Mode (ZERO bulky 160px card!).
 fn render_slim_guest_connect_bar(
     app: &AetherApp,
+    show_stats_btn: bool,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
@@ -955,7 +1012,7 @@ fn render_slim_guest_connect_bar(
                     )
                 }),
         )
-        // Right: Inline Filter Input + Pure-white `Tarayıcı ile Bağlan` + frosted `E-posta ile Giriş`
+        // Right: Inline Filter Input + Optional Quiet `İstatistikler` + Pure-white `Tarayıcı ile Bağlan` + frosted `E-posta ile Giriş`
         .child(
             div()
                 .flex()
@@ -970,6 +1027,13 @@ fn render_slim_guest_connect_bar(
                     t,
                     cx,
                 ))
+                .when(show_stats_btn, |row| {
+                    row.child(render_library_stats_trigger(
+                        app.open_dropdown == OpenDropdown::LibraryStatsModal,
+                        t,
+                        cx,
+                    ))
+                })
                 .child(
                     div()
                         .id("lib-stremio-link-start")
@@ -1091,10 +1155,11 @@ fn render_library_search_input(
         .into_any_element()
 }
 
-/// Compact header status + inline filter + `Eşitle` action when logged into Stremio Cloud.
+/// Compact header status + inline filter + quiet `İstatistikler` + `Eşitle` action when logged into Stremio Cloud.
 fn render_authenticated_account_bar(
     app: &AetherApp,
     stremio_count: usize,
+    show_stats_btn: bool,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
@@ -1169,6 +1234,13 @@ fn render_authenticated_account_bar(
                     t,
                     cx,
                 ))
+                .when(show_stats_btn, |row| {
+                    row.child(render_library_stats_trigger(
+                        app.open_dropdown == OpenDropdown::LibraryStatsModal,
+                        t,
+                        cx,
+                    ))
+                })
                 .child(
                     div()
                         .id("lib-stremio-refresh-btn")
@@ -1464,4 +1536,486 @@ pub fn render_stremio_email_modal(
             )
             .into_any_element(),
     )
+}
+
+/// Formats an optional average rating (1..=10) into calm Turkish notation (`"8,4 / 10"` or `"—"`).
+fn format_avg_rating_tr(avg: Option<f32>) -> String {
+    match avg {
+        Some(v) if v.is_finite() => format!("{:.1} / 10", v).replace('.', ","),
+        _ => "\u{2014}".to_string(),
+    }
+}
+
+/// Renders one flat Apple Health KPI tile inside the Library Watch Stats modal.
+fn render_stats_kpi_tile(
+    label: &'static str,
+    primary: String,
+    secondary: String,
+    t: &ThemeTokens,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(t.s(13.0))
+        .rounded(px(12.0))
+        .bg(rgba(0xffffff06))
+        .border_1()
+        .border_color(t.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(t.s(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_muted)
+                .truncate()
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(t.s(17.5))
+                .line_height(t.s(21.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_primary)
+                .truncate()
+                .child(primary),
+        )
+        .child(
+            div()
+                .text_size(t.s(11.0))
+                .text_color(t.text_muted)
+                .truncate()
+                .child(secondary),
+        )
+        .into_any_element()
+}
+
+/// Minimalist Apple Health x Letterboxd Sinefil Watch Stats centered frosted modal
+/// (`OpenDropdown::LibraryStatsModal`, `w(t.s(580.0))`).
+fn render_library_stats_modal(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let stats = app.library_watch_stats();
+    let hover_surface = t.bg_surface_hover;
+
+    let watch_time_sub = if stats.watch_time_secondary_tr.is_empty() {
+        "Yerel kayıt".to_string()
+    } else {
+        stats.watch_time_secondary_tr.clone()
+    };
+    let library_sub = format!("{} Film · {} Dizi", stats.movies_count, stats.series_count);
+    let rating_primary = format_avg_rating_tr(stats.avg_rating);
+    let rating_sub = format!("{} puanlama", stats.rated_count);
+    let completed_sub = format!("{} Favori", stats.favorites_count);
+
+    let status_segments: [(WatchStatus, &'static str, usize); 4] = [
+        (WatchStatus::Completed, "İzledim", stats.completed_count),
+        (WatchStatus::Watching, "İzliyorum", stats.watching_count),
+        (WatchStatus::Planned, "İzleyeceğim", stats.planned_count),
+        (WatchStatus::Dropped, "Bıraktım", stats.dropped_count),
+    ];
+    let status_total: usize = status_segments.iter().map(|(_, _, c)| *c).sum();
+
+    let max_genre_count = stats
+        .top_genres
+        .iter()
+        .map(|g| g.count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let show_histogram = stats.rated_count >= 5;
+    let max_hist_bucket = stats.rating_histogram.iter().copied().max().unwrap_or(1).max(1);
+
+    div()
+        .id("lib-stats-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(t.bg_scrim)
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(t.s(20.0))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_dropdown(cx);
+        }))
+        .child(
+            div()
+                .id("lib-stats-modal-card")
+                .w(t.s(580.0))
+                .max_w(gpui::relative(0.94))
+                .max_h(gpui::relative(0.92))
+                .rounded(px(16.0))
+                .bg(t.bg_popover)
+                .border_1()
+                .border_color(t.border_strong)
+                .shadow(t.modal_shadow())
+                .p(t.s(24.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(t.s(18.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                // Modal Header
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(t.s(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(17.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child("İzleme İstatistikleri"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.s(12.0))
+                                        .text_color(t.text_secondary)
+                                        .child("Kütüphanendeki yerel izleme özeti"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("lib-stats-modal-close")
+                                .w(t.s(28.0))
+                                .h(t.s(28.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_surface))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_dropdown(cx);
+                                }))
+                                .child(icon_close(t.s(11.5), t.text_muted)),
+                        ),
+                )
+                // 1. 4 Flat Apple Health KPI Tiles (equal 4-column row)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .gap(t.s(10.0))
+                        .child(render_stats_kpi_tile(
+                            "Toplam İzleme",
+                            stats.watch_time_primary_tr.clone(),
+                            watch_time_sub,
+                            t,
+                        ))
+                        .child(render_stats_kpi_tile(
+                            "Kütüphane",
+                            stats.total_items.to_string(),
+                            library_sub,
+                            t,
+                        ))
+                        .child(render_stats_kpi_tile(
+                            "Ortalama Puanın",
+                            rating_primary,
+                            rating_sub,
+                            t,
+                        ))
+                        .child(render_stats_kpi_tile(
+                            "Tamamlanan",
+                            stats.completed_count.to_string(),
+                            completed_sub,
+                            t,
+                        )),
+                )
+                // 2. Status Distribution Strip (4px segmented bar + clean inline legend)
+                .child(
+                    div()
+                        .pt(t.s(14.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(t.s(9.0))
+                        .child(
+                            div()
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child("DURUM DAĞILIMI"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(rgba(0xffffff10))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .when(status_total > 0, |bar| {
+                                    bar.children(status_segments.iter().filter_map(
+                                        |&(st, _, count)| {
+                                            if count == 0 {
+                                                return None;
+                                            }
+                                            let ratio = (count as f32) / (status_total as f32);
+                                            Some(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(ratio))
+                                                    .bg(t.watch_status_color(st)),
+                                            )
+                                        },
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(t.s(14.0))
+                                .children(status_segments.iter().map(|&(st, label, count)| {
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(t.watch_status_color(st)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .text_color(t.text_secondary)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.s(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_muted)
+                                                .child(count.to_string()),
+                                        )
+                                })),
+                        ),
+                )
+                // 3. Top 6 Genres (crisp 3px horizontal bars — zero pie-chart slop)
+                .when(!stats.top_genres.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .pt(t.s(14.0))
+                            .border_t_1()
+                            .border_color(t.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(t.s(10.0))
+                            .child(
+                                div()
+                                    .text_size(t.s(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("ÖNE ÇIKAN TÜRLER"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(t.s(9.0))
+                                    .children(stats.top_genres.iter().take(6).enumerate().map(
+                                        |(idx, genre)| {
+                                            let bar_ratio = ((genre.count as f32)
+                                                / (max_genre_count as f32))
+                                                .clamp(0.04, 1.0);
+                                            let pct = (genre.ratio * 100.0).round() as u32;
+                                            let fill_color = if idx == 0 {
+                                                t.accent
+                                            } else {
+                                                rgba(0xf5f5f7cc)
+                                            };
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_baseline()
+                                                        .justify_between()
+                                                        .gap(t.s(10.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(t.s(12.0))
+                                                                .font_weight(if idx == 0 {
+                                                                    FontWeight::MEDIUM
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if idx == 0 {
+                                                                    t.text_primary
+                                                                } else {
+                                                                    t.text_secondary
+                                                                })
+                                                                .truncate()
+                                                                .child(genre.genre_tr.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(t.s(11.5))
+                                                                .text_color(t.text_muted)
+                                                                .child(format!(
+                                                                    "{} · %{pct}",
+                                                                    genre.count
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0xffffff10))
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(bar_ratio))
+                                                                .rounded_full()
+                                                                .bg(fill_color),
+                                                        ),
+                                                )
+                                        },
+                                    )),
+                            ),
+                    )
+                })
+                // 4. Conditional 10-Bar Letterboxd Monochrome Rating Histogram (rated_count >= 5)
+                .when(show_histogram, |card| {
+                    card.child(
+                        div()
+                            .pt(t.s(14.0))
+                            .border_t_1()
+                            .border_color(t.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(t.s(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(t.s(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child("PUAN DAĞILIMI"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.0))
+                                            .text_color(t.text_muted)
+                                            .child(format!("{} puanlama", stats.rated_count)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_end()
+                                    .gap(t.s(6.0))
+                                    .children(stats.rating_histogram.iter().enumerate().map(
+                                        |(idx, &count)| {
+                                            let bar_h = if count == 0 {
+                                                px(2.0)
+                                            } else {
+                                                let ratio =
+                                                    (count as f32) / (max_hist_bucket as f32);
+                                                t.s((ratio * 32.0).max(4.0))
+                                            };
+                                            let bar_bg = if count == 0 {
+                                                rgba(0xffffff10)
+                                            } else if count == max_hist_bucket {
+                                                t.text_primary
+                                            } else {
+                                                rgba(0xf5f5f77a)
+                                            };
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(t.s(32.0))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .justify_end()
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(bar_h)
+                                                                .rounded_t(px(3.0))
+                                                                .bg(bar_bg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(10.0))
+                                                        .text_color(if count > 0 {
+                                                            t.text_secondary
+                                                        } else {
+                                                            t.text_muted
+                                                        })
+                                                        .child((idx + 1).to_string()),
+                                                )
+                                        },
+                                    )),
+                            ),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_avg_rating_tr;
+
+    #[test]
+    fn average_rating_formats_turkish_decimal_and_dash_fallback() {
+        assert_eq!(format_avg_rating_tr(Some(8.4)), "8,4 / 10");
+        assert_eq!(format_avg_rating_tr(Some(10.0)), "10,0 / 10");
+        assert_eq!(format_avg_rating_tr(None), "\u{2014}");
+        assert_eq!(format_avg_rating_tr(Some(f32::NAN)), "\u{2014}");
+    }
 }

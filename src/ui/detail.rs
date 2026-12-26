@@ -483,37 +483,28 @@ fn render_detail_hero(
                 .then(|| "En iyi kaynaklar taranıyor...".to_string())
         });
 
-    // Clean decoded credits lines
-    let cast_line = {
-        let names: Vec<String> = meta
-            .cast
-            .iter()
-            .take(6)
-            .map(|m| decode_html_entities(m.name.trim()))
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!names.is_empty()).then(|| names.join(", "))
-    };
-    let director_line = {
-        let names: Vec<String> = meta
-            .director
-            .iter()
-            .take(3)
-            .map(|d| decode_html_entities(d.trim()))
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!names.is_empty()).then(|| names.join(", "))
-    };
-    let writer_line = {
-        let names: Vec<String> = meta
-            .writer
-            .iter()
-            .take(3)
-            .map(|w| decode_html_entities(w.trim()))
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!names.is_empty()).then(|| names.join(", "))
-    };
+    // Clean decoded credits lists (clickable -> Person Filmography Sheet)
+    let cast_names: Vec<String> = meta
+        .cast
+        .iter()
+        .take(6)
+        .map(|m| decode_html_entities(m.name.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let director_names: Vec<String> = meta
+        .director
+        .iter()
+        .take(3)
+        .map(|d| decode_html_entities(d.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let writer_names: Vec<String> = meta
+        .writer
+        .iter()
+        .take(3)
+        .map(|w| decode_html_entities(w.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let watch_menu_open = app.open_dropdown == OpenDropdown::DetailWatchMenu;
     let meta_for_trailer = meta.clone();
@@ -850,11 +841,11 @@ fn render_detail_hero(
                                     .child(caption),
                             )
                         })
-                        // 6. Clean Decoded Credits Line(s)
+                        // 6. Clean Decoded Clickable Credits Line(s)
                         .when(
-                            cast_line.is_some()
-                                || director_line.is_some()
-                                || writer_line.is_some(),
+                            !cast_names.is_empty()
+                                || !director_names.is_empty()
+                                || !writer_names.is_empty(),
                             |el| {
                                 el.child(
                                     div()
@@ -864,22 +855,32 @@ fn render_detail_hero(
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.0))
-                                        .when_some(cast_line, |cred, names| {
+                                        .when(!cast_names.is_empty(), |cred| {
                                             cred.child(render_credit_inline(
+                                                "cast",
                                                 "Oyuncular:",
-                                                names,
+                                                cast_names,
                                                 t,
+                                                cx,
                                             ))
                                         })
-                                        .when_some(director_line, |cred, names| {
+                                        .when(!director_names.is_empty(), |cred| {
                                             cred.child(render_credit_inline(
+                                                "director",
                                                 "Yönetmen:",
-                                                names,
+                                                director_names,
                                                 t,
+                                                cx,
                                             ))
                                         })
-                                        .when_some(writer_line, |cred, names| {
-                                            cred.child(render_credit_inline("Yazar:", names, t))
+                                        .when(!writer_names.is_empty(), |cred| {
+                                            cred.child(render_credit_inline(
+                                                "writer",
+                                                "Yazar:",
+                                                writer_names,
+                                                t,
+                                                cx,
+                                            ))
                                         }),
                                 )
                             },
@@ -889,12 +890,21 @@ fn render_detail_hero(
         .into_any_element()
 }
 
-fn render_credit_inline(label: &'static str, names: String, t: &ThemeTokens) -> AnyElement {
+fn render_credit_inline(
+    id_prefix: &'static str,
+    label: &'static str,
+    names: Vec<String>,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let text_primary = t.text_primary;
+    let total = names.len();
+
     div()
         .w_full()
         .flex()
         .flex_row()
-        .items_baseline()
+        .items_start()
         .gap(t.s(6.0))
         .text_size(t.s(12.0))
         .line_height(t.s(18.0))
@@ -909,9 +919,32 @@ fn render_credit_inline(label: &'static str, names: String, t: &ThemeTokens) -> 
             div()
                 .flex_1()
                 .min_w_0()
-                .text_color(t.text_secondary)
-                .truncate()
-                .child(names),
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_baseline()
+                .children(names.into_iter().enumerate().map(|(idx, person_name)| {
+                    let click_name = person_name.clone();
+                    let is_last = idx + 1 == total;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("detail-credit-{id_prefix}-{idx}")))
+                                .text_color(t.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(text_primary).underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_person_drawer(click_name.clone(), cx);
+                                }))
+                                .child(person_name),
+                        )
+                        .when(!is_last, |row| {
+                            row.child(div().text_color(t.text_muted).child(", "))
+                        })
+                })),
         )
         .into_any_element()
 }

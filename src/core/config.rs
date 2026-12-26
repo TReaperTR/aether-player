@@ -642,6 +642,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub has_debrid: bool,
     #[serde(default)]
+    pub night_mode_audio: bool,
+    #[serde(default)]
     pub ai_sub: AiSubtitleConfig,
 }
 
@@ -674,6 +676,7 @@ impl Default for AppConfig {
             hover_delay_mode: HoverDelayMode::Balanced1200ms,
             start_maximized: true,
             has_debrid: false,
+            night_mode_audio: false,
             ai_sub: AiSubtitleConfig::default(),
         }
     }
@@ -832,6 +835,7 @@ mod tests {
             hover_delay_mode: HoverDelayMode::ManualOnly,
             start_maximized: false,
             has_debrid: true,
+            night_mode_audio: true,
             ..Default::default()
         };
         cfg.save_to(&path).expect("save config");
@@ -847,6 +851,7 @@ mod tests {
         assert_eq!(loaded.hover_delay_mode, HoverDelayMode::ManualOnly);
         assert!(!loaded.start_maximized);
         assert!(loaded.has_debrid);
+        assert!(loaded.night_mode_audio);
         assert!((loaded.sub_scale - 2.0).abs() < f64::EPSILON);
         assert_eq!(loaded.sub_pos, 70);
         assert_eq!(loaded.streaming_server_url, "http://127.0.0.1:11470");
@@ -875,6 +880,8 @@ mod tests {
         );
         assert!(!parsed.has_debrid);
         assert!(!AppConfig::default().has_debrid);
+        assert!(!parsed.night_mode_audio);
+        assert!(!AppConfig::default().night_mode_audio);
         assert!(parsed.recent_searches.is_empty());
         assert!(parsed.last_stremio_sync.is_none());
         assert_eq!(parsed.scale, UiScale::Standard);

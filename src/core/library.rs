@@ -7,9 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::api::stremio::{
-    format_stremio_episode_tag, metahub_background_url, metahub_poster_url,
-    parse_stremio_video_id, CloudLibraryItem, CloudLibraryPutItem, CloudLibraryPutState,
-    EnrichedMetaPatch, MetaSummary,
+    format_stremio_episode_tag, metahub_background_url, metahub_poster_url, parse_runtime_minutes,
+    parse_stremio_video_id, CatalogCache, CloudLibraryItem, CloudLibraryPutItem,
+    CloudLibraryPutState, EnrichedMetaPatch, MetaDetail, MetaSummary,
 };
 use crate::core::config::{app_data_dir, AppConfig};
 
@@ -192,6 +192,10 @@ pub struct LibraryEntry {
     pub background: Option<String>,
     pub year: Option<String>,
     pub imdb_rating: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub runtime_min: Option<u32>,
     pub status: Option<WatchStatus>,
     #[serde(default)]
     pub favorite: bool,
@@ -467,6 +471,73 @@ fn format_episode_tag(season: Option<u32>, episode: Option<u32>) -> Option<Strin
     }
 }
 
+fn clean_genres(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for g in raw {
+        let trimmed = g.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn apply_missing_metadata(
+    entry: &mut LibraryEntry,
+    genres: &[String],
+    runtime_min: Option<u32>,
+    year: Option<&str>,
+    imdb_rating: Option<&str>,
+    poster: Option<&str>,
+    background: Option<&str>,
+) -> bool {
+    let mut touched = false;
+    if entry.genres.is_empty() && !genres.is_empty() {
+        let cleaned = clean_genres(genres);
+        if !cleaned.is_empty() {
+            entry.genres = cleaned;
+            touched = true;
+        }
+    }
+    if entry.runtime_min.is_none() {
+        if let Some(mins) = runtime_min.filter(|&m| m > 0) {
+            entry.runtime_min = Some(mins);
+            touched = true;
+        }
+    }
+    if entry.year.is_none() {
+        if let Some(y) = year.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.year = Some(y.to_string());
+            touched = true;
+        }
+    }
+    if entry.imdb_rating.is_none() {
+        if let Some(r) = imdb_rating.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.imdb_rating = Some(r.to_string());
+            touched = true;
+        }
+    }
+    if entry.poster.is_none() {
+        if let Some(p) = poster.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.poster = Some(p.to_string());
+            touched = true;
+        }
+    }
+    if entry.background.is_none() {
+        if let Some(bg) = background.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.background = Some(bg.to_string());
+            touched = true;
+        }
+    }
+    touched
+}
+
 // ============================================================================
 // PERSISTENT LIBRARY STORE
 // ============================================================================
@@ -567,6 +638,8 @@ impl LibraryStore {
             background: background.clone().or_else(|| metahub_background_url(&id)),
             year: year.clone(),
             imdb_rating: imdb_rating.clone(),
+            genres: Vec::new(),
+            runtime_min: None,
             status: None,
             favorite: false,
             rating: None,
@@ -722,7 +795,7 @@ impl LibraryStore {
         meta: &MetaSummary,
         status: Option<WatchStatus>,
     ) -> Option<LibraryEntry> {
-        self.set_status(
+        let updated = self.set_status(
             &meta.id,
             &meta.media_type,
             &meta.name,
@@ -731,6 +804,60 @@ impl LibraryStore {
             meta.release_info.clone(),
             meta.imdb_rating.clone(),
             status,
+        )?;
+        let id = normalize_media_id(&meta.id);
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let runtime_min = parse_runtime_minutes(meta.runtime.as_deref());
+            apply_missing_metadata(
+                entry,
+                &meta.genres,
+                runtime_min,
+                meta.release_info.as_deref(),
+                meta.imdb_rating.as_deref(),
+                meta.poster.as_deref(),
+                meta.background.as_deref(),
+            );
+            return Some(entry.clone());
+        }
+        Some(updated)
+    }
+
+    /// Upserts missing genre/runtime/media metadata onto an existing library entry from a `MetaSummary`
+    /// without altering watch status, ratings, collections, or timestamps.
+    pub fn upsert_metadata_from_summary(&mut self, meta: &MetaSummary) -> bool {
+        let id = normalize_media_id(&meta.id);
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        let runtime_min = parse_runtime_minutes(meta.runtime.as_deref());
+        apply_missing_metadata(
+            entry,
+            &meta.genres,
+            runtime_min,
+            meta.release_info.as_deref(),
+            meta.imdb_rating.as_deref(),
+            meta.poster.as_deref(),
+            meta.background.as_deref(),
+        )
+    }
+
+    /// Upserts missing genre/runtime/media metadata onto an existing library entry from a `MetaDetail`
+    /// without altering watch status, ratings, collections, or timestamps.
+    pub fn upsert_metadata_from_detail(&mut self, detail: &MetaDetail) -> bool {
+        let id = normalize_media_id(&detail.id);
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        let runtime_min = parse_runtime_minutes(detail.runtime.as_deref());
+        let year = detail.year.as_deref().or(detail.release_info.as_deref());
+        apply_missing_metadata(
+            entry,
+            &detail.genres,
+            runtime_min,
+            year,
+            detail.imdb_rating.as_deref(),
+            detail.poster.as_deref(),
+            detail.background.as_deref(),
         )
     }
 
@@ -1138,14 +1265,17 @@ impl LibraryStore {
         matches
     }
 
-    /// Returns up to `limit` library entries missing `year`, `imdb_rating`, or `background` so
-    /// `StremioClient::enrich_missing_library_meta` can hydrate them lazily in the background.
+    /// Returns up to `limit` library entries missing `year`, `imdb_rating`, `background`, or `genres`
+    /// so `StremioClient::enrich_missing_library_meta` can hydrate them lazily in the background.
     pub fn entries_needing_enrichment(&self, limit: usize) -> Vec<(String, String)> {
         let mut candidates: Vec<&LibraryEntry> = self
             .entries
             .values()
             .filter(|e| {
-                e.year.is_none() || e.imdb_rating.is_none() || e.background.is_none()
+                e.year.is_none()
+                    || e.imdb_rating.is_none()
+                    || e.background.is_none()
+                    || e.genres.is_empty()
             })
             .collect();
         candidates.sort_by(|a, b| {
@@ -1161,6 +1291,133 @@ impl LibraryStore {
             .collect()
     }
 
+    /// Instant `0ms` startup backfill of `genres`, `runtime_min`, and missing visual/year metadata
+    /// from already-cached `CatalogCache` (`details` + `home_bundle`) so the Local Taste Engine
+    /// and Sinefil Watch Stats work immediately on first launch without waiting for network I/O.
+    pub fn backfill_metadata_from_catalog_cache(&mut self, cache: &CatalogCache) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut touched_ids: HashSet<String> = HashSet::new();
+
+        for detail in cache.details.values() {
+            let id = normalize_media_id(&detail.id);
+            if let Some(entry) = self.entries.get_mut(&id) {
+                let runtime_min = parse_runtime_minutes(detail.runtime.as_deref());
+                let year = detail.year.as_deref().or(detail.release_info.as_deref());
+                if apply_missing_metadata(
+                    entry,
+                    &detail.genres,
+                    runtime_min,
+                    year,
+                    detail.imdb_rating.as_deref(),
+                    detail.poster.as_deref(),
+                    detail.background.as_deref(),
+                ) {
+                    touched_ids.insert(id);
+                }
+            }
+        }
+
+        if let Some(ref bundle) = cache.home_bundle {
+            let detail_iter = bundle.hero.iter().chain(bundle.hero_slides.iter());
+            for detail in detail_iter {
+                let id = normalize_media_id(&detail.id);
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    let runtime_min = parse_runtime_minutes(detail.runtime.as_deref());
+                    let year = detail.year.as_deref().or(detail.release_info.as_deref());
+                    if apply_missing_metadata(
+                        entry,
+                        &detail.genres,
+                        runtime_min,
+                        year,
+                        detail.imdb_rating.as_deref(),
+                        detail.poster.as_deref(),
+                        detail.background.as_deref(),
+                    ) {
+                        touched_ids.insert(id);
+                    }
+                }
+            }
+
+            let summary_slices: [&[MetaSummary]; 10] = [
+                &bundle.trending_movies,
+                &bundle.popular_series,
+                &bundle.top_rated_movies,
+                &bundle.top_rated_series,
+                &bundle.new_releases_movies,
+                &bundle.new_releases_series,
+                &bundle.scifi_thriller,
+                &bundle.action_adventure,
+                &bundle.crime_drama,
+                &bundle.animation_picks,
+            ];
+            for slice in summary_slices {
+                for meta in slice {
+                    let id = normalize_media_id(&meta.id);
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        let runtime_min = parse_runtime_minutes(meta.runtime.as_deref());
+                        if apply_missing_metadata(
+                            entry,
+                            &meta.genres,
+                            runtime_min,
+                            meta.release_info.as_deref(),
+                            meta.imdb_rating.as_deref(),
+                            meta.poster.as_deref(),
+                            meta.background.as_deref(),
+                        ) {
+                            touched_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        touched_ids.len()
+    }
+
+    /// Returns up to `limit` active tracked `series` entries for the Live Release Calendar,
+    /// excluding `WatchStatus::Dropped` and `stremio_no_notif == true`, prioritizing
+    /// `Watching` > `Planned` > `in_stremio_library` by `effective_last_watched()` descending.
+    pub fn active_calendar_series(&self, limit: usize) -> Vec<LibraryEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let tier = |e: &LibraryEntry| -> u8 {
+            if e.status == Some(WatchStatus::Watching) {
+                3
+            } else if e.status == Some(WatchStatus::Planned) {
+                2
+            } else if e.in_stremio_library {
+                1
+            } else {
+                0
+            }
+        };
+
+        let mut series: Vec<LibraryEntry> = self
+            .entries
+            .values()
+            .filter(|e| {
+                e.media_type.eq_ignore_ascii_case("series")
+                    && e.status != Some(WatchStatus::Dropped)
+                    && !e.stremio_no_notif
+            })
+            .cloned()
+            .collect();
+
+        series.sort_by(|a, b| {
+            tier(b)
+                .cmp(&tier(a))
+                .then_with(|| b.in_stremio_library.cmp(&a.in_stremio_library))
+                .then_with(|| b.effective_last_watched().cmp(&a.effective_last_watched()))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        series.truncate(limit);
+        series
+    }
+
     /// Applies Cinemeta enrichment patches cleanly without altering watch status, ratings, or timestamps.
     pub fn apply_enrichment_patches(&mut self, patches: &[EnrichedMetaPatch]) -> usize {
         let mut updated = 0usize;
@@ -1169,31 +1426,15 @@ impl LibraryStore {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
-            let mut touched = false;
-            if entry.year.is_none() {
-                if let Some(ref y) = patch.year {
-                    entry.year = Some(y.clone());
-                    touched = true;
-                }
-            }
-            if entry.imdb_rating.is_none() {
-                if let Some(ref r) = patch.imdb_rating {
-                    entry.imdb_rating = Some(r.clone());
-                    touched = true;
-                }
-            }
-            if entry.background.is_none() {
-                if let Some(ref bg) = patch.background {
-                    entry.background = Some(bg.clone());
-                    touched = true;
-                }
-            }
-            if entry.poster.is_none() {
-                if let Some(ref p) = patch.poster {
-                    entry.poster = Some(p.clone());
-                    touched = true;
-                }
-            }
+            let mut touched = apply_missing_metadata(
+                entry,
+                &patch.genres,
+                patch.runtime_min,
+                patch.year.as_deref(),
+                patch.imdb_rating.as_deref(),
+                patch.poster.as_deref(),
+                patch.background.as_deref(),
+            );
             if entry.title.trim().is_empty() || entry.title == entry.id {
                 if let Some(ref t) = patch.title {
                     entry.title = t.clone();
@@ -1393,6 +1634,8 @@ impl LibraryStore {
                     background,
                     year: item.year.clone(),
                     imdb_rating: None,
+                    genres: Vec::new(),
+                    runtime_min: None,
                     status: Some(cloud_status),
                     favorite: false,
                     rating: None,
@@ -1811,7 +2054,7 @@ mod tests {
             Some("tt16358384:4:7:1:eJwLAA==")
         );
 
-        // Enrichment helper identifies entries missing year/imdb and applies patches cleanly
+        // Enrichment helper identifies entries missing year/imdb/genres and applies patches cleanly
         let need = store.entries_needing_enrichment(10);
         assert!(need.iter().any(|(id, _)| id == "tt16358384"));
         let patched = store.apply_enrichment_patches(&[EnrichedMetaPatch {
@@ -1822,9 +2065,14 @@ mod tests {
             background: None,
             year: Some("2022–".into()),
             imdb_rating: Some("8.0".into()),
+            genres: vec!["Crime".into(), "Drama".into()],
+            runtime_min: Some(42),
         }]);
         assert_eq!(patched, 1);
-        assert_eq!(store.get("tt16358384").unwrap().imdb_rating.as_deref(), Some("8.0"));
+        let tulsa_after = store.get("tt16358384").unwrap();
+        assert_eq!(tulsa_after.imdb_rating.as_deref(), Some("8.0"));
+        assert_eq!(tulsa_after.genres, vec!["Crime", "Drama"]);
+        assert_eq!(tulsa_after.runtime_min, Some(42));
 
         // Local search & completed_id_set
         assert_eq!(store.search_local("breaking", 5).len(), 1);
@@ -1865,6 +2113,225 @@ mod tests {
         assert!(!entry.synced_from_stremio);
         assert_eq!(entry.times_watched, 0);
         assert!(entry.last_watched_at.is_none());
+        assert!(entry.genres.is_empty());
+        assert!(entry.runtime_min.is_none());
+    }
+
+    #[test]
+    fn backfill_metadata_from_catalog_cache_and_summary_populate_genres_runtime() {
+        use crate::api::stremio::HomeCatalogBundle;
+
+        let mut store = LibraryStore::default();
+        store.set_status(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            Some("2024".into()),
+            Some("8.5".into()),
+            Some(WatchStatus::Completed),
+        );
+        store.set_status(
+            "tt11280740",
+            "series",
+            "Severance",
+            None,
+            None,
+            Some("2022".into()),
+            Some("8.7".into()),
+            Some(WatchStatus::Watching),
+        );
+        // Entry with year/imdb/background already present but missing genres should still need enrichment
+        let need_before = store.entries_needing_enrichment(10);
+        assert!(need_before.iter().any(|(id, _)| id == "tt15239678"));
+        assert!(need_before.iter().any(|(id, _)| id == "tt11280740"));
+
+        let dune_detail = MetaDetail {
+            id: "tt15239678".into(),
+            media_type: "movie".into(),
+            name: "Dune: Part Two".into(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2024".into()),
+            year: Some("2024".into()),
+            runtime: Some("2h 46m".into()),
+            imdb_rating: Some("8.5".into()),
+            genres: vec!["Sci-Fi".into(), "Adventure".into(), "Sci-Fi".into()],
+            director: Vec::new(),
+            writer: Vec::new(),
+            cast: Vec::new(),
+            episodes: Vec::new(),
+            seasons: Vec::new(),
+            trailer_yt_id: None,
+            trailers: Vec::new(),
+        };
+        let severance_summary = MetaSummary {
+            id: "tt11280740".into(),
+            media_type: "series".into(),
+            name: "Severance".into(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2022".into()),
+            imdb_rating: Some("8.7".into()),
+            genres: vec!["Sci-Fi".into(), "Thriller".into(), "Drama".into()],
+            runtime: Some("52 min".into()),
+        };
+
+        let mut cache = CatalogCache::default();
+        cache.put_detail(dune_detail);
+        cache.home_bundle = Some(HomeCatalogBundle {
+            popular_series: vec![severance_summary.clone()],
+            ..Default::default()
+        });
+
+        let updated = store.backfill_metadata_from_catalog_cache(&cache);
+        assert_eq!(updated, 2);
+
+        let dune = store.get("tt15239678").unwrap();
+        assert_eq!(dune.genres, vec!["Sci-Fi", "Adventure"]);
+        assert_eq!(dune.runtime_min, Some(166));
+
+        let sev = store.get("tt11280740").unwrap();
+        assert_eq!(sev.genres, vec!["Sci-Fi", "Thriller", "Drama"]);
+        assert_eq!(sev.runtime_min, Some(52));
+
+        // Second backfill is a clean no-op
+        assert_eq!(store.backfill_metadata_from_catalog_cache(&cache), 0);
+        // Neither entry needs enrichment anymore once genres are populated
+        assert!(store.entries_needing_enrichment(10).is_empty());
+
+        // set_status_from_summary populates genres + runtime directly on insert
+        let blade = MetaSummary {
+            id: "tt1856101".into(),
+            media_type: "movie".into(),
+            name: "Blade Runner 2049".into(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2017".into()),
+            imdb_rating: Some("8.0".into()),
+            genres: vec!["Sci-Fi".into(), "Drama".into()],
+            runtime: Some("164 min".into()),
+        };
+        let inserted = store
+            .set_status_from_summary(&blade, Some(WatchStatus::Completed))
+            .unwrap();
+        assert_eq!(inserted.genres, vec!["Sci-Fi", "Drama"]);
+        assert_eq!(inserted.runtime_min, Some(164));
+    }
+
+    #[test]
+    fn active_calendar_series_filters_and_prioritizes_correctly() {
+        use crate::api::stremio::parse_rfc3339_utc;
+
+        let t1 = parse_rfc3339_utc("2026-01-10T10:00:00Z").unwrap();
+        let t2 = parse_rfc3339_utc("2026-02-01T10:00:00Z").unwrap();
+        let t3 = parse_rfc3339_utc("2026-02-20T10:00:00Z").unwrap();
+
+        let mut store = LibraryStore::default();
+        // Movie should be excluded
+        store.set_status(
+            "tt15239678",
+            "movie",
+            "Dune: Part Two",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Watching),
+        );
+        // Dropped series should be excluded
+        store.set_status(
+            "tt0000001",
+            "series",
+            "Dropped Show",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Dropped),
+        );
+        // Watching series with no_notif should be excluded
+        store.set_status(
+            "tt0000002",
+            "series",
+            "Muted Show",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Watching),
+        );
+        store.entries.get_mut("tt0000002").unwrap().stremio_no_notif = true;
+
+        // Watching older vs Watching newer
+        store.set_status(
+            "tt0000003",
+            "series",
+            "Watching Older",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Watching),
+        );
+        store.entries.get_mut("tt0000003").unwrap().last_watched_at = Some(t1);
+
+        store.set_status(
+            "tt0000004",
+            "series",
+            "Watching Newer",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Watching),
+        );
+        store.entries.get_mut("tt0000004").unwrap().last_watched_at = Some(t3);
+
+        // Planned (even with recent timestamp, ranks below Watching)
+        store.set_status(
+            "tt0000005",
+            "series",
+            "Planned Show",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Planned),
+        );
+        store.entries.get_mut("tt0000005").unwrap().last_watched_at = Some(t3);
+
+        // Completed in Stremio library (ranks below Planned)
+        store.set_status(
+            "tt0000006",
+            "series",
+            "Completed Stremio Show",
+            None,
+            None,
+            None,
+            None,
+            Some(WatchStatus::Completed),
+        );
+        store.entries.get_mut("tt0000006").unwrap().last_watched_at = Some(t2);
+
+        let all = store.active_calendar_series(30);
+        let ids: Vec<&str> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["tt0000004", "tt0000003", "tt0000005", "tt0000006"]
+        );
+
+        let capped = store.active_calendar_series(2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].id, "tt0000004");
+        assert_eq!(capped[1].id, "tt0000003");
     }
 
     #[test]

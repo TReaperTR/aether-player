@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-and-test:
+    name: Windows Build & Offline Test Suite
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets with warnings denied (MSVC + fxc.exe + /MANIFEST:NO)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --all-targets
+
+      - name: Run offline unit tests
+        run: |
+          cargo test --bin aether-gpui -- `
+            --skip discovers_libmpv_dll_on_this_machine `
+            --skip binds_all_symbols_and_runs_mpv_lifecycle `
+            --skip headless_controller_applies_controls_presets_and_shaders `
+            --skip gpu_direct_surface_compiles_all_bundled_shaders_with_zero_errors_high_fps_and_visible_transform `
+            --skip controller_supports_shutdown_and_clean_respawn `
+            --skip failover_advances_and_exhausts_on_invalid_local_candidates `
+            --skip stream_tuning_options_apply_cleanly_on_headless_session `
+            --skip progressive_add_or_reload_subtitle_creates_zero_duplicates `
+            --skip night_mode_drc_and_audio_delay_apply_idempotently_and_reset_on_stream_change `
+            --skip live_gpu_capture_screenshot_supports_video_subtitles_and_turkish_paths `
+            --skip preview_trailer_decodes_opaque_848x480_bgra_frames_and_letterbox_with_zero_os_window `
+            --skip rapid_ab_switch_stop_eviction_and_60fps_throttle_work_cleanly `
+            --skip preview_trailer_runs_concurrently_with_primary_mpv_controller_without_interference `
+            --skip rapid_burst_hover_sweep_and_drop_cleanup `
+            --skip preview_trailer_skips_initial_black_frames_until_visible_scene_or_1800ms_cap `
+            --skip embedded_libmpv_renders_live_bgra_frames_with_exact_colors_and_zero_external_window `
+            --skip mpv_lib_binds_all_six_render_context_exports `
+            --skip test_pattern_cadence_seek_arc_release_and_zero_os_mpv_window `
+            --skip always_on_top_keeps_behind_hud_video_host_in_sync_and_restores_cleanly
+
+      - name: Run offline integration & hygiene invariant tests
+        run: |
+          cargo test --test qa_integration -- --exact `
+            ui_and_app_contain_zero_unicode_emojis `
+            all_five_themes_and_required_ui_modules_exist `
+            backup_module_never_leaks_auth_credentials `
+            stremio_datastore_get_library_parity_and_datastore_put_serialization `
+            addon_manifest_catalogs_and_multi_filter_discovery_with_random_pick `
+            smooth_scroll_state_damped_convergence_clamping_and_rail_drag `
+            no_debrid_mode_config_detection_ranking_and_addon_skip_integration `
+            username_privacy_display_username_and_static_ui_email_audit `
+            balanced_hover_maximized_config_and_ai_sub_backup_redaction `
+            ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline `
+            brand_assets_valid_png_ico_seven_frames_and_transparent_corners `
+            performance_invariants_lru_cache_pooled_http_zero_wakeup_mpv_tuning_and_disk_prune `
+            flagship_settings_tabs_palette_binge_player_and_static_hygiene_audit `
+            html_entity_decoder_and_metahub_logo_url_preserve_urls `
+            detail_redesign_apple_tv_infuse_invariants `
+            cinema_player_anti_ai_slop_redesign_invariants `
+            v020_calendar_taste_watch_stats_and_person_invariants `
+            v020_updater_semver_and_playback_dsp_invariants `
+            v020_ui_surfaces_and_zero_pii_hygiene_audit

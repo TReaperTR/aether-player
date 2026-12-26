@@ -557,6 +557,12 @@ fn global_translate_cache() -> &'static RwLock<TranslateCacheStore> {
     CACHE.get_or_init(|| RwLock::new(TranslateCacheStore::load_from(&translate_cache_path())))
 }
 
+/// Pre-warms the persistent `tr_cache.json` `OnceLock` store so app startup can load it on a
+/// background thread before GPUI initializes Frame 1.
+pub fn warm_cache() {
+    let _ = global_translate_cache();
+}
+
 static TR_CACHE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 static TR_CACHE_WRITER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -740,7 +746,7 @@ fn fallback_pooled_client() -> &'static reqwest::Client {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(TRANSLATE_TIMEOUT_SECS))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })

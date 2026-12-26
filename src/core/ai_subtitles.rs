@@ -39,7 +39,7 @@ use crate::core::subtitles::{
 pub const FAST_START_BATCH_SIZE: usize = 15;
 const MAX_SUBTITLE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 30;
-const AI_SUBTITLE_USER_AGENT: &str = "AetherPlayer-GPUI/0.1";
+const AI_SUBTITLE_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
 
 /// Process-wide pooled HTTP client for AI subtitle translation, Ollama model discovery,
 /// provider health checks, and online subtitle downloads.
@@ -1256,7 +1256,7 @@ async fn call_openai_compatible_chat(
     }
     if backend.provider == AiSubtitleProvider::OpenRouter {
         req = req
-            .header("HTTP-Referer", "https://github.com/aether-player/aether-gpui")
+            .header("HTTP-Referer", "https://github.com/TReaperTR/aether-player")
             .header("X-Title", "AetherPlayer GPUI");
     }
 
@@ -2997,8 +2997,9 @@ mod tests {
                 assert!(path.ends_with("/chat/completions"));
                 let hdrs_low = hdrs.to_ascii_lowercase();
                 assert!(
-                    hdrs_low.contains("http-referer:") && hdrs_low.contains("x-title: aetherplayer gpui"),
-                    "OpenRouter must send HTTP-Referer and X-Title headers"
+                    hdrs_low.contains("http-referer: https://github.com/treapertr/aether-player")
+                        && hdrs_low.contains("x-title: aetherplayer gpui"),
+                    "OpenRouter must send canonical HTTP-Referer and X-Title headers"
                 );
                 let n = step_srv.fetch_add(1, Ordering::SeqCst);
                 let req: Value = serde_json::from_str(&body).unwrap();

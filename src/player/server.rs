@@ -610,14 +610,14 @@ impl StreamingBridge {
         let blocking_client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_millis(2000))
             .timeout(Duration::from_millis(4000))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to construct blocking reqwest client");
 
         let async_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(2000))
             .timeout(Duration::from_millis(4000))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(concat!("AetherPlayer/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to construct async reqwest client");
 

@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
 #[cfg(has_api)]
@@ -12,10 +13,12 @@ pub mod ui;
 pub mod app;
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -265,6 +268,106 @@ fn candidate_image_urls(uri: &str) -> Vec<String> {
     urls
 }
 
+const APP_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
+
+fn write_image_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache.img");
+    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if path.is_file() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn shared_image_http_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .user_agent(APP_USER_AGENT)
+            .build()
+            .expect("failed to build reqwest HTTP client")
+    })
+}
+
+fn prefetch_in_flight_set() -> &'static parking_lot::Mutex<HashSet<String>> {
+    static SET: OnceLock<parking_lot::Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+}
+
+/// Prefetches a remote poster/backdrop URL into the on-disk `.img` cache on a background
+/// blocking worker (0ms UI impact). Skips immediately if the file is already cached or
+/// already in-flight, and commits via atomic temp-sibling write + `rename`.
+pub fn prefetch_image_to_disk_cache(url: String) {
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty()
+        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+    {
+        return;
+    }
+    let cache_file = image_cache_path(&trimmed);
+    if cache_file.is_file() {
+        return;
+    }
+    {
+        let mut inflight = prefetch_in_flight_set().lock();
+        if !inflight.insert(trimmed.clone()) {
+            return;
+        }
+    }
+
+    let client = shared_image_http_client().clone();
+    tokio_handle().spawn_blocking(move || {
+        struct InFlightGuard(String);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                prefetch_in_flight_set().lock().remove(&self.0);
+            }
+        }
+        let _guard = InFlightGuard(trimmed.clone());
+
+        if cache_file.is_file() {
+            return;
+        }
+        for target_url in candidate_image_urls(&trimmed) {
+            if let Ok(resp) = client.get(&target_url).send() {
+                if resp.status().is_success() {
+                    if let Ok(raw) = resp.bytes() {
+                        if raw.len() > 64 {
+                            let _ = write_image_cache_atomic(&cache_file, &raw);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Real HTTPS client wired into `gpui::Application::with_http_client(...)` so `gpui::img(url)`
 /// automatically fetches, decodes, disk-caches, and GPU-caches remote posters & backdrops via
 /// IPv4-preferred Windows Schannel TLS (with automatic `images.metahub.space` <-> `live.metahub.space` failover).
@@ -275,19 +378,9 @@ struct ReqwestHttpClient {
 
 impl ReqwestHttpClient {
     fn new() -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(16)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .user_agent("AetherPlayer-GPUI/0.1")
-            .build()
-            .expect("failed to build reqwest HTTP client");
         Self {
-            client,
-            user_agent: gpui::http_client::http::HeaderValue::from_static("AetherPlayer-GPUI/0.1"),
+            client: shared_image_http_client().clone(),
+            user_agent: gpui::http_client::http::HeaderValue::from_static(APP_USER_AGENT),
         }
     }
 }
@@ -381,7 +474,7 @@ impl gpui::http_client::HttpClient for ReqwestHttpClient {
                 // Deliver image bytes to GPUI immediately before touching disk cache
                 let _ = tx.send(res);
                 if let Some((path, bytes)) = pending_cache_write {
-                    let _ = std::fs::write(&path, &bytes);
+                    let _ = write_image_cache_atomic(&path, &bytes);
                 }
             });
             rx.await
@@ -500,7 +593,87 @@ mod bootstrap_tests {
     #[test]
     fn reqwest_schannel_client_constructs() {
         let client = ReqwestHttpClient::new();
-        assert!(gpui::http_client::HttpClient::user_agent(&client).is_some());
+        let ua = gpui::http_client::HttpClient::user_agent(&client)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(ua, Some("AetherPlayer/0.2.0"));
+    }
+
+    #[test]
+    fn atomic_image_cache_write_commits_cleanly_without_leftover_tmp_files() {
+        let dir = make_temp_cache_dir("atomic-write");
+        let target = dir.join("poster_atomic.img");
+        let payload_v1 = vec![0x89u8; 256];
+        let payload_v2 = vec![0x42u8; 512];
+
+        write_image_cache_atomic(&target, &payload_v1).expect("initial atomic write");
+        assert_eq!(std::fs::read(&target).unwrap(), payload_v1);
+
+        write_image_cache_atomic(&target, &payload_v2).expect("overwrite atomic write");
+        assert_eq!(std::fs::read(&target).unwrap(), payload_v2);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["poster_atomic.img".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_image_to_disk_cache_downloads_and_skips_when_already_cached() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock image server");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        // Minimal >64-byte PNG header + padding
+        let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fake_png.resize(128, 0xAB);
+        let body_srv = fake_png.clone();
+
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body_srv);
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr}/hero-{}.png", uuid::Uuid::new_v4());
+        let cache_file = image_cache_path(&url);
+        let _ = std::fs::remove_file(&cache_file);
+
+        prefetch_image_to_disk_cache(url.clone());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !cache_file.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = srv.join();
+
+        assert!(cache_file.is_file(), "prefetch must write cached .img file");
+        assert_eq!(std::fs::read(&cache_file).unwrap(), fake_png);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Calling prefetch again when file already exists must skip immediately (no network hit).
+        prefetch_image_to_disk_cache(url);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_file(&cache_file);
     }
 
     #[test]

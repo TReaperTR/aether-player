@@ -32,6 +32,7 @@ pub const HEALTH_SCAN_TIMEOUT_SECS: u64 = 6;
 pub const HEALTH_SLOW_THRESHOLD_MS: u64 = 1500;
 const CATALOG_CACHE_DISK_DEBOUNCE_MS: u64 = 250;
 const CIRCUIT_BREAKER_SKIP_REASON: &str = "Devre kesici: geçici olarak atlandı (10 dk)";
+const AETHER_HTTP_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
 
 /// Verified Cinemeta v3 movie genres (`v3-cinemeta.strem.io` manifest v3.0.14).
 pub const CINEMETA_MOVIE_GENRES: &[&str] = &[
@@ -944,9 +945,142 @@ pub fn build_datastore_put_payload(auth_key: &str, changes: &[CloudLibraryPutIte
     })
 }
 
+/// Parses raw Cinemeta / IMDb runtime strings into total minutes (`Option<u32>`).
+///
+/// Supports common formats including `"56 min"`, `"136 mins"`, `"2h 15m"`, `"2h15m"`,
+/// `"1 hr 45 minutes"`, `"2 saat 10 dk"`, `"45-55 min"`, `"1:42"`, `"PT2H15M"`, and bare `"90"`.
+/// Returns `None` for empty, zero, or unparseable strings (e.g. `"N/A"`).
+pub fn parse_runtime_minutes(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(lower.as_str(), "n/a" | "na" | "-" | "—" | "unknown" | "none") {
+        return None;
+    }
+
+    // Handle "HH:MM" (e.g. "1:42", "2:15")
+    if let Some((h_str, m_str)) = lower.split_once(':') {
+        if !m_str.contains(':') {
+            if let (Ok(h), Ok(m)) = (h_str.trim().parse::<u32>(), m_str.trim().parse::<u32>()) {
+                if h <= 48 && m < 60 {
+                    let total = h.saturating_mul(60).saturating_add(m);
+                    return (total > 0).then_some(total);
+                }
+            }
+        }
+    }
+
+    // Tokenize (number, following alphabetic unit, preceded-by-range-dash)
+    let chars: Vec<char> = lower.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut parts: Vec<(u32, String, bool)> = Vec::new();
+    let mut prev_was_dash = false;
+
+    while i < len {
+        if chars[i].is_ascii_digit() {
+            let num_start = i;
+            while i < len && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num_str: String = chars[num_start..i].iter().collect();
+            let Ok(num) = num_str.parse::<u32>() else {
+                prev_was_dash = false;
+                continue;
+            };
+
+            let mut j = i;
+            while j < len && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let unit_start = j;
+            while j < len && chars[j].is_alphabetic() {
+                j += 1;
+            }
+            let unit: String = chars[unit_start..j].iter().collect();
+            parts.push((num, unit, prev_was_dash));
+            i = if j > unit_start { j } else { i };
+            prev_was_dash = false;
+        } else {
+            if matches!(chars[i], '-' | '–' | '—') {
+                prev_was_dash = true;
+            } else if !chars[i].is_whitespace() {
+                prev_was_dash = false;
+            }
+            i += 1;
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    let is_hour_unit = |u: &str| {
+        matches!(
+            u,
+            "h" | "hr" | "hrs" | "hour" | "hours" | "sa" | "saat" | "st"
+        )
+    };
+    let is_min_unit = |u: &str| {
+        matches!(
+            u,
+            "m" | "min" | "mins" | "minute" | "minutes" | "dk" | "dak" | "dakika"
+        )
+    };
+    let is_sec_unit = |u: &str| {
+        matches!(
+            u,
+            "s" | "sec" | "secs" | "second" | "seconds" | "sn" | "saniye"
+        )
+    };
+
+    // Range like "45-55 min" or "45–60" -> average of range bounds
+    if parts.len() == 2 && parts[0].1.is_empty() && parts[1].2 && (parts[1].1.is_empty() || is_min_unit(&parts[1].1)) {
+        let a = parts[0].0;
+        let b = parts[1].0;
+        let avg = a.saturating_add(b) / 2;
+        return (avg > 0 && avg <= 10_000).then_some(avg);
+    }
+
+    let mut total_minutes: u32 = 0;
+    let mut saw_hours = false;
+    let mut saw_valid_unit = false;
+
+    for (num, unit, _) in &parts {
+        if is_hour_unit(unit.as_str()) {
+            total_minutes = total_minutes.saturating_add(num.saturating_mul(60));
+            saw_hours = true;
+            saw_valid_unit = true;
+        } else if is_min_unit(unit.as_str()) {
+            total_minutes = total_minutes.saturating_add(*num);
+            saw_valid_unit = true;
+        } else if is_sec_unit(unit.as_str()) {
+            total_minutes = total_minutes.saturating_add((*num + 30) / 60);
+            saw_valid_unit = true;
+        } else if unit.is_empty() {
+            if saw_hours && *num < 60 {
+                total_minutes = total_minutes.saturating_add(*num);
+                saw_valid_unit = true;
+            } else if !saw_valid_unit && parts.len() == 1 {
+                total_minutes = *num;
+                saw_valid_unit = true;
+            }
+        }
+    }
+
+    if saw_valid_unit && total_minutes > 0 && total_minutes <= 10_000 {
+        Some(total_minutes)
+    } else {
+        None
+    }
+}
+
 /// Metadata patch returned by `StremioClient::enrich_missing_library_meta` for lazily hydrating
-/// `year`, `imdb_rating`, `background`, and `poster` on synced Stremio library entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `year`, `imdb_rating`, `background`, `poster`, `genres`, and `runtime_min` on synced Stremio
+/// library entries.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct EnrichedMetaPatch {
     pub id: String,
     pub media_type: String,
@@ -955,6 +1089,10 @@ pub struct EnrichedMetaPatch {
     pub background: Option<String>,
     pub year: Option<String>,
     pub imdb_rating: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub runtime_min: Option<u32>,
 }
 
 // ============================================================================
@@ -3098,7 +3236,7 @@ pub async fn fetch_json_mirrors_resilient(
                     .pool_max_idle_per_host(0)
                     .connect_timeout(Duration::from_secs(connect_secs))
                     .timeout(Duration::from_secs(per_probe_timeout_secs))
-                    .user_agent("AetherPlayer-GPUI/0.1");
+                    .user_agent(AETHER_HTTP_USER_AGENT);
                 if use_http1 {
                     builder = builder.http1_only();
                 }
@@ -3220,7 +3358,7 @@ pub async fn post_json_mirrors_with_headers_resilient(
                         .pool_max_idle_per_host(0)
                         .connect_timeout(Duration::from_secs(connect_secs))
                         .timeout(Duration::from_secs(timeout_secs))
-                        .user_agent("AetherPlayer-GPUI/0.1");
+                        .user_agent(AETHER_HTTP_USER_AGENT);
                     if use_http1 {
                         builder = builder.http1_only();
                     }
@@ -3322,7 +3460,7 @@ async fn fetch_text_resilient_for_health(url: &str, timeout_secs: u64) -> Result
                     .pool_max_idle_per_host(0)
                     .connect_timeout(Duration::from_secs(timeout_secs.min(4)))
                     .timeout(Duration::from_secs(timeout_secs))
-                    .user_agent("AetherPlayer-GPUI/0.1");
+                    .user_agent(AETHER_HTTP_USER_AGENT);
                 if use_http1 {
                     builder = builder.http1_only();
                 }
@@ -3354,7 +3492,7 @@ fn stream_addon_pooled_http2_client() -> &'static reqwest::Client {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_millis(STREAM_ADDON_TIMEOUT_MS))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(AETHER_HTTP_USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -3371,7 +3509,7 @@ fn stream_addon_pooled_http1_client() -> &'static reqwest::Client {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_millis(STREAM_ADDON_TIMEOUT_MS))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(AETHER_HTTP_USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -3540,7 +3678,7 @@ impl StremioClient {
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .connect_timeout(Duration::from_secs(connect_secs))
             .timeout(Duration::from_secs(total_secs))
-            .user_agent("AetherPlayer-GPUI/0.1")
+            .user_agent(AETHER_HTTP_USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }
@@ -3769,6 +3907,7 @@ impl StremioClient {
 
         for (id, media_type) in targets.iter().take(limit) {
             if let Some(cached) = cache.get_detail(media_type, id) {
+                let runtime_min = parse_runtime_minutes(cached.runtime.as_deref());
                 patches.push(EnrichedMetaPatch {
                     id: id.clone(),
                     media_type: cached.media_type.clone(),
@@ -3777,6 +3916,8 @@ impl StremioClient {
                     background: cached.background,
                     year: cached.year.or(cached.release_info),
                     imdb_rating: cached.imdb_rating,
+                    genres: cached.genres,
+                    runtime_min,
                 });
             } else if is_imdb_id(id) {
                 remote_queue.push((id.clone(), media_type.clone()));
@@ -3794,15 +3935,20 @@ impl StremioClient {
                     )
                     .await;
                     match res {
-                        Ok(Ok(detail)) => Some(EnrichedMetaPatch {
-                            id: id_c,
-                            media_type: detail.media_type,
-                            title: Some(detail.name),
-                            poster: detail.poster,
-                            background: detail.background,
-                            year: detail.year.or(detail.release_info),
-                            imdb_rating: detail.imdb_rating,
-                        }),
+                        Ok(Ok(detail)) => {
+                            let runtime_min = parse_runtime_minutes(detail.runtime.as_deref());
+                            Some(EnrichedMetaPatch {
+                                id: id_c,
+                                media_type: detail.media_type,
+                                title: Some(detail.name),
+                                poster: detail.poster,
+                                background: detail.background,
+                                year: detail.year.or(detail.release_info),
+                                imdb_rating: detail.imdb_rating,
+                                genres: detail.genres,
+                                runtime_min,
+                            })
+                        }
                         _ => None,
                     }
                 }
@@ -5879,5 +6025,69 @@ mod tests {
             rd_srv.abort();
             free_srv.abort();
         });
+    }
+
+    #[test]
+    fn parse_runtime_minutes_handles_cinemeta_and_iso_variants() {
+        assert_eq!(parse_runtime_minutes(None), None);
+        assert_eq!(parse_runtime_minutes(Some("")), None);
+        assert_eq!(parse_runtime_minutes(Some("N/A")), None);
+        assert_eq!(parse_runtime_minutes(Some("0 min")), None);
+        assert_eq!(parse_runtime_minutes(Some("56 min")), Some(56));
+        assert_eq!(parse_runtime_minutes(Some("136 mins")), Some(136));
+        assert_eq!(parse_runtime_minutes(Some("45 dk")), Some(45));
+        assert_eq!(parse_runtime_minutes(Some("2h 15m")), Some(135));
+        assert_eq!(parse_runtime_minutes(Some("2h15m")), Some(135));
+        assert_eq!(parse_runtime_minutes(Some("1 hr 45 minutes")), Some(105));
+        assert_eq!(parse_runtime_minutes(Some("2 saat 10 dk")), Some(130));
+        assert_eq!(parse_runtime_minutes(Some("2h")), Some(120));
+        assert_eq!(parse_runtime_minutes(Some("2h 30")), Some(150));
+        assert_eq!(parse_runtime_minutes(Some("1:42")), Some(102));
+        assert_eq!(parse_runtime_minutes(Some("PT2H15M")), Some(135));
+        assert_eq!(parse_runtime_minutes(Some("45-55 min")), Some(50));
+        assert_eq!(parse_runtime_minutes(Some("90")), Some(90));
+    }
+
+    #[test]
+    fn enriched_meta_patch_populates_genres_and_runtime_from_cache() {
+        assert_eq!(
+            AETHER_HTTP_USER_AGENT,
+            concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"))
+        );
+
+        let detail = MetaDetail {
+            id: "tt9876543".to_string(),
+            media_type: "movie".to_string(),
+            name: "Synthetic Runtime Test".to_string(),
+            poster: Some("https://example.invalid/p.jpg".to_string()),
+            background: Some("https://example.invalid/b.jpg".to_string()),
+            logo: None,
+            description: None,
+            release_info: Some("2024".to_string()),
+            year: Some("2024".to_string()),
+            runtime: Some("2h 15m".to_string()),
+            imdb_rating: Some("8.4".to_string()),
+            genres: vec!["Sci-Fi".to_string(), "Thriller".to_string()],
+            director: Vec::new(),
+            writer: Vec::new(),
+            cast: Vec::new(),
+            episodes: Vec::new(),
+            seasons: Vec::new(),
+            trailer_yt_id: None,
+            trailers: Vec::new(),
+        };
+
+        {
+            let mut guard = global_catalog_cache().write();
+            guard.put_detail(detail);
+        }
+
+        let client = StremioClient::new();
+        let patches = crate::tokio_runtime().block_on(
+            client.enrich_missing_library_meta(&[("tt9876543".to_string(), "movie".to_string())], 5),
+        );
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].genres, vec!["Sci-Fi", "Thriller"]);
+        assert_eq!(patches[0].runtime_min, Some(135));
     }
 }

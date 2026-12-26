@@ -13,6 +13,7 @@ use crate::app::{AetherApp, AiSubSource, PlayerSettingsPage, SubStudioTab, Video
 use crate::core::stream_ranker::{RankedStream, Resolution};
 use crate::core::subtitles::active_skip_segment;
 use crate::core::translate::decode_html_entities;
+use crate::player::mpv_ffi::{chapter_at_time, MpvChapter, ScreenshotMode};
 use crate::player::{ShaderProfile, SubStylePreset};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::truncate_words;
@@ -125,6 +126,49 @@ fn format_speed_label(speed: f64) -> String {
         200 => "2.0x".to_string(),
         _ => format!("{speed:.2}x"),
     }
+}
+
+fn format_audio_delay_label(delay_secs: f64) -> String {
+    let ms = if delay_secs.is_finite() {
+        (delay_secs * 1000.0).round() as i64
+    } else {
+        0
+    };
+    if ms == 0 {
+        "0 ms".to_string()
+    } else {
+        format!("{ms:+} ms")
+    }
+}
+
+fn format_settings_audio_summary(base: String, night_mode: bool, audio_delay: f64) -> String {
+    let mut summary = base;
+    if night_mode {
+        summary.push_str(" · Gece");
+    }
+    if audio_delay.is_finite() && audio_delay.abs() >= 0.005 {
+        let ms = (audio_delay * 1000.0).round() as i64;
+        if ms != 0 {
+            summary.push_str(&format!(" · {ms:+}ms"));
+        }
+    }
+    summary
+}
+
+fn format_seek_hover_label(
+    chapters: &[MpvChapter],
+    preview_secs: f64,
+    force_hours: bool,
+) -> (String, bool) {
+    let ts = format_cinema_timestamp(preview_secs, force_hours);
+    if let Some((_, ch)) = chapter_at_time(chapters, preview_secs) {
+        let decoded = decode_html_entities(ch.title.trim());
+        let title = decoded.trim();
+        if !title.is_empty() {
+            return (format!("{ts} · {title}"), true);
+        }
+    }
+    (ts, false)
 }
 
 // ============================================================================
@@ -1738,9 +1782,15 @@ fn render_xray_overlay(
     }
     let facts_line = facts.join(" · ");
 
-    let director_line = meta
-        .filter(|m| !m.director.is_empty())
-        .map(|m| decode_html_entities(&m.director.join(", ")));
+    let directors: Vec<String> = meta
+        .map(|m| {
+            m.director
+                .iter()
+                .map(|d| decode_html_entities(d).trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let res_display = if mpv.width > 0 && mpv.height > 0 {
         format!("{}x{}", mpv.width, mpv.height)
@@ -1936,31 +1986,49 @@ fn render_xray_overlay(
                         )
                     },
                 )
-                // Director
-                .when_some(director_line, |el, dir| {
+                // Clickable Director trigger(s) -> opens right-anchored Person Filmography sheet
+                .when(!directors.is_empty(), |el| {
+                    let dir_count = directors.len();
                     el.child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
-                            .gap(t.s(6.0))
+                            .gap(t.s(4.0))
                             .child(
                                 div()
+                                    .mr(t.s(2.0))
                                     .text_size(t.s(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgba(0xf5f5f770))
                                     .child("YÖNETMEN"),
                             )
-                            .child(
+                            .children(directors.into_iter().enumerate().map(|(idx, dir_name)| {
+                                let click_name = dir_name.clone();
+                                let label = if idx + 1 < dir_count {
+                                    format!("{dir_name},")
+                                } else {
+                                    dir_name
+                                };
                                 div()
+                                    .id(SharedString::from(format!("cinema-xray-director-{idx}")))
+                                    .px(t.s(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
                                     .text_size(t.s(12.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xf5f5f7))
-                                    .child(dir),
-                            ),
+                                    .text_color(rgba(0xf5f5f7e6))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(0xffffff)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_person_drawer(click_name.clone(), cx);
+                                    }))
+                                    .child(label)
+                            })),
                     )
                 })
-                // Borderless cast chips (ZERO borders)
+                // Clickable borderless cast chips (ZERO borders) -> opens Person Filmography sheet
                 .when_some(meta.filter(|m| !m.cast.is_empty()), |el, m| {
                     el.child(
                         div()
@@ -1980,37 +2048,55 @@ fn render_xray_overlay(
                                     .flex_row()
                                     .flex_wrap()
                                     .gap(t.s(5.0))
-                                    .children(m.cast.iter().take(8).map(|member| {
-                                        div()
-                                            .px(t.s(8.5))
-                                            .py(t.s(4.5))
-                                            .rounded_full()
-                                            .bg(rgba(0xffffff10))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(t.s(6.0))
-                                            .child(
-                                                div()
-                                                    .w(t.s(18.0))
-                                                    .h(t.s(18.0))
-                                                    .rounded_full()
-                                                    .bg(rgba(0xffffff1a))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(t.s(8.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xf5f5f7))
-                                                    .child(member.initials.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(t.s(11.0))
-                                                    .text_color(rgba(0xf5f5f7e6))
-                                                    .child(decode_html_entities(&member.name)),
-                                            )
-                                    })),
+                                    .children(m.cast.iter().take(8).enumerate().map(
+                                        |(idx, member)| {
+                                            let member_name = decode_html_entities(&member.name);
+                                            let click_name = member_name.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cinema-xray-cast-{idx}"
+                                                )))
+                                                .px(t.s(8.5))
+                                                .py(t.s(4.5))
+                                                .rounded_full()
+                                                .bg(rgba(0xffffff10))
+                                                .text_color(rgba(0xf5f5f7e6))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(t.s(6.0))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(rgba(0xffffff22))
+                                                        .text_color(rgb(0xffffff))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_person_drawer(
+                                                        click_name.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .w(t.s(18.0))
+                                                        .h(t.s(18.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0xffffff1a))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(t.s(8.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xf5f5f7))
+                                                        .child(member.initials.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(11.0))
+                                                        .child(member_name),
+                                                )
+                                        },
+                                    )),
                             ),
                     )
                 })
@@ -2187,7 +2273,7 @@ fn render_settings_root_page(
     let mpv = &app.mpv_state;
     let speed_val = format_speed_label(mpv.speed);
 
-    let audio_val = if mpv.muted {
+    let audio_base = if mpv.muted {
         "Sessiz".to_string()
     } else if let Some(tr) = mpv
         .audio_tracks()
@@ -2209,6 +2295,8 @@ fn render_settings_root_page(
     } else {
         "Varsayılan".to_string()
     };
+    let audio_val =
+        format_settings_audio_summary(audio_base, mpv.night_mode_audio, mpv.audio_delay);
 
     let shader_val = mpv.shader_profile.short_label_tr().to_string();
     let display_val = app.video_zoom_mode.label_tr().to_string();
@@ -2256,6 +2344,7 @@ fn render_settings_root_page(
                 }))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(t.s(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(0xf5f5f7))
@@ -2356,7 +2445,16 @@ fn render_settings_audio_page(
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
-    let audio_tracks = app.mpv_state.audio_tracks();
+    let mpv = &app.mpv_state;
+    let audio_tracks = mpv.audio_tracks();
+    let night_mode_active = mpv.night_mode_audio;
+    let delay_ms = if mpv.audio_delay.is_finite() {
+        (mpv.audio_delay * 1000.0).round() as i64
+    } else {
+        0
+    };
+    let delay_nonzero = delay_ms != 0;
+    let delay_label = format_audio_delay_label(mpv.audio_delay);
 
     div()
         .flex()
@@ -2369,7 +2467,7 @@ fn render_settings_audio_page(
         .child(
             div()
                 .id("cinema-audio-list")
-                .max_h(t.s(250.0))
+                .max_h(t.s(200.0))
                 .overflow_y_scroll()
                 .py(t.s(4.0))
                 .flex()
@@ -2386,7 +2484,7 @@ fn render_settings_audio_page(
                 })
                 .children(audio_tracks.into_iter().map(|tr| {
                     let aid = tr.id;
-                    let selected = app.mpv_state.active_aid == Some(aid) || tr.selected;
+                    let selected = mpv.active_aid == Some(aid) || tr.selected;
                     let lang = tr
                         .lang
                         .as_deref()
@@ -2446,6 +2544,161 @@ fn render_settings_audio_page(
                         })
                 })),
         )
+        // Hairline divider before Night Mode DRC row
+        .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+        .child(
+            div()
+                .id("cinema-audio-night-mode")
+                .px(t.s(14.0))
+                .py(t.s(9.0))
+                .bg(if night_mode_active {
+                    rgba(0xffffff12)
+                } else {
+                    rgba(0x00000000)
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(10.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff16)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mpv_toggle_night_mode_audio(cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(t.s(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if night_mode_active {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0xf5f5f7)
+                                })
+                                .child("Gece Modu (Ses Dengele)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(10.5))
+                                .text_color(rgba(0xf5f5f780))
+                                .truncate()
+                                .child("Patlama ve diyalog seslerini dengeler"),
+                        ),
+                )
+                .when(night_mode_active, |row| {
+                    row.child(icon_check(t.s(14.0), rgb(0xffffff)))
+                }),
+        )
+        // Hairline divider before compact ±50ms Audio Delay stepper
+        .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+        .child(
+            div()
+                .id("cinema-audio-delay-row")
+                .px(t.s(14.0))
+                .py(t.s(9.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(8.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(t.s(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xf5f5f7))
+                        .child("Ses Gecikmesi"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(4.0))
+                        .child(
+                            div()
+                                .id("cinema-audio-delay-minus")
+                                .px(t.s(7.5))
+                                .py(t.s(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xffffff10))
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xf5f5f7dc))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff20)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mpv_adjust_audio_delay(-0.050, cx);
+                                }))
+                                .child("-50ms"),
+                        )
+                        .child(
+                            div()
+                                .id("cinema-audio-delay-reset")
+                                .min_w(t.s(54.0))
+                                .px(t.s(6.0))
+                                .py(t.s(4.0))
+                                .rounded(px(6.0))
+                                .bg(if delay_nonzero {
+                                    rgba(0xffffff18)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(t.s(11.0))
+                                .font_weight(if delay_nonzero {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if delay_nonzero {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgba(0xf5f5f799)
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(if delay_nonzero {
+                                        rgba(0xffffff28)
+                                    } else {
+                                        rgba(0xffffff14)
+                                    })
+                                    .text_color(rgb(0xffffff))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mpv_reset_audio_delay(cx);
+                                }))
+                                .child(delay_label),
+                        )
+                        .child(
+                            div()
+                                .id("cinema-audio-delay-plus")
+                                .px(t.s(7.5))
+                                .py(t.s(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xffffff10))
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xf5f5f7dc))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff20)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mpv_adjust_audio_delay(0.050, cx);
+                                }))
+                                .child("+50ms"),
+                        ),
+                ),
+        )
         .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
         .child(
             div()
@@ -2465,18 +2718,18 @@ fn render_settings_audio_page(
                     div()
                         .text_size(t.s(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if app.mpv_state.muted {
+                        .text_color(if mpv.muted {
                             t.status_err
                         } else {
                             rgba(0xf5f5f7bf)
                         })
-                        .child(if app.mpv_state.muted {
+                        .child(if mpv.muted {
                             "Sesi Aç (M)"
                         } else {
                             "Sesi Kapat (M)"
                         }),
                 )
-                .when(app.mpv_state.muted, |row| {
+                .when(mpv.muted, |row| {
                     row.child(icon_check(t.s(13.0), t.status_err))
                 }),
         )
@@ -2617,6 +2870,12 @@ fn render_settings_display_page(
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
+    let mpv = &app.mpv_state;
+    let has_chapters = !mpv.chapters.is_empty();
+    let (_, effective_duration) = effective_cinema_timeline(app);
+    let max_chapter_time = mpv.chapters.iter().map(|c| c.time).fold(0.0_f64, f64::max);
+    let chapter_force_hours = effective_duration >= 3600.0 || max_chapter_time >= 3600.0;
+
     div()
         .flex()
         .flex_col()
@@ -2727,6 +2986,185 @@ fn render_settings_display_page(
                         }),
                 ),
         )
+        // Clean flat Screenshot action row
+        .child(
+            div()
+                .id("cinema-settings-screenshot-btn")
+                .h(t.s(42.0))
+                .px(t.s(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(8.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff12)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mpv_capture_screenshot(ScreenshotMode::Video, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(t.s(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xf5f5f7))
+                        .child("Ekran Görüntüsü Al"),
+                )
+                .child(
+                    div()
+                        .text_size(t.s(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(0xf5f5f766))
+                        .child("F12"),
+                ),
+        )
+        // Hairline-divided Chapters section (ONLY when chapters exist -> zero footprint otherwise)
+        .when(has_chapters, |el| {
+            el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                .child(
+                    div()
+                        .px(t.s(14.0))
+                        .pt(t.s(9.0))
+                        .pb(t.s(5.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s(8.0))
+                        .child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(0xf5f5f799))
+                                .child("Bölümler (Sahne)"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(t.s(2.0))
+                                .child(
+                                    div()
+                                        .id("cinema-chapters-prev-btn")
+                                        .px(t.s(7.0))
+                                        .py(px(3.5))
+                                        .rounded(px(6.0))
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgba(0xf5f5f7cc))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_prev_chapter(cx);
+                                        }))
+                                        .child("Önceki"),
+                                )
+                                .child(
+                                    div()
+                                        .id("cinema-chapters-next-btn")
+                                        .px(t.s(7.0))
+                                        .py(px(3.5))
+                                        .rounded(px(6.0))
+                                        .text_size(t.s(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgba(0xf5f5f7cc))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mpv_next_chapter(cx);
+                                        }))
+                                        .child("Sonraki"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cinema-chapters-list")
+                        .max_h(t.s(200.0))
+                        .overflow_y_scroll()
+                        .pb(t.s(4.0))
+                        .flex()
+                        .flex_col()
+                        .children(mpv.chapters.iter().enumerate().map(|(idx, ch)| {
+                            let is_active = mpv.current_chapter == Some(idx);
+                            let ts = format_cinema_timestamp(ch.time, chapter_force_hours);
+                            let decoded_title = decode_html_entities(ch.title.trim());
+                            let title = if decoded_title.trim().is_empty() {
+                                format!("Sahne {}", idx + 1)
+                            } else {
+                                decoded_title.trim().to_string()
+                            };
+
+                            div()
+                                .id(SharedString::from(format!("cinema-chapter-row-{idx}")))
+                                .min_h(t.s(36.0))
+                                .px(t.s(14.0))
+                                .py(t.s(6.5))
+                                .bg(if is_active {
+                                    rgba(0xffffff12)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(8.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff16)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mpv_seek_chapter(idx, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(8.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(t.s(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_active {
+                                                    rgba(0xf5f5f7d4)
+                                                } else {
+                                                    rgba(0xf5f5f778)
+                                                })
+                                                .child(ts),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(t.s(12.0))
+                                                .font_weight(if is_active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active {
+                                                    rgb(0xffffff)
+                                                } else {
+                                                    rgba(0xf5f5f7d4)
+                                                })
+                                                .child(title),
+                                        ),
+                                )
+                                .when(is_active, |row| {
+                                    row.child(icon_check(t.s(13.5), rgb(0xffffff)))
+                                })
+                        })),
+                )
+        })
         .into_any_element()
 }
 
@@ -3363,23 +3801,26 @@ fn render_sources_popover(
 }
 
 /// 2-column keyboard shortcut rows displayed inside the `?` cheat-sheet overlay,
-/// accurately reflecting the fixed bindings in `src/app.rs` (`S` = Altyazı Stüdyosu,
-/// `G / H` = Altyazı gecikmesi, `Shift + G` = GPU Shader).
+/// accurately reflecting the bindings in `src/app.rs` (`S` = Altyazı Stüdyosu,
+/// `G / H` = Altyazı gecikmesi, `Shift + G` = GPU Shader, `Shift + D` = Gece modu ses,
+/// `F12 / Ctrl+Shift+S` = Ekran görüntüsü, `PgUp / PgDn` = Önceki / sonraki sahne).
 const CINEMA_SHORTCUT_ROWS: &[((&str, &str), (&str, &str))] = &[
     (("Space", "Oynat / Duraklat"), ("← / →", "±10 saniye")),
     (("Shift + ← / →", "±30 saniye"), ("0 – 9", "%0 – %90 konuma atla")),
+    (("PgUp / PgDn", "Önceki / sonraki sahne"), ("N", "Sonraki bölüm")),
     (("↑ / ↓ / Tekerlek", "Ses düzeyi"), ("M", "Sesi kapat / aç")),
-    (("F", "Tam ekran"), ("T", "Her zaman üstte")),
-    (("E", "Bölümler listesi"), ("Q", "Kaynak değiştirici")),
-    (("N", "Sonraki bölüm"), ("S", "Altyazı Stüdyosu")),
-    (("G / H", "Altyazı gecikmesi"), ("V", "Altyazıyı gizle / göster")),
-    (("A", "Ses kanalını değiştir"), ("Shift + G", "GPU Shader profili")),
+    (("A", "Ses kanalını değiştir"), ("Shift + D", "Gece modu ses")),
+    (("S", "Altyazı Stüdyosu"), ("V", "Altyazıyı gizle / göster")),
+    (("G / H", "Altyazı gecikmesi"), ("Shift + G", "GPU Shader profili")),
     (("[ / ] / Backspace", "Hız (±0.25x / 1x)"), ("Z", "Görüntü oranı")),
+    (("E", "Bölümler listesi"), ("Q", "Kaynak değiştirici")),
+    (("F12 / Ctrl+Shift+S", "Ekran görüntüsü"), ("Shift + F12", "Altyazılı görüntü")),
+    (("F", "Tam ekran"), ("T", "Her zaman üstte")),
     (("X", "X-Ray bilgi paneli"), ("?", "Kısayolları aç / kapat")),
     (("Esc", "Paneli / oynatıcıyı kapat"), ("Çift Tık", "Tam ekran")),
 ];
 
-/// Compact centered frosted keyboard shortcuts overlay (`w: 520px`, `app.player_shortcuts_open`).
+/// Compact centered frosted keyboard shortcuts overlay (`w: 556px`, `app.player_shortcuts_open`).
 /// Flat 2-column typographic table with horizontal hairlines and minimal borderless keycaps.
 fn render_shortcuts_overlay(t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let total_rows = CINEMA_SHORTCUT_ROWS.len();
@@ -3427,7 +3868,7 @@ fn render_shortcuts_overlay(t: &ThemeTokens, cx: &mut Context<AetherApp>) -> Any
         .child(
             div()
                 .id("cinema-shortcuts-overlay")
-                .w(t.s(520.0))
+                .w(t.s(556.0))
                 .max_w(gpui::relative(0.92))
                 .rounded(px(16.0))
                 .bg(rgba(0x111319eb))
@@ -5115,20 +5556,27 @@ fn render_bottom_cinema_bar(
                                     .shadow(t.card_shadow()),
                             )
                         })
-                        // Hover / Drag borderless timestamp capsule floating above cursor
+                        // Hover / Drag borderless timestamp + chapter title capsule floating above cursor
                         .when_some(
                             hover_ratio_for_tooltip.filter(|_| duration > 0.0),
                             |el, hr| {
                                 let preview_secs = hr.clamp(0.0, 1.0) * duration;
-                                let preview_lbl =
-                                    format_cinema_timestamp(preview_secs, force_hours);
-                                let clamped_pos = hr.clamp(0.04, 0.96) as f32;
+                                let (preview_lbl, has_chapter_title) =
+                                    format_seek_hover_label(&mpv.chapters, preview_secs, force_hours);
+                                let clamped_pos = if has_chapter_title {
+                                    hr.clamp(0.08, 0.92) as f32
+                                } else {
+                                    hr.clamp(0.04, 0.96) as f32
+                                };
+                                let est_w = (preview_lbl.chars().count() as f32 * 6.4 + 18.0)
+                                    .clamp(56.0, 260.0);
                                 el.child(
                                     div()
                                         .absolute()
                                         .left(gpui::relative(clamped_pos))
-                                        .ml(px(-30.0))
+                                        .ml(t.s(-est_w * clamped_pos))
                                         .top(px(-30.0))
+                                        .max_w(t.s(260.0))
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(6.0))
@@ -5136,6 +5584,7 @@ fn render_bottom_cinema_bar(
                                         .text_size(t.s(11.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xf5f5f7))
+                                        .truncate()
                                         .child(preview_lbl),
                                 )
                             },
@@ -5514,7 +5963,7 @@ mod tests {
 
     #[test]
     fn shortcuts_cheat_sheet_covers_all_pro_controls() {
-        assert_eq!(CINEMA_SHORTCUT_ROWS.len(), 11);
+        assert_eq!(CINEMA_SHORTCUT_ROWS.len(), 13);
         let keys: Vec<&str> = CINEMA_SHORTCUT_ROWS
             .iter()
             .flat_map(|&((lk, _), (rk, _))| [lk, rk])
@@ -5529,6 +5978,10 @@ mod tests {
             "S",
             "G / H",
             "Shift + G",
+            "Shift + D",
+            "F12 / Ctrl+Shift+S",
+            "Shift + F12",
+            "PgUp / PgDn",
             "A",
             "V",
             "Z",
@@ -5541,6 +5994,61 @@ mod tests {
                 "Missing expected shortcut keycap: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn settings_audio_summary_and_delay_format_cleanly() {
+        assert_eq!(format_audio_delay_label(0.0), "0 ms");
+        assert_eq!(format_audio_delay_label(0.050), "+50 ms");
+        assert_eq!(format_audio_delay_label(-0.150), "-150 ms");
+
+        assert_eq!(
+            format_settings_audio_summary("EN · EAC3".to_string(), false, 0.0),
+            "EN · EAC3"
+        );
+        assert_eq!(
+            format_settings_audio_summary("EN · EAC3".to_string(), true, 0.002),
+            "EN · EAC3 · Gece"
+        );
+        assert_eq!(
+            format_settings_audio_summary("EN · EAC3".to_string(), false, 0.050),
+            "EN · EAC3 · +50ms"
+        );
+        assert_eq!(
+            format_settings_audio_summary("EN · EAC3".to_string(), true, -0.100),
+            "EN · EAC3 · Gece · -100ms"
+        );
+    }
+
+    #[test]
+    fn seek_hover_label_includes_active_chapter_title() {
+        let chapters = vec![
+            MpvChapter {
+                title: "Soğuk Açılış".to_string(),
+                time: 0.0,
+            },
+            MpvChapter {
+                title: "Sığınak &amp; Düğün".to_string(),
+                time: 420.0,
+            },
+            MpvChapter {
+                title: "   ".to_string(),
+                time: 900.0,
+            },
+        ];
+
+        assert_eq!(
+            format_seek_hover_label(&[], 125.0, false),
+            ("02:05".to_string(), false)
+        );
+        assert_eq!(
+            format_seek_hover_label(&chapters, 430.0, false),
+            ("07:10 · Sığınak & Düğün".to_string(), true)
+        );
+        assert_eq!(
+            format_seek_hover_label(&chapters, 950.0, true),
+            ("00:15:50".to_string(), false)
+        );
     }
 
     #[test]

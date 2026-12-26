@@ -1,7 +1,7 @@
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
 
 use crate::api::discover::DiscoverTheme;
-use crate::app::{AetherApp, Route, SettingsTab};
+use crate::app::{AetherApp, OpenDropdown, Route, SettingsTab};
 use crate::core::config::{ThemeId, UiScale};
 use crate::core::library::LibraryFilterTab;
 use crate::ui::theme::ThemeTokens;
@@ -10,6 +10,8 @@ use crate::ui::theme::ThemeTokens;
 pub enum PaletteAction {
     Navigate(Route),
     OpenSettingsTab(SettingsTab),
+    OpenLibraryStats,
+    CheckForUpdates,
     ToggleAlwaysOnTop,
     OpenDiscoverTheme(DiscoverTheme),
     SetTheme(ThemeId),
@@ -41,9 +43,43 @@ fn fold_palette_text(raw: &str) -> String {
         .collect()
 }
 
-/// Builds static searchable settings, window, and quick theme discovery commands.
+/// Builds static primary navigation route commands.
+fn build_primary_route_items() -> Vec<PaletteItem> {
+    let routes = [
+        ("Ana Sayfa", "Sinema vitrini, Top 10 ve öne çıkanlar", Route::Home),
+        ("Keşfet", "Ruh hali şeridi ve çok boyutlu katalog filtreleri", Route::Discover),
+        ("Yayın Takvimi", "Takip ettiğin dizilerin yeni ve yaklaşan bölümleri", Route::Calendar),
+        ("Arama", "Çok kaynaklı canlı film, dizi ve IMDb araması", Route::Search),
+        ("Kütüphane", "Stremio bulut senkronizasyonu ve özel listeler", Route::Library),
+        ("Eklentiler", "Sağlık taraması ve Stremio eklenti yönetimi", Route::Addons),
+        ("Ayarlar", "Temalar, ölçek, oynatma ve yedekleme", Route::Settings),
+    ];
+    routes
+        .into_iter()
+        .map(|(title, sub, route)| PaletteItem {
+            title: title.to_string(),
+            category: "Gezinme",
+            subtitle: sub.to_string(),
+            action: PaletteAction::Navigate(route),
+        })
+        .collect()
+}
+
+/// Builds static searchable settings, window, stats, updater, and quick theme discovery commands.
 fn build_quick_shortcut_items() -> Vec<PaletteItem> {
     vec![
+        PaletteItem {
+            title: "İzleme İstatistikleri".to_string(),
+            category: "Kütüphane",
+            subtitle: "Toplam izleme süresi, tür dağılımı ve kişisel puan özeti".to_string(),
+            action: PaletteAction::OpenLibraryStats,
+        },
+        PaletteItem {
+            title: "Güncellemeleri Kontrol Et".to_string(),
+            category: "Sistem",
+            subtitle: "GitHub Releases üzerinden yeni AetherPlayer sürümünü denetle".to_string(),
+            action: PaletteAction::CheckForUpdates,
+        },
         PaletteItem {
             title: "AI Altyazı Ayarları".to_string(),
             category: "Ayarlar",
@@ -107,22 +143,7 @@ pub fn build_palette_items(app: &AetherApp) -> Vec<PaletteItem> {
     let mut items = Vec::new();
 
     // 1. Primary Routes
-    let routes = [
-        ("Ana Sayfa", "Sinema vitrini, Top 10 ve öne çıkanlar", Route::Home),
-        ("Keşfet", "Ruh hali şeridi ve çok boyutlu katalog filtreleri", Route::Discover),
-        ("Arama", "Çok kaynaklı canlı film, dizi ve IMDb araması", Route::Search),
-        ("Kütüphane", "Stremio bulut senkronizasyonu ve özel listeler", Route::Library),
-        ("Eklentiler", "Sağlık taraması ve Stremio eklenti yönetimi", Route::Addons),
-        ("Ayarlar", "Temalar, ölçek, oynatma ve yedekleme", Route::Settings),
-    ];
-    for (title, sub, route) in routes {
-        items.push(PaletteItem {
-            title: title.to_string(),
-            category: "Gezinme",
-            subtitle: sub.to_string(),
-            action: PaletteAction::Navigate(route),
-        });
-    }
+    items.extend(build_primary_route_items());
 
     // 2. Direct Settings Tabs, Window Pin & Theme Discovery Jumps
     items.extend(build_quick_shortcut_items());
@@ -279,6 +300,15 @@ pub fn execute_palette_action(
     match action {
         PaletteAction::Navigate(route) => app.navigate(route, cx),
         PaletteAction::OpenSettingsTab(tab) => app.open_settings_tab(tab, cx),
+        PaletteAction::OpenLibraryStats => {
+            app.navigate(Route::Library, cx);
+            app.open_dropdown = OpenDropdown::LibraryStatsModal;
+            cx.notify();
+        }
+        PaletteAction::CheckForUpdates => {
+            app.open_settings_tab(SettingsTab::BackupSystem, cx);
+            app.check_for_app_updates(cx);
+        }
         PaletteAction::ToggleAlwaysOnTop => app.toggle_always_on_top(cx),
         PaletteAction::OpenDiscoverTheme(theme) => {
             app.open_discover_theme_preset(theme, "all", cx);
@@ -513,14 +543,27 @@ pub fn render_command_palette(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_quick_shortcut_items, fold_palette_text, PaletteAction};
+    use super::{
+        build_primary_route_items, build_quick_shortcut_items, fold_palette_text, PaletteAction,
+    };
     use crate::api::discover::DiscoverTheme;
-    use crate::app::SettingsTab;
+    use crate::app::{Route, SettingsTab};
 
     #[test]
     fn command_palette_includes_all_settings_pin_and_theme_shortcuts() {
+        let routes = build_primary_route_items();
+        assert!(
+            routes
+                .iter()
+                .any(|item| item.title == "Yayın Takvimi"
+                    && item.action == PaletteAction::Navigate(Route::Calendar)),
+            "missing command palette route item: Yayın Takvimi"
+        );
+
         let shortcuts = build_quick_shortcut_items();
         let expected = [
+            ("İzleme İstatistikleri", PaletteAction::OpenLibraryStats),
+            ("Güncellemeleri Kontrol Et", PaletteAction::CheckForUpdates),
             ("AI Altyazı Ayarları", PaletteAction::OpenSettingsTab(SettingsTab::AiSubtitles)),
             ("Görünüm & Tema Ayarları", PaletteAction::OpenSettingsTab(SettingsTab::Appearance)),
             ("Oynatma & GPU Ayarları", PaletteAction::OpenSettingsTab(SettingsTab::PlaybackGpu)),
@@ -546,6 +589,14 @@ mod tests {
     fn turkish_palette_search_folding_matches_dotted_i_cleanly() {
         assert_eq!(fold_palette_text("İntro"), "intro");
         assert_eq!(fold_palette_text("AI Altyazı"), "ai altyazı");
+        assert_eq!(
+            fold_palette_text("İzleme İstatistikleri"),
+            "izleme istatistikleri"
+        );
+        assert!(fold_palette_text("Yayın Takvimi").contains(&fold_palette_text("takvim")));
+        assert!(
+            fold_palette_text("Güncellemeleri Kontrol Et").contains(&fold_palette_text("güncel"))
+        );
         assert!(fold_palette_text("Psikolojik Gerilim Keşfet").contains(&fold_palette_text("psikolojik")));
     }
 }

@@ -283,10 +283,18 @@ pub struct AdvancedDiscoverQuery {
     /// `"movie"`, `"series"`, or `"all"`.
     pub media_type: String,
     pub genre: Option<String>,
+    /// Optional additional IMDb genres:
+    /// - Combined with `genre` into `allGenreIds` when `genre` is `Some(...)`.
+    /// - Sent as `anyGenreIds` when `genre` is `None`.
+    #[serde(default)]
+    pub extra_genres: Vec<String>,
     pub theme: Option<DiscoverTheme>,
     pub custom_keyword: Option<String>,
     pub year_range: DiscoverYearRange,
     pub min_imdb: Option<f32>,
+    /// Optional explicit IMDb `ratingsCountRange.min` override (e.g. `Some(5000)` for taste rails).
+    #[serde(default)]
+    pub min_votes_override: Option<u64>,
     pub sort: DiscoverSort,
     pub after_cursor: Option<String>,
     pub limit: usize,
@@ -297,10 +305,12 @@ impl Default for AdvancedDiscoverQuery {
         Self {
             media_type: "all".to_string(),
             genre: None,
+            extra_genres: Vec::new(),
             theme: None,
             custom_keyword: None,
             year_range: DiscoverYearRange::All,
             min_imdb: None,
+            min_votes_override: None,
             sort: DiscoverSort::Recommended,
             after_cursor: None,
             limit: IMDB_DISCOVER_DEFAULT_LIMIT,
@@ -1151,6 +1161,11 @@ fn normalized_query_cache_key(query: &AdvancedDiscoverQuery) -> String {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let extra_genres = sanitize_genre_list(&query.extra_genres, 8)
+        .into_iter()
+        .map(|g| g.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(",");
     let theme = query.theme.map(|t| t.id_str()).unwrap_or_default();
     let kw = query
         .custom_keyword
@@ -1162,10 +1177,14 @@ fn normalized_query_cache_key(query: &AdvancedDiscoverQuery) -> String {
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|v| format!("{:.1}", v))
         .unwrap_or_default();
+    let min_votes = query
+        .min_votes_override
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let cursor = query.after_cursor.as_deref().map(str::trim).unwrap_or_default();
     let limit = query.limit.clamp(1, 50);
     format!(
-        "mt={mt}|g={genre}|th={theme}|kw={kw}|yr={:?}|imdb={min_imdb}|sort={:?}|cur={cursor}|lim={limit}",
+        "mt={mt}|g={genre}|eg={extra_genres}|th={theme}|kw={kw}|yr={:?}|imdb={min_imdb}|mv={min_votes}|sort={:?}|cur={cursor}|lim={limit}",
         query.year_range, query.sort
     )
 }
@@ -1388,6 +1407,26 @@ fn sort_to_imdb_graphql(sort: DiscoverSort) -> Value {
     }
 }
 
+fn sanitize_genre_list(genres: &[String], max_count: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in genres {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+            if out.len() >= max_count {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Builds the exact verified `advancedTitleSearch` GraphQL `variables` payload for `query`.
 pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value {
     let first = query.limit.clamp(1, 50) as i64;
@@ -1405,13 +1444,14 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(String::from);
+    let clean_extra_genres = sanitize_genre_list(&query.extra_genres, 8);
 
     let mut any_keywords: Vec<String> = Vec::new();
     let mut any_genres: Vec<String> = Vec::new();
 
     if let Some(theme) = query.theme {
         let theme_genres = theme.imdb_any_genres();
-        if !theme_genres.is_empty() && explicit_genre.is_none() {
+        if !theme_genres.is_empty() && explicit_genre.is_none() && clean_extra_genres.is_empty() {
             for &g in theme_genres {
                 if !any_genres.iter().any(|x| x.eq_ignore_ascii_case(g)) {
                     any_genres.push(g.to_string());
@@ -1438,7 +1478,7 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
                     any_keywords.push(kw);
                 }
             }
-            if explicit_genre.is_none() && any_keywords.is_empty() {
+            if explicit_genre.is_none() && clean_extra_genres.is_empty() && any_keywords.is_empty() {
                 for g in concept.imdb_genres {
                     if !any_genres.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
                         any_genres.push(g);
@@ -1456,13 +1496,37 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
         }
     }
 
+    let mut has_multi_genre_intersection = false;
     if let Some(g) = explicit_genre {
-        constraints.insert("genreConstraint".to_string(), json!({ "allGenreIds": [g] }));
-    } else if !any_genres.is_empty() {
+        let mut all_genres = vec![g];
+        for extra in &clean_extra_genres {
+            if !all_genres
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(extra))
+            {
+                all_genres.push(extra.clone());
+            }
+        }
+        has_multi_genre_intersection = all_genres.len() > 1;
         constraints.insert(
             "genreConstraint".to_string(),
-            json!({ "anyGenreIds": any_genres }),
+            json!({ "allGenreIds": all_genres }),
         );
+    } else {
+        for extra in &clean_extra_genres {
+            if !any_genres
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(extra))
+            {
+                any_genres.push(extra.clone());
+            }
+        }
+        if !any_genres.is_empty() {
+            constraints.insert(
+                "genreConstraint".to_string(),
+                json!({ "anyGenreIds": any_genres }),
+            );
+        }
     }
 
     if !any_keywords.is_empty() {
@@ -1481,24 +1545,26 @@ pub fn build_advanced_discover_variables(query: &AdvancedDiscoverQuery) -> Value
 
     // Sensible vote-count floor prevents 0-vote / 3-vote noise from polluting results.
     let is_narrow = query.theme.is_some()
+        || has_multi_genre_intersection
         || query
             .custom_keyword
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
     let is_very_recent = matches!(query.year_range, DiscoverYearRange::Recent2025_2026);
-    let min_imdb_clean = query
+    let min_imdb_clean: Option<f64> = query
         .min_imdb
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| (v.clamp(1.0, 9.9) * 10.0).round() / 10.0);
+        .map(|v| (((v as f64).clamp(1.0, 9.9) * 10.0).round()) / 10.0);
 
     let mut rating_constraint = Map::new();
     if let Some(min_r) = min_imdb_clean {
         rating_constraint.insert("aggregateRatingRange".to_string(), json!({ "min": min_r }));
     }
 
-    let min_votes: Option<u64> = if min_imdb_clean.is_some() || query.sort == DiscoverSort::ImdbDesc
-    {
+    let min_votes: Option<u64> = if let Some(override_votes) = query.min_votes_override {
+        (override_votes > 0).then_some(override_votes)
+    } else if min_imdb_clean.is_some() || query.sort == DiscoverSort::ImdbDesc {
         Some(if is_very_recent {
             if is_narrow {
                 300
@@ -1596,7 +1662,18 @@ fn format_discover_source_label(query: &AdvancedDiscoverQuery) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
     {
-        return format!("IMDb · {g}");
+        let extras = sanitize_genre_list(&query.extra_genres, 3);
+        let mut labels = vec![g.to_string()];
+        for eg in extras {
+            if !labels.iter().any(|x| x.eq_ignore_ascii_case(&eg)) {
+                labels.push(eg);
+            }
+        }
+        return format!("IMDb · {}", labels.join(" + "));
+    }
+    let extras = sanitize_genre_list(&query.extra_genres, 3);
+    if !extras.is_empty() {
+        return format!("IMDb · {}", extras.join(" · "));
     }
     "IMDb Gelişmiş".to_string()
 }
@@ -1797,6 +1874,160 @@ pub async fn fetch_imdb_advanced_discover(
     Ok(page)
 }
 
+/// Builds the primary taste-discovery query (`allGenreIds: [g1, g2]`, `min_imdb: 7.4`,
+/// `min_votes: 5000`, `limit: 40`) for [`fetch_personalized_recommendations`].
+pub fn build_personalized_primary_query(
+    top_genres: &[String],
+    preferred_era: Option<DiscoverYearRange>,
+    media_type: &str,
+) -> Option<AdvancedDiscoverQuery> {
+    let clean = sanitize_genre_list(top_genres, 2);
+    let primary_genre = clean.first()?.clone();
+    let extra_genres = clean.into_iter().skip(1).collect();
+    Some(AdvancedDiscoverQuery {
+        media_type: normalize_media_type(media_type).to_string(),
+        genre: Some(primary_genre),
+        extra_genres,
+        theme: None,
+        custom_keyword: None,
+        year_range: preferred_era.unwrap_or(DiscoverYearRange::All),
+        min_imdb: Some(7.4),
+        min_votes_override: Some(5_000),
+        sort: DiscoverSort::Recommended,
+        after_cursor: None,
+        limit: 40,
+    })
+}
+
+/// Builds the broadened fallback taste query (`anyGenreIds: [g1, g2, ...]`, `year_range: All`,
+/// `min_imdb: 7.4`, `min_votes: 5000`, `limit: 40`) used whenever primary filtering yields `< 10` items.
+pub fn build_personalized_fallback_query(
+    top_genres: &[String],
+    media_type: &str,
+) -> Option<AdvancedDiscoverQuery> {
+    let clean = sanitize_genre_list(top_genres, 3);
+    if clean.is_empty() {
+        return None;
+    }
+    Some(AdvancedDiscoverQuery {
+        media_type: normalize_media_type(media_type).to_string(),
+        genre: None,
+        extra_genres: clean,
+        theme: None,
+        custom_keyword: None,
+        year_range: DiscoverYearRange::All,
+        min_imdb: Some(7.4),
+        min_votes_override: Some(5_000),
+        sort: DiscoverSort::Recommended,
+        after_cursor: None,
+        limit: 40,
+    })
+}
+
+fn build_normalized_exclude_set(exclude_ids: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::with_capacity(exclude_ids.len() * 2);
+    for raw in exclude_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.insert(trimmed.to_ascii_lowercase());
+        if let Some(imdb) = extract_imdb_id(trimmed) {
+            out.insert(imdb.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn filter_personalized_candidates(
+    items: Vec<MetaSummary>,
+    normalized_excludes: &HashSet<String>,
+    seen_ids: &mut HashSet<String>,
+) -> Vec<MetaSummary> {
+    let mut out = Vec::new();
+    for item in items {
+        let raw_lower = item.id.trim().to_ascii_lowercase();
+        let canonical = extract_imdb_id(&item.id)
+            .map(|tt| tt.to_ascii_lowercase())
+            .unwrap_or_else(|| raw_lower.clone());
+        if canonical.is_empty()
+            || normalized_excludes.contains(&raw_lower)
+            || normalized_excludes.contains(&canonical)
+        {
+            continue;
+        }
+        if seen_ids.insert(canonical) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Fetches personalized recommendations tailored to the local `TasteProfile`:
+/// 1. Runs primary `allGenreIds` (`min_imdb: 7.4`, `min_votes: 5000`, `limit: 40`, respecting `preferred_era`).
+/// 2. Excludes all IDs in `exclude_ids` (handling raw & IMDb `tt...` variants).
+/// 3. If fewer than `10` candidates remain, automatically falls back to `anyGenreIds` (dropping era
+///    restriction) and appends deduplicated matches so personalized rails are never sparse or empty.
+pub async fn fetch_personalized_recommendations(
+    top_genres: &[String],
+    preferred_era: Option<DiscoverYearRange>,
+    media_type: &str,
+    exclude_ids: &HashSet<String>,
+    limit: usize,
+) -> Result<Vec<MetaSummary>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(primary_q) = build_personalized_primary_query(top_genres, preferred_era, media_type)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let normalized_excludes = build_normalized_exclude_set(exclude_ids);
+    let mut seen_ids = HashSet::new();
+    let mut results = Vec::new();
+    let mut primary_err: Option<anyhow::Error> = None;
+
+    match fetch_imdb_advanced_discover(&primary_q).await {
+        Ok(page) => {
+            results.extend(filter_personalized_candidates(
+                page.items,
+                &normalized_excludes,
+                &mut seen_ids,
+            ));
+        }
+        Err(err) => {
+            primary_err = Some(err);
+        }
+    }
+
+    if results.len() < 10 {
+        if let Some(fallback_q) = build_personalized_fallback_query(top_genres, media_type) {
+            match fetch_imdb_advanced_discover(&fallback_q).await {
+                Ok(page) => {
+                    results.extend(filter_personalized_candidates(
+                        page.items,
+                        &normalized_excludes,
+                        &mut seen_ids,
+                    ));
+                }
+                Err(fb_err) => {
+                    if let Some(p_err) = primary_err {
+                        return Err(anyhow!(
+                            "personalized recommendations failed (primary: {p_err}; fallback: {fb_err})"
+                        ));
+                    }
+                }
+            }
+        } else if let Some(p_err) = primary_err {
+            return Err(p_err);
+        }
+    }
+
+    results.truncate(limit);
+    Ok(results)
+}
+
 /// Runs smart concept-aware search:
 /// - Detects 50+ Turkish & English topic/theme phrases (`"post apokaliptik diziler"`, `"kıyamet sonrası"`,
 ///   `"zaman yolculuğu"`, `"vampir"`, `"seri katil"`, `"mafya"`, etc.) via [`resolve_concept_keywords`].
@@ -1844,6 +2075,7 @@ pub async fn search_smart_with_concepts(
         sort: DiscoverSort::Recommended,
         after_cursor: None,
         limit: 40,
+        ..Default::default()
     };
 
     let (concept_res, multi_res) = tokio::join!(
@@ -2045,6 +2277,7 @@ mod tests {
             sort: DiscoverSort::Recommended,
             after_cursor: Some("cursor_abc".to_string()),
             limit: 48,
+            ..Default::default()
         };
         let vars = build_advanced_discover_variables(&query);
         assert_eq!(vars["first"], 48);
@@ -2164,6 +2397,146 @@ mod tests {
         );
         assert_eq!(mad_max.release_info.as_deref(), Some("2015"));
         assert_eq!(mad_max.runtime.as_deref(), Some("120 min"));
+    }
+
+    #[test]
+    fn multi_genre_all_and_any_variables_cache_keys_and_personalized_filtering() {
+        let top = vec![
+            "Sci-Fi".to_string(),
+            "Thriller".to_string(),
+            "Mystery".to_string(),
+        ];
+
+        // Primary personalized query uses allGenreIds (top 2), era, min_imdb 7.4, min_votes 5000, limit 40
+        let primary_q = build_personalized_primary_query(
+            &top,
+            Some(DiscoverYearRange::Decade2020s),
+            "series",
+        )
+        .expect("primary query");
+        let primary_vars = build_advanced_discover_variables(&primary_q);
+        assert_eq!(primary_vars["first"], 40);
+        assert_eq!(
+            primary_vars["constraints"]["genreConstraint"]["allGenreIds"],
+            json!(["Sci-Fi", "Thriller"])
+        );
+        assert_eq!(
+            primary_vars["constraints"]["userRatingsConstraint"]["aggregateRatingRange"]["min"],
+            7.4
+        );
+        assert_eq!(
+            primary_vars["constraints"]["userRatingsConstraint"]["ratingsCountRange"]["min"],
+            5000
+        );
+        assert_eq!(
+            primary_vars["constraints"]["releaseDateConstraint"]["releaseDateRange"]["start"],
+            "2020-01-01"
+        );
+
+        // Fallback personalized query uses anyGenreIds (up to 3), drops era restriction
+        let fallback_q =
+            build_personalized_fallback_query(&top, "series").expect("fallback query");
+        let fallback_vars = build_advanced_discover_variables(&fallback_q);
+        assert_eq!(
+            fallback_vars["constraints"]["genreConstraint"]["anyGenreIds"],
+            json!(["Sci-Fi", "Thriller", "Mystery"])
+        );
+        assert!(fallback_vars["constraints"]
+            .get("releaseDateConstraint")
+            .is_none());
+        assert_eq!(
+            fallback_vars["constraints"]["userRatingsConstraint"]["ratingsCountRange"]["min"],
+            5000
+        );
+
+        // Cache keys stay distinct between single-genre, allGenreIds, anyGenreIds, and min_votes_override
+        let single_q = AdvancedDiscoverQuery {
+            media_type: "series".to_string(),
+            genre: Some("Sci-Fi".to_string()),
+            min_imdb: Some(7.4),
+            limit: 40,
+            ..Default::default()
+        };
+        let k_single = normalized_query_cache_key(&single_q);
+        let k_primary = normalized_query_cache_key(&primary_q);
+        let k_fallback = normalized_query_cache_key(&fallback_q);
+        assert_ne!(k_single, k_primary);
+        assert_ne!(k_primary, k_fallback);
+        assert_ne!(k_single, k_fallback);
+
+        // Backwards-compatible serde deserialization without new optional fields
+        let legacy_json = json!({
+            "media_type": "movie",
+            "genre": "Drama",
+            "theme": null,
+            "custom_keyword": null,
+            "year_range": "all",
+            "min_imdb": 7.0,
+            "sort": "recommended",
+            "after_cursor": null,
+            "limit": 24
+        });
+        let legacy_q: AdvancedDiscoverQuery =
+            serde_json::from_value(legacy_json).expect("legacy query deser");
+        assert!(legacy_q.extra_genres.is_empty());
+        assert_eq!(legacy_q.min_votes_override, None);
+
+        // Exclude filtering strips watched library IDs (both bare tt-id and prefixed) & deduplicates
+        let mk_item = |id: &str, name: &str| MetaSummary {
+            id: id.to_string(),
+            media_type: "series".to_string(),
+            name: name.to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: None,
+            imdb_rating: Some("8.2".to_string()),
+            genres: vec!["Sci-Fi".to_string()],
+            runtime: None,
+        };
+        let mut excludes = HashSet::new();
+        excludes.insert("tt1111111".to_string());
+        excludes.insert("series:tt2222222".to_string());
+        let norm_ex = build_normalized_exclude_set(&excludes);
+        let mut seen = HashSet::new();
+        let filtered = filter_personalized_candidates(
+            vec![
+                mk_item("tt1111111", "Watched Show 1"),
+                mk_item("tt2222222", "Watched Show 2"),
+                mk_item("tt3333333", "Fresh Pick"),
+                mk_item("tt3333333", "Fresh Pick Dup"),
+            ],
+            &norm_ex,
+            &mut seen,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "tt3333333");
+    }
+
+    #[test]
+    #[ignore = "live network smoke test for personalized taste recommendations"]
+    fn live_personalized_recommendations_smoke() {
+        let rt = crate::tokio_runtime();
+        clear_discover_cache();
+        let top_genres = vec!["Sci-Fi".to_string(), "Thriller".to_string()];
+        let mut exclude = HashSet::new();
+        exclude.insert("tt1856101".to_string()); // Blade Runner 2049
+        let recs = rt
+            .block_on(fetch_personalized_recommendations(
+                &top_genres,
+                None,
+                "all",
+                &exclude,
+                20,
+            ))
+            .expect("live personalized recommendations");
+        assert!(
+            recs.len() >= 10,
+            "expected >= 10 personalized recommendations, got {}",
+            recs.len()
+        );
+        assert!(recs.iter().all(|m| m.id != "tt1856101"));
     }
 
     #[test]

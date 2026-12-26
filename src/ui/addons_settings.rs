@@ -9,6 +9,7 @@ use crate::core::config::{
     AiSubtitleProvider, AiSubtitleTone, HoverDelayMode, PreferredLang, StreamProfile,
     SubtitleStylePreset, ThemeId, UiScale,
 };
+use crate::core::updater::{UpdateCheckOutcome, APP_VERSION};
 use crate::ui::image_cache::DEFAULT_MAX_IMAGES;
 use crate::ui::render_text_tab;
 use crate::ui::theme::ThemeTokens;
@@ -1774,6 +1775,8 @@ fn render_settings_backup_system_tab(
 ) -> AnyElement {
     let hover_bg = t.bg_surface_hover;
     let cta_hover = t.cta_bg_hover;
+    let text_primary = t.text_primary;
+    let accent = t.accent;
     let ram_summary = format_ram_cache_summary(app.ram_image_cache_len(cx));
     let disk_summary = format_disk_cache_summary(app.disk_cache_stats.as_ref());
 
@@ -1783,6 +1786,7 @@ fn render_settings_backup_system_tab(
         .as_deref()
         .unwrap_or("libmpv-2.dll sistem yolunda bulunamadı");
     let ffmpeg_ready = app.ffmpeg_available;
+    let update_busy = app.update_check_busy;
 
     div()
         .flex()
@@ -1802,52 +1806,169 @@ fn render_settings_backup_system_tab(
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(t.s(14.0))
-                        .child(if let Some(logo) = app.brand_logo.clone() {
-                            img(logo)
-                                .w(t.s(44.0))
-                                .h(t.s(44.0))
-                                .rounded(px(11.0))
-                                .object_fit(ObjectFit::Cover)
-                                .into_any_element()
-                        } else {
-                            div()
-                                .w(t.s(44.0))
-                                .h(t.s(44.0))
-                                .rounded(px(11.0))
-                                .bg(t.bg_surface)
-                                .border_1()
-                                .border_color(t.border_strong)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(t.s(18.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.text_primary)
-                                .child("A")
-                                .into_any_element()
-                        })
+                        .flex_col()
+                        .gap(t.s(10.0))
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.s(14.0))
                                 .child(
                                     div()
-                                        .text_size(t.s(16.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(t.text_primary)
-                                        .child("AetherPlayer GPUI"),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(t.s(14.0))
+                                        .child(if let Some(logo) = app.brand_logo.clone() {
+                                            img(logo)
+                                                .w(t.s(44.0))
+                                                .h(t.s(44.0))
+                                                .rounded(px(11.0))
+                                                .object_fit(ObjectFit::Cover)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w(t.s(44.0))
+                                                .h(t.s(44.0))
+                                                .rounded(px(11.0))
+                                                .bg(t.bg_surface)
+                                                .border_1()
+                                                .border_color(t.border_strong)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(t.s(18.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child("A")
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(16.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.text_primary)
+                                                        .child("AetherPlayer GPUI"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.0))
+                                                        .text_color(t.text_secondary)
+                                                        .child(format!(
+                                                            "v{APP_VERSION} · Rust + GPUI 0.3.0 Direct3D 11"
+                                                        )),
+                                                ),
+                                        ),
                                 )
+                                // Right-aligned quiet GitHub Releases update checker button
                                 .child(
                                     div()
+                                        .id("settings-check-updates-btn")
+                                        .h(t.s(32.0))
+                                        .px(t.s(14.0))
+                                        .rounded(t.pill_radius())
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .text_size(t.s(12.0))
-                                        .text_color(t.text_secondary)
-                                        .child("Rust + GPUI 0.3.0 Direct3D 11"),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if update_busy {
+                                            t.text_muted
+                                        } else {
+                                            t.text_primary
+                                        })
+                                        .when(!update_busy, |btn| {
+                                            btn.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.update_check_busy {
+                                                this.check_for_app_updates(cx);
+                                            }
+                                        }))
+                                        .child(if update_busy {
+                                            "Kontrol ediliyor..."
+                                        } else {
+                                            "Güncellemeleri Kontrol Et"
+                                        }),
                                 ),
-                        ),
+                        )
+                        // Clean inline update check outcome
+                        .when_some(app.update_check_outcome.as_ref(), |col, outcome| {
+                            col.child(match outcome {
+                                UpdateCheckOutcome::UpToDate { .. } => div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(t.status_ok),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .child("Güncel"),
+                                    )
+                                    .into_any_element(),
+                                UpdateCheckOutcome::UpdateAvailable(info) => {
+                                    let dl_url = info.html_url.clone();
+                                    let label = format!(
+                                        "Yeni sürüm mevcut: {} · İndir →",
+                                        info.tag_name
+                                    );
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-update-download-link")
+                                                .text_size(t.s(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.text_color(accent).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_release_download_url(
+                                                        dl_url.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(label),
+                                        )
+                                        .into_any_element()
+                                }
+                                UpdateCheckOutcome::Unavailable => div()
+                                    .text_size(t.s(12.0))
+                                    .text_color(t.text_muted)
+                                    .child("Şu an kontrol edilemedi")
+                                    .into_any_element(),
+                            })
+                        }),
                 )
                 .child(
                     div()
@@ -1857,37 +1978,120 @@ fn render_settings_backup_system_tab(
                         .flex()
                         .flex_col()
                         .gap(t.s(10.0))
-                        // libmpv engine row
+                        // libmpv engine row + fresh-PC inline setup helper when missing
                         .child(
                             div()
                                 .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(t.s(12.0))
+                                .flex_col()
+                                .gap(t.s(7.0))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
                                         .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(t.s(12.0))
                                         .child(
                                             div()
-                                                .text_size(t.s(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text_primary)
-                                                .child("libmpv Video Motoru"),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(t.text_primary)
+                                                        .child("libmpv Video Motoru"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(11.0))
+                                                        .text_color(t.text_muted)
+                                                        .truncate()
+                                                        .child(mpv_path_label.to_string()),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(t.s(11.0))
-                                                .text_color(t.text_muted)
-                                                .truncate()
-                                                .child(mpv_path_label.to_string()),
-                                        ),
+                                        .child(render_readiness_tag(mpv_ready, t)),
                                 )
-                                .child(render_readiness_tag(mpv_ready, t)),
+                                .when(!mpv_ready, |col| {
+                                    col.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(t.s(11.5))
+                                                    .text_color(t.text_muted)
+                                                    .child("libmpv-2.dll dosyasını indirip aether-gpui.exe yanına kopyalayın veya Stremio kurun."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(t.s(14.0))
+                                                    .child(
+                                                        div()
+                                                            .id("settings-libmpv-download")
+                                                            .text_size(t.s(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_primary)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.text_color(accent).underline()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.open_libmpv_download_page(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("libmpv İndir →"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-libmpv-open-dir")
+                                                            .text_size(t.s(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_secondary)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.text_color(text_primary)
+                                                                    .underline()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.open_app_install_dir(cx);
+                                                                },
+                                                            ))
+                                                            .child("Klasörü Aç"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-libmpv-rescan")
+                                                            .text_size(t.s(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_secondary)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.text_color(text_primary)
+                                                                    .underline()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.refresh_libmpv_status(cx);
+                                                                },
+                                                            ))
+                                                            .child("Yeniden Tara"),
+                                                    ),
+                                            ),
+                                    )
+                                }),
                         )
                         // FFmpeg engine row
                         .child(

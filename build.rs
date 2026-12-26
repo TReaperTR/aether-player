@@ -290,6 +290,9 @@ fn main() {
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
         let res_path = out_dir.join("aether_resources.res");
         fs::write(&res_path, res_bytes).expect("failed to write Windows resources .res");
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg=/MANIFEST:NO");
+        }
         println!("cargo:rustc-link-arg={}", res_path.display());
     }
 }

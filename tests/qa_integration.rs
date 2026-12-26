@@ -24,6 +24,8 @@ fn tokio_runtime() -> &'static tokio::runtime::Runtime {
 mod api {
     #[path = "../../src/api/discover.rs"]
     pub mod discover;
+    #[path = "../../src/api/person.rs"]
+    pub mod person;
     #[path = "../../src/api/stremio.rs"]
     pub mod stremio;
     #[path = "../../src/api/trailer.rs"]
@@ -36,6 +38,8 @@ mod api {
 mod core {
     #[path = "../../src/core/ai_subtitles.rs"]
     pub mod ai_subtitles;
+    #[path = "../../src/core/calendar.rs"]
+    pub mod calendar;
     #[path = "../../src/core/config.rs"]
     pub mod config;
     #[path = "../../src/core/library.rs"]
@@ -44,8 +48,12 @@ mod core {
     pub mod stream_ranker;
     #[path = "../../src/core/subtitles.rs"]
     pub mod subtitles;
+    #[path = "../../src/core/taste.rs"]
+    pub mod taste;
     #[path = "../../src/core/translate.rs"]
     pub mod translate;
+    #[path = "../../src/core/updater.rs"]
+    pub mod updater;
 }
 
 #[allow(dead_code, unused_imports)]
@@ -122,6 +130,8 @@ fn ui_and_app_contain_zero_unicode_emojis() {
         "src/ui/preview_drawer.rs",
         "src/ui/hover_stage.rs",
         "src/ui/reviews.rs",
+        "src/ui/calendar.rs",
+        "src/ui/person_drawer.rs",
     ] {
         let p = root.join(rel);
         assert!(
@@ -4002,6 +4012,7 @@ fn live_imdb_advanced_discover_post_apocalyptic_and_turkish_concept_search() {
             sort: DiscoverSort::Recommended,
             after_cursor: None,
             limit: 24,
+            ..Default::default()
         };
         let t_series = Instant::now();
         let series_page = fetch_imdb_advanced_discover(&series_q)
@@ -4089,6 +4100,7 @@ fn live_imdb_advanced_discover_post_apocalyptic_and_turkish_concept_search() {
             sort: DiscoverSort::Recommended,
             after_cursor: None,
             limit: 24,
+            ..Default::default()
         };
         let movie_page = fetch_imdb_advanced_discover(&movie_q)
             .await
@@ -4393,10 +4405,12 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
     assert!(is_text_subtitle_codec(Some("webvtt")));
     assert!(!is_text_subtitle_codec(Some("hdmv_pgs_subtitle")));
     assert!(!is_text_subtitle_codec(Some("dvd_subtitle")));
-    assert!(
-        discover_ffmpeg_path().is_some(),
-        "Expected local Stremio ffmpeg.exe to be discovered for embedded subtitle extraction"
-    );
+    if std::env::var_os("CI").is_none() {
+        assert!(
+            discover_ffmpeg_path().is_some(),
+            "Expected local Stremio ffmpeg.exe to be discovered for embedded subtitle extraction"
+        );
+    }
 
     // 3. Verify explicit unconfigured provider returns NotConfigured (NEVER falls back to Google Translate)
     let rt = tokio_runtime();
@@ -5224,5 +5238,739 @@ fn cinema_player_anti_ai_slop_redesign_invariants() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn v020_calendar_taste_watch_stats_and_person_invariants() {
+    use api::person::{
+        localize_profession_tr, parse_imdb_person_response, resize_imdb_portrait_url,
+    };
+    use api::stremio::{EpisodeInfo, MetaDetail};
+    use chrono::{NaiveDate, TimeZone, Utc};
+    use core::calendar::{
+        build_calendar_schedule_from_cached, format_countdown_tr, CachedSeriesSchedule,
+        CalendarBucket,
+    };
+    use core::library::{LibraryEntry, LibraryStore, WatchStatus};
+    use core::taste::{compute_taste_profile_at, compute_watch_stats, format_watch_time_tr};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    // 1. Calendar: Season 0 filter, +60d cap, 7-day Pzt..Paz week strip, Turkish relative labels
+    let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(); // Thursday (Per)
+    let now = Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
+
+    assert_eq!(format_countdown_tr(today, today), "Bugün");
+    assert_eq!(
+        format_countdown_tr(NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(), today),
+        "Dün"
+    );
+    assert_eq!(
+        format_countdown_tr(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), today),
+        "3 gün önce"
+    );
+    assert_eq!(
+        format_countdown_tr(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(), today),
+        "Yarın"
+    );
+    assert_eq!(
+        format_countdown_tr(NaiveDate::from_ymd_opt(2026, 12, 27).unwrap(), today),
+        "3 gün sonra"
+    );
+    assert_eq!(
+        format_countdown_tr(NaiveDate::from_ymd_opt(2027, 1, 14).unwrap(), today),
+        "14 Oca"
+    );
+
+    let detail = MetaDetail {
+        id: "tt12637874".to_string(),
+        media_type: "series".to_string(),
+        name: "Fallout".to_string(),
+        poster: Some("https://images.metahub.space/poster/medium/tt12637874/img".to_string()),
+        background: None,
+        logo: None,
+        description: None,
+        release_info: Some("2024–".to_string()),
+        year: Some("2024".to_string()),
+        runtime: Some("60 min".to_string()),
+        imdb_rating: Some("8.4".to_string()),
+        genres: vec!["Sci-Fi".to_string(), "Drama".to_string()],
+        director: Vec::new(),
+        writer: Vec::new(),
+        cast: Vec::new(),
+        seasons: vec![2],
+        trailer_yt_id: None,
+        trailers: Vec::new(),
+        episodes: vec![
+            // Season 0 special & Episode 0 MUST be blocked
+            EpisodeInfo {
+                id: "tt12637874:0:1".to_string(),
+                season: 0,
+                episode: 1,
+                title: "Behind the Scenes Promo".to_string(),
+                released: Some("2026-12-24".to_string()),
+                overview: None,
+                thumbnail: None,
+            },
+            EpisodeInfo {
+                id: "tt12637874:2:0".to_string(),
+                season: 2,
+                episode: 0,
+                title: "Malformed Episode Zero".to_string(),
+                released: Some("2026-12-25".to_string()),
+                overview: None,
+                thumbnail: None,
+            },
+            // Recent 7d (today)
+            EpisodeInfo {
+                id: "tt12637874:2:2".to_string(),
+                season: 2,
+                episode: 2,
+                title: "New Vegas".to_string(),
+                released: Some("2026-12-24".to_string()),
+                overview: Some("Lucy reaches the Strip.".to_string()),
+                thumbnail: None,
+            },
+            // Upcoming within +60d (+3d)
+            EpisodeInfo {
+                id: "tt12637874:2:3".to_string(),
+                season: 2,
+                episode: 3,
+                title: "The Ghoul".to_string(),
+                released: Some("2026-12-27".to_string()),
+                overview: None,
+                thumbnail: None,
+            },
+            // Catchup 30d (-14d)
+            EpisodeInfo {
+                id: "tt12637874:2:1".to_string(),
+                season: 2,
+                episode: 1,
+                title: "The Wasteland".to_string(),
+                released: Some("2026-12-10".to_string()),
+                overview: None,
+                thumbnail: None,
+            },
+            // Beyond +60d cap (+75d) -> counted in far_future_count, NOT in upcoming_60d
+            EpisodeInfo {
+                id: "tt12637874:2:8".to_string(),
+                season: 2,
+                episode: 8,
+                title: "Finale".to_string(),
+                released: Some("2027-03-09".to_string()),
+                overview: None,
+                thumbnail: None,
+            },
+        ],
+    };
+
+    let cached_sched = CachedSeriesSchedule::from_meta_detail(&detail, today, now);
+    assert!(
+        cached_sched
+            .episodes
+            .iter()
+            .all(|e| e.season > 0 && e.episode > 0),
+        "Season 0 and Episode 0 must be filtered out of CachedSeriesSchedule"
+    );
+
+    let make_lib_entry = |id: &str, media_type: &str, title: String| LibraryEntry {
+        id: id.to_string(),
+        media_type: media_type.to_string(),
+        title,
+        poster: None,
+        background: None,
+        year: None,
+        imdb_rating: None,
+        genres: Vec::new(),
+        runtime_min: None,
+        status: None,
+        favorite: false,
+        rating: None,
+        collections: Vec::new(),
+        last_episode: None,
+        last_season: None,
+        last_episode_num: None,
+        resume_position_sec: 0.0,
+        duration_sec: 0.0,
+        updated_at: now,
+        in_stremio_library: true,
+        stremio_temp: false,
+        added_at: now,
+        last_watched_at: None,
+        times_watched: 0,
+        flagged_watched: false,
+        time_watched_ms: 0,
+        overall_time_watched_ms: 0,
+        stremio_watched_bitfield: None,
+        stremio_video_id: None,
+        stremio_poster_shape: None,
+        stremio_no_notif: false,
+        synced_from_stremio: false,
+    };
+
+    let mut tracked_entry = make_lib_entry("tt12637874", "series", "Fallout".to_string());
+    tracked_entry.status = Some(WatchStatus::Watching);
+    tracked_entry.last_season = Some(2);
+    tracked_entry.last_episode_num = Some(1);
+
+    let mut cache_map = HashMap::new();
+    cache_map.insert("tt12637874".to_string(), cached_sched);
+
+    let sched = build_calendar_schedule_from_cached(today, &[tracked_entry], &cache_map);
+    assert_eq!(sched.recent_7d.len(), 1);
+    assert_eq!(sched.recent_7d[0].bucket, CalendarBucket::Recent7Days);
+    assert_eq!(sched.recent_7d[0].countdown_tr, "Bugün");
+    assert!(!sched.recent_7d[0].is_watched);
+    assert_eq!(sched.upcoming_60d.len(), 1);
+    assert_eq!(sched.upcoming_60d[0].countdown_tr, "3 gün sonra");
+    assert_eq!(sched.catchup_30d.len(), 1);
+    assert!(sched.catchup_30d[0].is_watched);
+    assert_eq!(
+        sched.far_future_count, 1,
+        "Episodes beyond +60d must be excluded from upcoming_60d and counted in far_future_count"
+    );
+    assert_eq!(sched.unwatched_recent_count, 1);
+
+    // 7-day Pzt..Paz week strip
+    assert_eq!(sched.week_strip.len(), 7);
+    let weekdays: Vec<&str> = sched.week_strip.iter().map(|d| d.weekday_short_tr).collect();
+    assert_eq!(weekdays, vec!["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]);
+    assert_eq!(sched.week_strip.iter().filter(|d| d.is_today).count(), 1);
+    assert!(sched.week_strip[3].is_today && sched.week_strip[3].count == 1);
+    assert!(sched.week_strip[6].count == 1);
+
+    // 2. Taste Engine: Guest gate (<3), weighting, Drama 0.75 IDF damping, watched_ids exclusion
+    let empty_store = LibraryStore::default();
+    assert!(
+        compute_taste_profile_at(&empty_store, now).is_none(),
+        "Guest / empty library must return None for TasteProfile"
+    );
+
+    let mut lib = LibraryStore::default();
+    for (idx, (id, mtype, status, rating, fav, genres, mins, year)) in [
+        ("tt01", "movie", Some(WatchStatus::Completed), Some(10), true, vec!["Science Fiction", "Drama"], 155, "2024"),
+        ("tt02", "movie", Some(WatchStatus::Completed), Some(9), true, vec!["Sci-Fi", "Drama"], 148, "2021"),
+        ("tt03", "movie", Some(WatchStatus::Watching), Some(8), false, vec!["Sci-Fi", "Drama", "Thriller"], 120, "2023"),
+        ("tt04", "series", Some(WatchStatus::Completed), Some(9), false, vec!["Sci-Fi", "Thriller"], 50, "2024"),
+        ("tt05", "movie", Some(WatchStatus::Completed), Some(7), false, vec!["Drama"], 110, "2022"),
+        ("tt06", "movie", Some(WatchStatus::Dropped), Some(3), false, vec!["Comedy"], 95, "2020"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut e = make_lib_entry(id, mtype, format!("Title {idx}"));
+        e.status = status;
+        e.rating = rating;
+        e.favorite = fav;
+        e.genres = genres.into_iter().map(String::from).collect();
+        e.runtime_min = Some(mins);
+        e.year = Some(year.to_string());
+        e.overall_time_watched_ms = u64::from(mins) * 60_000;
+        e.last_watched_at = Some(now);
+        e.updated_at = now;
+        lib.entries.insert(id.to_string(), e);
+    }
+
+    let profile = compute_taste_profile_at(&lib, now)
+        .expect("Library with >= 3 meaningful genre-tagged entries must produce TasteProfile");
+    assert_eq!(
+        profile.top_genres.first().map(String::as_str),
+        Some("Sci-Fi"),
+        "Drama 0.75 IDF damping + Sci-Fi weighting must rank Sci-Fi #1, got {:?}",
+        profile.top_genres
+    );
+    assert!(
+        !profile.top_genres.contains(&"Comedy".to_string()),
+        "Dropped + low-rated Comedy must be suppressed"
+    );
+    assert!(profile.watched_ids.contains("tt01") && profile.watched_ids.contains("tt06"));
+    assert!(
+        profile.subtitle_tr.contains("Bilim Kurgu"),
+        "Taste subtitle_tr must localize top genre to Turkish: '{}'",
+        profile.subtitle_tr
+    );
+
+    // 3. Watch Stats: Turkish time formatting, KPIs, top genres & 10-bin rating histogram
+    assert_eq!(format_watch_time_tr(0), ("0 dk".to_string(), String::new()));
+    assert_eq!(format_watch_time_tr(45), ("45 dk".to_string(), String::new()));
+    assert_eq!(
+        format_watch_time_tr(1120),
+        ("18 sa 40 dk".to_string(), "1120 dk".to_string())
+    );
+    assert_eq!(
+        format_watch_time_tr(342 * 60),
+        ("342 saat".to_string(), "14 gün".to_string())
+    );
+
+    let stats = compute_watch_stats(&lib);
+    assert_eq!(stats.total_items, 6);
+    assert_eq!(stats.movies_count, 5);
+    assert_eq!(stats.series_count, 1);
+    assert_eq!(stats.completed_count, 4);
+    assert_eq!(stats.watching_count, 1);
+    assert_eq!(stats.dropped_count, 1);
+    assert_eq!(stats.favorites_count, 2);
+    assert_eq!(stats.rated_count, 6);
+    let avg = stats.avg_rating.expect("average rating present");
+    assert!((avg - (46.0 / 6.0)).abs() < 0.01);
+    assert_eq!(stats.rating_histogram[9], 1); // 10/10
+    assert_eq!(stats.rating_histogram[8], 2); // 9/10
+    assert_eq!(stats.rating_histogram[7], 1); // 8/10
+    assert_eq!(stats.rating_histogram[6], 1); // 7/10
+    assert_eq!(stats.rating_histogram[2], 1); // 3/10
+    assert!(!stats.top_genres.is_empty() && stats.top_genres.len() <= 6);
+    assert!(
+        stats
+            .top_genres
+            .iter()
+            .any(|g| g.genre_tr == "Bilim Kurgu" && g.count == 4)
+            && stats
+                .top_genres
+                .iter()
+                .any(|g| g.genre_tr == "Dram" && g.count == 4),
+        "Watch stats must report exact raw counts (4 Bilim Kurgu, 4 Dram) even though Taste Engine damped Drama: {:?}",
+        stats.top_genres
+    );
+
+    // 4. Person parser: cameo/miscellaneous filter, UX280 resize, Turkish professions & entities
+    assert_eq!(
+        resize_imdb_portrait_url("https://m.media-amazon.com/images/M/MV5BTest._V1_.jpg"),
+        "https://m.media-amazon.com/images/M/MV5BTest._V1_QL75_UX280_.jpg"
+    );
+    assert_eq!(localize_profession_tr("actor"), "Oyuncu");
+    assert_eq!(localize_profession_tr("producer"), "Yapımcı");
+    assert_eq!(localize_profession_tr("director"), "Yönetmen");
+    assert_eq!(localize_profession_tr("writer"), "Senarist");
+
+    let person_json = json!({
+        "extensions": { "entitlements": { "inUse": true } },
+        "data": {
+            "mainSearch": {
+                "edges": [{
+                    "node": {
+                        "entity": {
+                            "id": "nm0324658",
+                            "nameText": { "text": "Jun&apos;ya Enoki" },
+                            "primaryImage": { "url": "https://m.media-amazon.com/images/M/MV5BPort._V1_.jpg" },
+                            "primaryProfessions": [
+                                { "category": { "text": "Actor" } },
+                                { "category": { "text": "Producer" } }
+                            ],
+                            "bio": { "text": { "plainText": "Award-winning &amp; acclaimed actor." } },
+                            "birthDate": { "date": "1988-10-19" },
+                            "knownFor": {
+                                "edges": [{
+                                    "node": {
+                                        "credit": {
+                                            "category": { "id": "actor", "text": "Actor" },
+                                            "characters": [{ "name": "The Ghoul" }]
+                                        },
+                                        "title": {
+                                            "id": "tt12637874",
+                                            "titleText": { "text": "Fallout" },
+                                            "titleType": { "id": "tvSeries" },
+                                            "releaseYear": { "year": 2024 },
+                                            "primaryImage": { "url": "https://m.media-amazon.com/images/M/MV5BFallout._V1_.jpg" },
+                                            "ratingsSummary": { "aggregateRating": 8.4, "voteCount": 320000 }
+                                        }
+                                    }
+                                }]
+                            },
+                            "credits": {
+                                "edges": [
+                                    // Excluded miscellaneous credit
+                                    {
+                                        "node": {
+                                            "category": { "id": "miscellaneous", "text": "Miscellaneous" },
+                                            "title": {
+                                                "id": "tt9999991",
+                                                "titleText": { "text": "Backstage Special" },
+                                                "titleType": { "id": "movie" },
+                                                "releaseYear": { "year": 2020 },
+                                                "ratingsSummary": { "aggregateRating": 9.0, "voteCount": 500000 }
+                                            }
+                                        }
+                                    },
+                                    // 1-episode TV cameo on massive show -> must rank below Fallout breakout
+                                    {
+                                        "node": {
+                                            "category": { "id": "actor", "text": "Actor" },
+                                            "characters": [{ "name": "Guest Clerk" }],
+                                            "episodeCredits": { "total": 1 },
+                                            "title": {
+                                                "id": "tt0898266",
+                                                "titleText": { "text": "Giant Sitcom" },
+                                                "titleType": { "id": "tvSeries" },
+                                                "releaseYear": { "year": 2007, "endYear": 2019 },
+                                                "ratingsSummary": { "aggregateRating": 8.1, "voteCount": 900000 }
+                                            }
+                                        }
+                                    },
+                                    // Full series credit merging with knownFor
+                                    {
+                                        "node": {
+                                            "category": { "id": "actor", "text": "Actor" },
+                                            "characters": [{ "name": "The Ghoul" }],
+                                            "episodeCredits": { "total": 16 },
+                                            "title": {
+                                                "id": "tt12637874",
+                                                "titleText": { "text": "Fallout" },
+                                                "titleType": { "id": "tvSeries" },
+                                                "releaseYear": { "year": 2024 },
+                                                "ratingsSummary": { "aggregateRating": 8.4, "voteCount": 320000 }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+
+    let person = parse_imdb_person_response(&person_json)
+        .expect("parse_imdb_person_response must ignore extensions.entitlements when data is present");
+    assert_eq!(person.name, "Jun'ya Enoki");
+    assert_eq!(person.initials(), "JE");
+    assert_eq!(
+        person.portrait.as_deref(),
+        Some("https://m.media-amazon.com/images/M/MV5BPort._V1_QL75_UX280_.jpg")
+    );
+    assert_eq!(person.professions_tr, vec!["Oyuncu", "Yapımcı"]);
+    assert_eq!(person.birth_year.as_deref(), Some("1988"));
+    assert_eq!(
+        person.bio.as_deref(),
+        Some("Award-winning & acclaimed actor.")
+    );
+    assert!(
+        !person.credits.iter().any(|c| c.id == "tt9999991"),
+        "miscellaneous credit must be excluded"
+    );
+    assert_eq!(
+        person.credits.first().map(|c| c.id.as_str()),
+        Some("tt12637874"),
+        "Major breakout series must rank above 1-episode TV cameo"
+    );
+    assert_eq!(person.credits[0].episode_count, Some(16));
+}
+
+#[test]
+fn v020_updater_semver_and_playback_dsp_invariants() {
+    use core::updater::{
+        is_newer_version, parse_github_release_outcome, parse_semver, UpdateCheckOutcome,
+        APP_VERSION, GITHUB_REPO,
+    };
+    use player::mpv_ffi::{
+        build_screenshot_path, chapter_at_time, MpvChapter, ScreenshotMode, NIGHT_MODE_AF_LABEL,
+        NIGHT_MODE_AF_SPEC,
+    };
+    use serde_json::json;
+
+    // 1. Updater SemVer parsing, comparison & GitHub Release JSON + URL security validation
+    assert_eq!(APP_VERSION, "0.2.0");
+    assert_eq!(GITHUB_REPO, "TReaperTR/aether-player");
+
+    let parsed = parse_semver("v0.2.0+win64").expect("valid SemVer with v-prefix and +build");
+    assert_eq!((parsed.major, parsed.minor, parsed.patch), (0, 2, 0));
+    assert!(is_newer_version("0.2.0", "v0.2.1"));
+    assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+    assert!(is_newer_version("0.2.0-rc.2", "0.2.0-rc.10"));
+    assert!(!is_newer_version("0.2.0", "v0.2.0+build.5"));
+    assert!(!is_newer_version("0.3.0", "0.2.9"));
+    for bad in ["", "v", "0.2", "01.2.0", "0.2.0-rc.01", "latest"] {
+        assert!(parse_semver(bad).is_none(), "malformed SemVer '{bad}' must fail");
+    }
+
+    let update_json = json!({
+        "tag_name": "v0.3.0",
+        "name": "AetherPlayer v0.3.0",
+        "html_url": "https://github.com/TReaperTR/aether-player/releases/tag/v0.3.0",
+        "published_at": "2027-01-15T12:00:00Z",
+        "draft": false,
+        "prerelease": false
+    })
+    .to_string();
+    match parse_github_release_outcome(&update_json, "0.2.0") {
+        UpdateCheckOutcome::UpdateAvailable(info) => {
+            assert_eq!(info.version, "0.3.0");
+            assert_eq!(info.tag_name, "v0.3.0");
+        }
+        other => panic!("expected UpdateAvailable, got {other:?}"),
+    }
+
+    let same_json = json!({
+        "tag_name": "v0.2.0",
+        "html_url": "https://github.com/TReaperTR/aether-player/releases/tag/v0.2.0",
+        "draft": false,
+        "prerelease": false
+    })
+    .to_string();
+    assert_eq!(
+        parse_github_release_outcome(&same_json, "0.2.0"),
+        UpdateCheckOutcome::UpToDate {
+            current: "0.2.0".to_string(),
+            latest: "0.2.0".to_string(),
+        }
+    );
+
+    // Draft, prerelease, untrusted host & shell-metacharacter URLs MUST be rejected
+    for rejected in [
+        json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/TReaperTR/aether-player/releases/tag/v0.3.0",
+            "draft": true,
+            "prerelease": false
+        }),
+        json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/TReaperTR/aether-player/releases/tag/v0.3.0",
+            "draft": false,
+            "prerelease": true
+        }),
+        json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://evil.example/TReaperTR/aether-player/releases/tag/v0.3.0",
+            "draft": false,
+            "prerelease": false
+        }),
+        json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/TReaperTR/aether-player/releases/tag/v0.3.0&calc.exe",
+            "draft": false,
+            "prerelease": false
+        }),
+    ] {
+        assert_eq!(
+            parse_github_release_outcome(&rejected.to_string(), "0.2.0"),
+            UpdateCheckOutcome::Unavailable,
+            "unsafe/draft/prerelease payload must map to Unavailable"
+        );
+    }
+
+    // 2. Playback DSP, Chapters & Screenshot path invariants
+    assert_eq!(NIGHT_MODE_AF_LABEL, "@nightmode");
+    assert_eq!(
+        NIGHT_MODE_AF_SPEC,
+        "@nightmode:lavfi=[dynaudnorm=f=150:g=15:p=0.9:m=10:c=1]"
+    );
+    assert_eq!(ScreenshotMode::Video.as_mpv_arg(), "video");
+    assert_eq!(ScreenshotMode::Subtitles.as_mpv_arg(), "subtitles");
+
+    let chapters = vec![
+        MpvChapter { title: "Açılış".to_string(), time: 0.0 },
+        MpvChapter { title: "Sığınak".to_string(), time: 185.0 },
+        MpvChapter { title: "Final".to_string(), time: 2400.0 },
+    ];
+    assert_eq!(chapter_at_time(&chapters, 0.0).map(|(i, _)| i), Some(0));
+    assert_eq!(chapter_at_time(&chapters, 184.96).map(|(i, _)| i), Some(1));
+    assert_eq!(
+        chapter_at_time(&chapters, 600.0).map(|(i, c)| (i, c.title.as_str())),
+        Some((1, "Sığınak"))
+    );
+    assert!(chapter_at_time(&chapters, f64::NAN).is_none());
+
+    let shot_path = build_screenshot_path("Kış Uykusu: Bölüm <1>", 3725.0);
+    assert_eq!(shot_path.extension().and_then(|e| e.to_str()), Some("png"));
+    let fname = shot_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    assert!(
+        fname.contains("Kış_Uykusu") && fname.contains("01-02-05"),
+        "Unexpected sanitized screenshot filename: {fname}"
+    );
+    assert!(
+        !fname.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')),
+        "Screenshot filename must not contain forbidden Windows characters: {fname}"
+    );
+
+    // 3. Portability & Build invariants (windows_subsystem, MSVC /MANIFEST:NO, AetherPlayer/ UA)
+    let root = manifest_dir();
+    let main_rs = fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
+    assert!(
+        main_rs.contains("#![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")]"),
+        "src/main.rs must enable release windows_subsystem = \"windows\" to eliminate console flash"
+    );
+
+    let build_rs = fs::read_to_string(root.join("build.rs")).expect("read build.rs");
+    assert!(
+        build_rs.contains("CARGO_CFG_TARGET_ENV")
+            && build_rs.contains("msvc")
+            && build_rs.contains("cargo:rustc-link-arg=/MANIFEST:NO"),
+        "build.rs must pass /MANIFEST:NO on MSVC targets so embedded RT_MANIFEST links cleanly"
+    );
+
+    for rel in [
+        "src/main.rs",
+        "src/api/stremio.rs",
+        "src/api/reviews.rs",
+        "src/core/ai_subtitles.rs",
+        "src/core/translate.rs",
+        "src/core/updater.rs",
+        "src/player/server.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        assert!(
+            src.contains("concat!(\"AetherPlayer/\", env!(\"CARGO_PKG_VERSION\"))"),
+            "{rel} must use unified AetherPlayer/{{version}} User-Agent"
+        );
+    }
+
+    let mut all_src = Vec::new();
+    collect_rs_files(&root.join("src"), &mut all_src);
+    for file in &all_src {
+        let content = fs::read_to_string(file).unwrap();
+        assert!(
+            !content.contains("AetherPlayer-GPUI/0.1"),
+            "{} still references legacy User-Agent AetherPlayer-GPUI/0.1",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
+    let root = manifest_dir();
+
+    // 1. Required v0.2.0 UI modules & surface tokens
+    let calendar_rs = fs::read_to_string(root.join("src/ui/calendar.rs"))
+        .expect("missing src/ui/calendar.rs");
+    for token in ["pub fn render_calendar", "\"Takvim\"", "İzlenenleri Gizle", "\"Oynat\""] {
+        assert!(calendar_rs.contains(token), "src/ui/calendar.rs missing '{token}'");
+    }
+
+    let person_rs = fs::read_to_string(root.join("src/ui/person_drawer.rs"))
+        .expect("missing src/ui/person_drawer.rs");
+    for token in ["pub fn render_person_drawer", "PersonCreditsFilter", "Devamını Oku"] {
+        assert!(person_rs.contains(token), "src/ui/person_drawer.rs missing '{token}'");
+    }
+
+    let home_rs = fs::read_to_string(root.join("src/ui/home.rs")).expect("read home.rs");
+    for token in ["TASTE_RAIL_ID", "Senin Zevkine Göre"] {
+        assert!(home_rs.contains(token), "src/ui/home.rs missing '{token}'");
+    }
+
+    let library_rs = fs::read_to_string(root.join("src/ui/library.rs")).expect("read library.rs");
+    for token in ["LibraryStatsModal", "İzleme İstatistikleri", "Toplam İzleme"] {
+        assert!(library_rs.contains(token), "src/ui/library.rs missing '{token}'");
+    }
+
+    let settings_rs = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read addons_settings.rs");
+    for token in ["Güncellemeleri Kontrol Et", "open_libmpv_download_page", "refresh_libmpv_status"] {
+        assert!(
+            settings_rs.contains(token),
+            "src/ui/addons_settings.rs missing '{token}'"
+        );
+    }
+
+    let app_rs = fs::read_to_string(root.join("src/app.rs")).expect("read app.rs");
+    for token in [
+        "TASTE_RAIL_ID",
+        "LibraryStatsModal",
+        "libmpv_guide_open",
+        "libmpv-2.dll Kurulumu Gerekli",
+        "--route=",
+        "--person=",
+        "--demo-libmpv-missing",
+        "--demo-player-chapters",
+    ] {
+        assert!(app_rs.contains(token), "src/app.rs missing '{token}'");
+    }
+
+    let player_rs =
+        fs::read_to_string(root.join("src/ui/cinema_player.rs")).expect("read cinema_player.rs");
+    for token in [
+        "Gece Modu",
+        "Bölümler (Sahne)",
+        "Ekran Görüntüsü Al",
+        "Shift + D",
+        "F12 / Ctrl+Shift+S",
+        "Shift + F12",
+        "PgUp / PgDn",
+    ] {
+        assert!(
+            player_rs.contains(token),
+            "src/ui/cinema_player.rs missing '{token}'"
+        );
+    }
+
+    let shell_rs = fs::read_to_string(root.join("src/ui/shell.rs")).expect("read shell.rs");
+    for token in ["\"Takvim\"", "icon_nav_calendar"] {
+        assert!(shell_rs.contains(token), "src/ui/shell.rs missing '{token}'");
+    }
+
+    let palette_rs = fs::read_to_string(root.join("src/ui/command_palette.rs"))
+        .expect("read command_palette.rs");
+    for token in ["Yayın Takvimi", "İzleme İstatistikleri", "Güncellemeleri Kontrol Et"] {
+        assert!(
+            palette_rs.contains(token),
+            "src/ui/command_palette.rs missing '{token}'"
+        );
+    }
+
+    // 2. Holistic zero-emoji, zero-session.email, zero-Google-Translate & zero-PII scan
+    let mut ui_files = Vec::new();
+    collect_rs_files(&root.join("src").join("ui"), &mut ui_files);
+    assert!(ui_files.iter().any(|p| p.ends_with("calendar.rs")));
+    assert!(ui_files.iter().any(|p| p.ends_with("person_drawer.rs")));
+
+    for file in ui_files.iter().chain(std::iter::once(&root.join("src/app.rs"))) {
+        let raw = fs::read_to_string(file).unwrap();
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        if file.starts_with(root.join("src/ui")) {
+            assert!(
+                !prod.contains("session.email"),
+                "{} must not expose session.email directly in UI",
+                file.display()
+            );
+        }
+        for (idx, line) in raw.lines().enumerate() {
+            for ch in line.chars() {
+                assert!(
+                    !is_disallowed_emoji_char(ch),
+                    "{}:{} contains disallowed Unicode emoji U+{:04X}",
+                    file.display(),
+                    idx + 1,
+                    ch as u32
+                );
+            }
+        }
+    }
+
+    for rel in [
+        "src/core/subtitles.rs",
+        "src/core/ai_subtitles.rs",
+        "src/ui/cinema_player.rs",
+        "src/ui/player_panel.rs",
+        "src/ui/addons_settings.rs",
+    ] {
+        let raw = fs::read_to_string(root.join(rel)).unwrap();
+        let prod_lower = raw
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&raw)
+            .to_ascii_lowercase();
+        assert!(
+            !prod_lower.contains("translate.googleapis.com")
+                && !prod_lower.contains("google translate"),
+            "{rel} must contain ZERO Google Translate references"
+        );
+    }
+
+    // Construct forbidden local-path prefixes dynamically so this test file itself stays 100% clean
+    let forbidden_win_back = concat!("c:\\", "users\\");
+    let forbidden_win_fwd = concat!("c:/", "users/");
+    let mut tracked_rs = vec![root.join("build.rs")];
+    collect_rs_files(&root.join("src"), &mut tracked_rs);
+    for file in tracked_rs {
+        let raw = fs::read_to_string(&file).unwrap();
+        let lower = raw.to_ascii_lowercase();
+        assert!(
+            !lower.contains(forbidden_win_back) && !lower.contains(forbidden_win_fwd),
+            "{} must NOT contain hardcoded local user directory paths!",
+            file.display()
+        );
     }
 }

@@ -172,6 +172,13 @@ const OBS_DECODER_FRAME_DROP_COUNT: u64 = 31;
 const OBS_HWDEC_CURRENT: u64 = 32;
 const OBS_CURRENT_VO: u64 = 33;
 const OBS_GLSL_SHADERS: u64 = 34;
+const OBS_AUDIO_DELAY: u64 = 35;
+const OBS_CHAPTER: u64 = 36;
+
+/// Named MPV audio filter label for Night Mode Dynamic Range Compression (`dynaudnorm`).
+pub const NIGHT_MODE_AF_LABEL: &str = "@nightmode";
+/// MPV `af add` filter spec preserving native sample rate and coupled multi-channel gain.
+pub const NIGHT_MODE_AF_SPEC: &str = "@nightmode:lavfi=[dynaudnorm=f=150:g=15:p=0.9:m=10:c=1]";
 
 // ============================================================================
 // Public Domain Types (UI / QA Friendly)
@@ -281,6 +288,208 @@ pub struct MpvChapter {
     pub time: f64,
 }
 
+/// Returns the active chapter `(index, &MpvChapter)` for playback timestamp `secs`
+/// (the last chapter whose start time is `<= secs + 0.05`).
+pub fn chapter_at_time(chapters: &[MpvChapter], secs: f64) -> Option<(usize, &MpvChapter)> {
+    if chapters.is_empty() || !secs.is_finite() {
+        return None;
+    }
+    let t = secs.max(0.0);
+    chapters
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, c)| c.time.is_finite() && c.time <= t + 0.05)
+}
+
+fn resolve_prev_chapter_index(
+    chapters: &[MpvChapter],
+    time_pos: f64,
+    fallback_current: Option<usize>,
+) -> Option<usize> {
+    if chapters.is_empty() {
+        return None;
+    }
+    let t = if time_pos.is_finite() {
+        time_pos.max(0.0)
+    } else {
+        0.0
+    };
+    let cur_idx = chapter_at_time(chapters, t)
+        .map(|(i, _)| i)
+        .or_else(|| fallback_current.filter(|&i| i < chapters.len()))
+        .unwrap_or(0);
+    let cur = &chapters[cur_idx];
+    if t - cur.time > 3.0 {
+        Some(cur_idx)
+    } else {
+        Some(cur_idx.saturating_sub(1))
+    }
+}
+
+fn resolve_next_chapter_index(
+    chapters: &[MpvChapter],
+    time_pos: f64,
+    fallback_current: Option<usize>,
+) -> Option<usize> {
+    if chapters.is_empty() {
+        return None;
+    }
+    let t = if time_pos.is_finite() {
+        time_pos.max(0.0)
+    } else {
+        0.0
+    };
+    let next_idx = match chapter_at_time(chapters, t) {
+        Some((idx, _)) => idx + 1,
+        None => match fallback_current.filter(|&i| i < chapters.len()) {
+            Some(idx) => idx + 1,
+            None => 0,
+        },
+    };
+    if next_idx < chapters.len() {
+        Some(next_idx)
+    } else {
+        None
+    }
+}
+
+/// Clean frame capture mode passed to `libmpv` `screenshot-to-file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenshotMode {
+    /// Clean decoded/scaled video frame only (zero HUD, zero subtitles).
+    Video,
+    /// Video frame with active subtitles burned in (zero HUD).
+    Subtitles,
+}
+
+impl ScreenshotMode {
+    pub fn as_mpv_arg(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Subtitles => "subtitles",
+        }
+    }
+}
+
+fn sanitize_screenshot_title(title: &str) -> String {
+    let mut cleaned = String::with_capacity(title.len().min(80));
+    let mut prev_sep = false;
+
+    for ch in title.trim().chars() {
+        let is_forbidden = ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        if is_forbidden || ch.is_whitespace() || ch == '_' {
+            if !prev_sep && !cleaned.is_empty() {
+                cleaned.push('_');
+                prev_sep = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_sep = false;
+        }
+        if cleaned.chars().count() >= 80 {
+            break;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c| c == '_' || c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        return "AetherPlayer".to_string();
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    let is_win_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        format!("{trimmed}_clip")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_screenshot_path_in_dir(dir: &Path, title: &str, time_pos: f64) -> PathBuf {
+    let safe_title = sanitize_screenshot_title(title);
+    let total_secs = if time_pos.is_finite() && time_pos > 0.0 {
+        time_pos.floor() as u64
+    } else {
+        0
+    };
+    let hh = total_secs / 3600;
+    let mm = (total_secs % 3600) / 60;
+    let ss = total_secs % 60;
+    let stem = format!("{safe_title}_{hh:02}-{mm:02}-{ss:02}");
+
+    let primary = dir.join(format!("{stem}.png"));
+    if !primary.exists() {
+        return primary;
+    }
+    for suffix in 2u32..=9999 {
+        let candidate = dir.join(format!("{stem}_{suffix}.png"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}_{}.png", uuid::Uuid::new_v4()))
+}
+
+/// Builds a sanitized, collision-safe screenshot destination path in
+/// `Pictures/AetherPlayer/<SanitizedTitle>_<HH-MM-SS>.png` (falling back to
+/// `app_data_dir()/screenshots/` when `Pictures` is unavailable), preserving Turkish UTF-8
+/// characters and guarding collisions with `_2`, `_3`, ... suffixes.
+pub fn build_screenshot_path(title: &str, time_pos: f64) -> PathBuf {
+    let fallback_dir = || {
+        #[cfg(has_core)]
+        {
+            crate::core::config::app_data_dir().join("screenshots")
+        }
+        #[cfg(not(has_core))]
+        {
+            std::env::temp_dir().join("aether-gpui").join("screenshots")
+        }
+    };
+
+    let dir = if let Some(pics) = dirs::picture_dir() {
+        let candidate = pics.join("AetherPlayer");
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            candidate
+        } else {
+            let fb = fallback_dir();
+            let _ = std::fs::create_dir_all(&fb);
+            fb
+        }
+    } else {
+        let fb = fallback_dir();
+        let _ = std::fs::create_dir_all(&fb);
+        fb
+    };
+
+    build_screenshot_path_in_dir(&dir, title, time_pos)
+}
+
 /// Candidate stream entry for automatic playback failover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailoverCandidate {
@@ -376,6 +585,8 @@ pub struct MpvState {
     pub cache_buffering_state: i64,
     pub volume: f64,
     pub muted: bool,
+    pub night_mode_audio: bool,
+    pub audio_delay: f64,
     pub speed: f64,
     pub panscan: f64,
     pub sub_delay: f64,
@@ -387,6 +598,7 @@ pub struct MpvState {
     pub active_aid: Option<i64>,
     pub tracks: Vec<MpvTrack>,
     pub chapters: Vec<MpvChapter>,
+    pub current_chapter: Option<usize>,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub width: i64,
@@ -431,6 +643,8 @@ impl Default for MpvState {
             cache_buffering_state: 0,
             volume: 100.0,
             muted: false,
+            night_mode_audio: false,
+            audio_delay: 0.0,
             speed: 1.0,
             panscan: 0.0,
             sub_delay: 0.0,
@@ -442,6 +656,7 @@ impl Default for MpvState {
             active_aid: None,
             tracks: Vec::new(),
             chapters: Vec::new(),
+            current_chapter: None,
             video_codec: None,
             audio_codec: None,
             width: 0,
@@ -1548,6 +1763,73 @@ impl MpvController {
         raw.command(&["screenshot-to-file", &path_str, "window"])
     }
 
+    /// Captures a clean PNG frame screenshot (`Video` or `Subtitles` mode) to `path`.
+    ///
+    /// - On direct D3D11 GPU surface (`vo=gpu-next` / `vo=gpu`): uses native libmpv
+    ///   `screenshot-to-file <path> <video|subtitles>` (0 HUD, ~30–75ms).
+    /// - On embedded `vo=libmpv` SW fallback (where `screenshot-to-file` returns `-12`):
+    ///   encodes the latest BGRA [`VideoFrame`] directly to PNG via `image 0.25`.
+    pub fn capture_screenshot(&self, path: &Path, mode: ScreenshotMode) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create screenshot directory {}", parent.display())
+                })?;
+            }
+        }
+
+        if self.is_gpu_direct_surface() {
+            let raw = self.require_session()?;
+            let path_str = path.to_string_lossy().replace('\\', "/");
+            raw.command(&["screenshot-to-file", &path_str, mode.as_mpv_arg()])?;
+            return Ok(());
+        }
+
+        let frame = self
+            .latest_frame()
+            .ok_or_else(|| anyhow!("ekran görüntüsü için hazır video karesi yok"))?;
+        let bgra = frame
+            .image
+            .as_bytes(0)
+            .ok_or_else(|| anyhow!("video karesi piksel verisi okunamadı"))?;
+        let expected_len = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("video karesi boyutu taşması"))?;
+        if bgra.len() < expected_len {
+            bail!(
+                "video karesi piksel tamponu eksik ({} < {})",
+                bgra.len(),
+                expected_len
+            );
+        }
+
+        let mut rgb = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
+        for px in bgra[..expected_len].chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            if a == 255 {
+                rgb.push(r);
+                rgb.push(g);
+                rgb.push(b);
+            } else if a == 0 {
+                rgb.push(0);
+                rgb.push(0);
+                rgb.push(0);
+            } else {
+                let alpha = u16::from(a);
+                rgb.push(((u16::from(r) * alpha) / 255) as u8);
+                rgb.push(((u16::from(g) * alpha) / 255) as u8);
+                rgb.push(((u16::from(b) * alpha) / 255) as u8);
+            }
+        }
+
+        let img = image::RgbImage::from_raw(frame.width, frame.height, rgb)
+            .ok_or_else(|| anyhow!("RGB görüntü tamponu oluşturulamadı"))?;
+        img.save_with_format(path, image::ImageFormat::Png)
+            .with_context(|| format!("PNG ekran görüntüsü yazılamadı: {}", path.display()))?;
+        Ok(())
+    }
+
     /// Returns a fast snapshot of the latest [`MpvState`] (safe for 120fps GPUI `render()`).
     pub fn state(&self) -> MpvState {
         self.inner.state.read().clone()
@@ -1750,10 +2032,14 @@ impl MpvController {
         // libmpv never queues stale default values (e.g. volume=100, speed=1.0) over them.
         let snapshot = self.inner.state.read().clone();
         let _ = raw.set_property_f64("volume", snapshot.volume.clamp(0.0, 200.0));
+        let _ = raw.set_property_f64("audio-delay", snapshot.audio_delay.clamp(-5.0, 5.0));
         let _ = raw.set_property_f64("speed", snapshot.speed.clamp(0.5, 2.5));
         let _ = raw.set_property_f64("panscan", snapshot.panscan.clamp(0.0, 1.0));
         let _ = raw.set_property_f64("sub-scale", snapshot.sub_scale.clamp(0.2, 4.0));
         let _ = raw.set_property_i64("sub-pos", snapshot.sub_pos.clamp(0, 150));
+        if snapshot.night_mode_audio {
+            let _ = apply_night_mode_af_raw(&raw, true);
+        }
         let _ = apply_sub_style_raw(&raw, snapshot.sub_style);
         let applied_shaders = apply_shader_profile_raw(&raw, snapshot.shader_profile, gpu_direct).ok();
 
@@ -1911,8 +2197,9 @@ impl MpvController {
         let _ = raw.set_property_string("force-media-title", display_title);
         let _ = raw.set_property_string("title", &format!("{display_title} — AetherPlayer"));
 
-        // Reset pause & subtitle delay cleanly on new playback
+        // Reset pause & audio-delay cleanly on new playback
         let _ = raw.set_property_flag("pause", false);
+        let _ = raw.set_property_f64("audio-delay", 0.0);
 
         *self.inner.last_load_started.lock() = Some(Instant::now());
 
@@ -1925,9 +2212,11 @@ impl MpvController {
             s.eof_reached = false;
             s.idle = false;
             s.paused = false;
+            s.audio_delay = 0.0;
             s.time_pos = 0.0;
             s.duration = 0.0;
             s.chapters.clear();
+            s.current_chapter = None;
             s.error = None;
             s.recompute_playing();
         });
@@ -1941,6 +2230,7 @@ impl MpvController {
         self.cancel_failover();
         self.clear_frame();
         if let Some(raw) = self.current_raw() {
+            let _ = raw.set_property_f64("audio-delay", 0.0);
             raw.command_async(0, &["stop"])?;
         }
         self.mutate_state(|s| {
@@ -1948,9 +2238,11 @@ impl MpvController {
             s.buffering = false;
             s.idle = true;
             s.active_url = None;
+            s.audio_delay = 0.0;
             s.time_pos = 0.0;
             s.duration = 0.0;
             s.chapters.clear();
+            s.current_chapter = None;
         });
         Ok(())
     }
@@ -2031,6 +2323,57 @@ impl MpvController {
         Ok(next)
     }
 
+    /// Enables or disables Night Mode Audio Dynamic Range Compression (`dynaudnorm`)
+    /// idempotently without disturbing other active filters or emitting `label not found` warnings.
+    pub fn set_night_mode_audio(&self, enabled: bool) -> Result<()> {
+        if let Some(raw) = self.current_raw() {
+            apply_night_mode_af_raw(&raw, enabled)?;
+        }
+        self.mutate_state(|s| {
+            s.night_mode_audio = enabled;
+        });
+        Ok(())
+    }
+
+    /// Toggles Night Mode Audio DRC and returns the resulting enabled state.
+    pub fn toggle_night_mode_audio(&self) -> Result<bool> {
+        let next = !self.inner.state.read().night_mode_audio;
+        self.set_night_mode_audio(next)?;
+        Ok(next)
+    }
+
+    /// Sets audio lip-sync delay in seconds, clamped to `-5.0..=5.0`.
+    pub fn set_audio_delay(&self, secs: f64) -> Result<()> {
+        let rounded = if secs.is_finite() {
+            (secs.clamp(-5.0, 5.0) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        let clean = if rounded == 0.0 { 0.0 } else { rounded };
+        if let Some(raw) = self.current_raw() {
+            raw.set_property_f64("audio-delay", clean)?;
+        }
+        self.mutate_state(|s| {
+            s.audio_delay = clean;
+        });
+        Ok(())
+    }
+
+    /// Adjusts audio delay relatively (e.g. `±0.050` seconds) clamped to `-5.0..=5.0`
+    /// and returns the resulting delay in seconds.
+    pub fn adjust_audio_delay(&self, delta_secs: f64) -> Result<f64> {
+        let current = self.inner.state.read().audio_delay;
+        let delta = if delta_secs.is_finite() {
+            delta_secs
+        } else {
+            0.0
+        };
+        let next = ((current + delta).clamp(-5.0, 5.0) * 1000.0).round() / 1000.0;
+        let clean = if next == 0.0 { 0.0 } else { next };
+        self.set_audio_delay(clean)?;
+        Ok(clean)
+    }
+
     /// Sets playback speed clamped to `0.5..=2.5`.
     pub fn set_speed(&self, speed: f64) -> Result<()> {
         let clamped = speed.clamp(0.5, 2.5);
@@ -2088,11 +2431,66 @@ impl MpvController {
             .get(index)
             .map(|c| c.time);
         if let Some(secs) = target_time {
-            self.seek_absolute(secs)
+            self.seek_absolute(secs)?;
+            self.mutate_state(|s| {
+                s.current_chapter = Some(index);
+            });
+            Ok(())
         } else {
             let raw = self.require_session()?;
-            raw.set_property_i64("chapter", index as i64)
+            raw.set_property_i64("chapter", index as i64)?;
+            self.mutate_state(|s| {
+                s.current_chapter = Some(index);
+            });
+            Ok(())
         }
+    }
+
+    /// Navigates to the previous chapter using smart IINA/mpv semantics:
+    /// if playback is more than `3.0` seconds into the current chapter, restarts the
+    /// current chapter (`cur.time`); otherwise jumps to `idx.saturating_sub(1)`.
+    pub fn prev_chapter(&self) -> Result<Option<MpvChapter>> {
+        let (chapters, cached_time, fallback_idx) = {
+            let st = self.inner.state.read();
+            (st.chapters.clone(), st.time_pos, st.current_chapter)
+        };
+        if chapters.is_empty() {
+            return Ok(None);
+        }
+        let live_time = self
+            .current_raw()
+            .and_then(|raw| raw.get_property_f64("time-pos").ok())
+            .filter(|t| t.is_finite())
+            .unwrap_or(cached_time);
+        let Some(target_idx) = resolve_prev_chapter_index(&chapters, live_time, fallback_idx)
+        else {
+            return Ok(None);
+        };
+        self.seek_chapter(target_idx)?;
+        Ok(chapters.get(target_idx).cloned())
+    }
+
+    /// Navigates to the next chapter (`idx + 1`), returning `Ok(None)` when already
+    /// on the last chapter or when the media has no chapters.
+    pub fn next_chapter(&self) -> Result<Option<MpvChapter>> {
+        let (chapters, cached_time, fallback_idx) = {
+            let st = self.inner.state.read();
+            (st.chapters.clone(), st.time_pos, st.current_chapter)
+        };
+        if chapters.is_empty() {
+            return Ok(None);
+        }
+        let live_time = self
+            .current_raw()
+            .and_then(|raw| raw.get_property_f64("time-pos").ok())
+            .filter(|t| t.is_finite())
+            .unwrap_or(cached_time);
+        let Some(target_idx) = resolve_next_chapter_index(&chapters, live_time, fallback_idx)
+        else {
+            return Ok(None);
+        };
+        self.seek_chapter(target_idx)?;
+        Ok(chapters.get(target_idx).cloned())
     }
 
     // ------------------------------------------------------------------------
@@ -2685,6 +3083,7 @@ impl MpvController {
             s.render_fps = 0.0;
             s.dropped_frames = 0;
             s.chapters.clear();
+            s.current_chapter = None;
         });
     }
 }
@@ -2845,6 +3244,11 @@ fn configure_common_mpv_options(raw: &RawMpv) {
     for &(name, value) in MPV_STREAM_TUNING_OPTIONS {
         set_best_effort_option(raw, name, value);
     }
+
+    set_best_effort_option(raw, "screenshot-format", "png");
+    set_best_effort_option(raw, "screenshot-png-compression", "3");
+    set_best_effort_option(raw, "screenshot-high-bit-depth", "no");
+    set_best_effort_option(raw, "screenshot-tag-colorspace", "yes");
 }
 
 fn try_init_gpu_mpv(
@@ -2969,10 +3373,32 @@ fn register_observed_properties(raw: &RawMpv) -> Result<()> {
         (OBS_HWDEC_CURRENT, "hwdec-current", MPV_FORMAT_STRING),
         (OBS_CURRENT_VO, "current-vo", MPV_FORMAT_STRING),
         (OBS_GLSL_SHADERS, "glsl-shaders", MPV_FORMAT_STRING),
+        (OBS_AUDIO_DELAY, "audio-delay", MPV_FORMAT_DOUBLE),
+        (OBS_CHAPTER, "chapter", MPV_FORMAT_INT64),
     ];
 
     for &(tag, name, fmt) in props {
         let _ = raw.observe_property(tag, name, fmt);
+    }
+    Ok(())
+}
+
+fn has_night_mode_af_raw(raw: &RawMpv) -> bool {
+    raw.get_property_string("af")
+        .ok()
+        .flatten()
+        .map(|af| af.contains(NIGHT_MODE_AF_LABEL))
+        .unwrap_or(false)
+}
+
+fn apply_night_mode_af_raw(raw: &RawMpv, enabled: bool) -> Result<()> {
+    let currently_present = has_night_mode_af_raw(raw);
+    if enabled {
+        if !currently_present {
+            raw.command(&["af", "add", NIGHT_MODE_AF_SPEC])?;
+        }
+    } else if currently_present {
+        raw.command(&["af", "remove", NIGHT_MODE_AF_LABEL])?;
     }
     Ok(())
 }
@@ -3146,6 +3572,7 @@ fn mpv_event_loop(
                     s.idle = true;
                     s.active_url = None;
                     s.chapters.clear();
+                    s.current_chapter = None;
                 });
                 let _ = inner.event_tx.send(MpvPlaybackEvent::WindowClosed);
                 break;
@@ -3240,6 +3667,11 @@ fn mpv_event_loop(
                 let active_shaders = parse_active_shader_names(glsl_raw.as_deref());
                 let tracks = raw.read_tracks();
                 let chapters = raw.read_chapters();
+                let current_chapter = raw
+                    .get_property_i64("chapter")
+                    .ok()
+                    .filter(|&idx| idx >= 0)
+                    .map(|idx| idx as usize);
                 let url = raw
                     .get_property_string("path")
                     .ok()
@@ -3285,6 +3717,7 @@ fn mpv_event_loop(
                     }
                     s.tracks = tracks.clone();
                     s.chapters = chapters;
+                    s.current_chapter = current_chapter;
                     s.recompute_playing();
                 });
 
@@ -3725,6 +4158,21 @@ fn handle_property_change(
                 s.active_shader_names = names;
             });
         }
+        OBS_AUDIO_DELAY => {
+            if let Some(v) = read_prop_f64(prop) {
+                mutate_state_inner(inner, |s| {
+                    s.audio_delay = v.clamp(-5.0, 5.0);
+                });
+            }
+        }
+        OBS_CHAPTER => {
+            let chapter = read_prop_i64(prop)
+                .filter(|&idx| idx >= 0)
+                .map(|idx| idx as usize);
+            mutate_state_inner(inner, |s| {
+                s.current_chapter = chapter;
+            });
+        }
         _ => {}
     }
 }
@@ -3737,8 +4185,15 @@ fn handle_property_change(
 mod tests {
     use super::*;
 
+    fn should_skip_libmpv_in_ci() -> bool {
+        discover_libmpv_path().is_none() && std::env::var_os("CI").is_some()
+    }
+
     #[test]
     fn discovers_libmpv_dll_on_this_machine() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         let candidates = libmpv_search_candidates();
         assert!(!candidates.is_empty(), "search candidates must not be empty");
         let found = discover_libmpv_path();
@@ -3753,6 +4208,9 @@ mod tests {
 
     #[test]
     fn binds_all_symbols_and_runs_mpv_lifecycle() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         let lib = MpvLib::load_default().expect("libmpv-2.dll should load cleanly via libloading");
         let (maj, min) = lib.api_version();
         assert!(maj >= 2, "expected libmpv API v2+, got {maj}.{min}");
@@ -3800,6 +4258,9 @@ mod tests {
 
     #[test]
     fn headless_controller_applies_controls_presets_and_shaders() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         let ctrl = MpvController::with_config(MpvInitConfig::headless());
         assert!(ctrl.is_dll_available());
         ctrl.ensure_session()
@@ -3874,6 +4335,9 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn gpu_direct_surface_compiles_all_bundled_shaders_with_zero_errors_high_fps_and_visible_transform() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         extern "system" {
             fn FindWindowA(lp_class_name: *const c_char, lp_window_name: *const c_char) -> *mut c_void;
             fn IsWindowVisible(hwnd: *mut c_void) -> c_int;
@@ -4086,6 +4550,9 @@ mod tests {
 
     #[test]
     fn controller_supports_shutdown_and_clean_respawn() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         let ctrl = MpvController::with_config(MpvInitConfig::headless());
         ctrl.ensure_session().expect("first init");
         assert!(ctrl.state().initialized);
@@ -4120,6 +4587,9 @@ mod tests {
 
     #[test]
     fn failover_advances_and_exhausts_on_invalid_local_candidates() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         let ctrl = MpvController::with_config(MpvInitConfig::headless());
         ctrl.ensure_session().expect("headless init");
         let mut ev_rx = ctrl.subscribe_events();
@@ -4184,6 +4654,9 @@ mod tests {
 
     #[test]
     fn stream_tuning_options_apply_cleanly_on_headless_session() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         assert_eq!(MPV_STREAM_TUNING_OPTIONS.len(), 6);
         let ctrl = MpvController::with_config(MpvInitConfig::headless());
         ctrl.ensure_session().expect("headless init with stream tuning options");
@@ -4237,6 +4710,9 @@ mod tests {
 
     #[test]
     fn progressive_add_or_reload_subtitle_creates_zero_duplicates() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
         let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
         ctrl.ensure_session().expect("software_embedded init");
         let mut ev_rx = ctrl.subscribe_events();
@@ -4335,6 +4811,295 @@ mod tests {
         );
 
         ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chapter_at_time_and_navigation_helpers_handle_boundaries_and_3s_rule() {
+        assert!(chapter_at_time(&[], 10.0).is_none());
+
+        let chapters = vec![
+            MpvChapter {
+                title: "Açılış".to_string(),
+                time: 10.0,
+            },
+            MpvChapter {
+                title: "Çatışma".to_string(),
+                time: 120.0,
+            },
+            MpvChapter {
+                title: "Final".to_string(),
+                time: 300.0,
+            },
+        ];
+
+        assert!(chapter_at_time(&chapters, f64::NAN).is_none());
+        assert!(chapter_at_time(&chapters, 5.0).is_none());
+        // Within +0.05s tolerance
+        assert_eq!(chapter_at_time(&chapters, 9.96).map(|(i, _)| i), Some(0));
+        assert_eq!(chapter_at_time(&chapters, 119.96).map(|(i, _)| i), Some(1));
+        assert_eq!(
+            chapter_at_time(&chapters, 250.0).map(|(i, c)| (i, c.title.as_str())),
+            Some((1, "Çatışma"))
+        );
+        assert_eq!(chapter_at_time(&chapters, 999.0).map(|(i, _)| i), Some(2));
+
+        // Smart prev_chapter: > 3.0s into chapter restarts current chapter; <= 3.0s goes to idx-1
+        assert_eq!(resolve_prev_chapter_index(&chapters, 125.0, Some(1)), Some(1));
+        assert_eq!(resolve_prev_chapter_index(&chapters, 122.5, Some(1)), Some(0));
+        assert_eq!(resolve_prev_chapter_index(&chapters, 11.0, Some(0)), Some(0));
+        assert_eq!(resolve_prev_chapter_index(&[], 10.0, None), None);
+
+        // next_chapter: advances sequentially and stops cleanly on last chapter
+        assert_eq!(resolve_next_chapter_index(&chapters, 2.0, None), Some(0));
+        assert_eq!(resolve_next_chapter_index(&chapters, 50.0, Some(0)), Some(1));
+        assert_eq!(resolve_next_chapter_index(&chapters, 150.0, Some(1)), Some(2));
+        assert_eq!(resolve_next_chapter_index(&chapters, 350.0, Some(2)), None);
+        assert_eq!(resolve_next_chapter_index(&[], 10.0, None), None);
+    }
+
+    #[test]
+    fn build_screenshot_path_sanitizes_windows_chars_preserves_turkish_and_guards_collisions() {
+        assert_eq!(ScreenshotMode::Video.as_mpv_arg(), "video");
+        assert_eq!(ScreenshotMode::Subtitles.as_mpv_arg(), "subtitles");
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-mpv-shot-path-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp screenshot test dir");
+
+        let p1 = build_screenshot_path_in_dir(
+            &dir,
+            "Şöhret: Güneş / <Bölüm 1>? * \"Çığlık\"",
+            3723.9,
+        );
+        assert_eq!(
+            p1.file_name().and_then(|n| n.to_str()),
+            Some("Şöhret_Güneş_Bölüm_1_Çığlık_01-02-03.png")
+        );
+
+        // Collision guard creates _2 and _3 suffixes without overwriting existing files
+        std::fs::write(&p1, b"png1").unwrap();
+        let p2 = build_screenshot_path_in_dir(
+            &dir,
+            "Şöhret: Güneş / <Bölüm 1>? * \"Çığlık\"",
+            3723.2,
+        );
+        assert_eq!(
+            p2.file_name().and_then(|n| n.to_str()),
+            Some("Şöhret_Güneş_Bölüm_1_Çığlık_01-02-03_2.png")
+        );
+
+        std::fs::write(&p2, b"png2").unwrap();
+        let p3 = build_screenshot_path_in_dir(
+            &dir,
+            "Şöhret: Güneş / <Bölüm 1>? * \"Çığlık\"",
+            3723.0,
+        );
+        assert_eq!(
+            p3.file_name().and_then(|n| n.to_str()),
+            Some("Şöhret_Güneş_Bölüm_1_Çığlık_01-02-03_3.png")
+        );
+
+        // Windows reserved device names & empty titles
+        let reserved = build_screenshot_path_in_dir(&dir, "CON", 0.0);
+        assert_eq!(
+            reserved.file_name().and_then(|n| n.to_str()),
+            Some("CON_clip_00-00-00.png")
+        );
+        let fallback = build_screenshot_path_in_dir(&dir, "   :/\\*?   ", -10.0);
+        assert_eq!(
+            fallback.file_name().and_then(|n| n.to_str()),
+            Some("AetherPlayer_00-00-00.png")
+        );
+
+        // Public builder returns a `.png` inside an existing directory
+        let live_path = build_screenshot_path("Kış Uykusu", 65.0);
+        assert_eq!(live_path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(live_path.parent().map(|p| p.is_dir()).unwrap_or(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_screenshot_sw_fallback_encodes_synthetic_bgra_frame_to_valid_png() {
+        let ctrl = MpvController::with_config(MpvInitConfig::software_embedded());
+        let frame = ctrl.publish_synthetic_frame(320, 180);
+        assert_eq!((frame.width, frame.height), (320, 180));
+        assert!(!ctrl.is_gpu_direct_surface());
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-mpv-sw-shot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let out_path = dir.join("Şöhret_SW_00-00-01.png");
+
+        ctrl.capture_screenshot(&out_path, ScreenshotMode::Video)
+            .expect("SW fallback screenshot must encode PNG cleanly");
+
+        let decoded = image::open(&out_path)
+            .expect("saved SW PNG must decode cleanly")
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (320, 180));
+
+        // Bar index 5 (Netflix Red #E50914) sits around x = 5.5/7 * 320 ~= 251, y = 20:
+        // verifies BGRA -> RGB channel order is exact (high R, low G, low B).
+        let red_px = decoded.get_pixel(251, 20);
+        assert!(
+            red_px[0] > 180 && red_px[1] < 30 && red_px[2] < 40,
+            "expected Netflix Red pixel (high R, low G/B) after BGRA->RGB conversion, got {:?}",
+            red_px
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn night_mode_drc_and_audio_delay_apply_idempotently_and_reset_on_stream_change() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        let ctrl = MpvController::with_config(MpvInitConfig::headless());
+        ctrl.ensure_session().expect("headless init");
+
+        // Idempotent Night Mode DRC ON (calling twice must succeed with zero duplicates/errors)
+        ctrl.set_night_mode_audio(true).expect("enable night mode 1");
+        ctrl.set_night_mode_audio(true).expect("enable night mode 2");
+        assert!(ctrl.state().night_mode_audio);
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            let af = raw.get_property_string("af").ok().flatten().unwrap_or_default();
+            assert!(
+                af.contains(NIGHT_MODE_AF_LABEL),
+                "expected {NIGHT_MODE_AF_LABEL} in mpv af property, got '{af}'"
+            );
+            assert_eq!(
+                af.matches(NIGHT_MODE_AF_LABEL).count(),
+                1,
+                "idempotent enable must not duplicate {NIGHT_MODE_AF_LABEL}: '{af}'"
+            );
+        }
+
+        // Idempotent Night Mode DRC OFF (calling twice must succeed cleanly)
+        ctrl.set_night_mode_audio(false).expect("disable night mode 1");
+        ctrl.set_night_mode_audio(false).expect("disable night mode 2");
+        assert!(!ctrl.state().night_mode_audio);
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            let af = raw.get_property_string("af").ok().flatten().unwrap_or_default();
+            assert!(
+                !af.contains(NIGHT_MODE_AF_LABEL),
+                "expected {NIGHT_MODE_AF_LABEL} removed from af, got '{af}'"
+            );
+        }
+
+        // Toggle ON and verify persistence across shutdown + respawn
+        assert!(ctrl.toggle_night_mode_audio().expect("toggle night mode on"));
+        ctrl.shutdown();
+        ctrl.ensure_session().expect("respawn restores night_mode_audio");
+        assert!(ctrl.state().night_mode_audio);
+        {
+            let raw = ctrl.current_raw().expect("respawned raw");
+            let af = raw.get_property_string("af").ok().flatten().unwrap_or_default();
+            assert!(
+                af.contains(NIGHT_MODE_AF_LABEL),
+                "respawned session must restore {NIGHT_MODE_AF_LABEL}, got '{af}'"
+            );
+        }
+
+        // Audio delay clamping, stepping, and libmpv round-trip
+        ctrl.set_audio_delay(0.15).expect("set audio delay +0.15s");
+        assert!((ctrl.state().audio_delay - 0.15).abs() < 0.001);
+        let stepped = ctrl
+            .adjust_audio_delay(-0.05)
+            .expect("adjust audio delay -0.05s");
+        assert!((stepped - 0.10).abs() < 0.001);
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            let live_delay = raw.get_property_f64("audio-delay").expect("get audio-delay");
+            assert!(
+                (live_delay - 0.10).abs() < 0.005,
+                "expected libmpv audio-delay ~0.10, got {live_delay}"
+            );
+        }
+
+        ctrl.set_audio_delay(99.0).expect("clamp high");
+        assert!((ctrl.state().audio_delay - 5.0).abs() < 0.001);
+        ctrl.set_audio_delay(-99.0).expect("clamp low");
+        assert!((ctrl.state().audio_delay - (-5.0)).abs() < 0.001);
+
+        // stop() resets audio-delay to 0.0 and current_chapter to None while preserving night_mode_audio
+        ctrl.stop().expect("stop resets audio delay");
+        let after_stop = ctrl.state();
+        assert!((after_stop.audio_delay).abs() < 0.001);
+        assert_eq!(after_stop.current_chapter, None);
+        assert!(after_stop.night_mode_audio);
+        {
+            let raw = ctrl.current_raw().expect("active raw");
+            let live_delay = raw.get_property_f64("audio-delay").expect("get audio-delay after stop");
+            assert!(live_delay.abs() < 0.005);
+        }
+
+        ctrl.shutdown();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_gpu_capture_screenshot_supports_video_subtitles_and_turkish_paths() {
+        if should_skip_libmpv_in_ci() {
+            return;
+        }
+        let ctrl = MpvController::new();
+        let _vid_hwnd = ctrl
+            .attach_standalone_gpu_host(640, 360)
+            .expect("attach standalone hidden GPU VideoHost");
+
+        ctrl.play_url(
+            "av://lavfi:testsrc2=size=640x360:rate=30:duration=10",
+            Some("Şöhret Güneş"),
+        )
+        .expect("start lavfi GPU playback");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let st = ctrl.state();
+            if !st.buffering && st.width >= 640 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for GPU playback before screenshot: {:?}",
+                st
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        ctrl.set_paused(true).expect("pause before screenshot");
+        thread::sleep(Duration::from_millis(100));
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-mpv-gpu-shot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let video_path = build_screenshot_path_in_dir(&dir, "Şöhret: Güneş", 62.0);
+        let sub_path = dir.join("Şöhret_Güneş_00-01-02_subs.png");
+
+        ctrl.capture_screenshot(&video_path, ScreenshotMode::Video)
+            .expect("GPU capture_screenshot(Video) must succeed");
+        ctrl.capture_screenshot(&sub_path, ScreenshotMode::Subtitles)
+            .expect("GPU capture_screenshot(Subtitles) must succeed");
+
+        let img_video = image::open(&video_path)
+            .expect("open video screenshot PNG")
+            .to_rgb8();
+        let img_sub = image::open(&sub_path)
+            .expect("open subtitles screenshot PNG")
+            .to_rgb8();
+        assert_eq!(img_video.dimensions(), (640, 360));
+        assert_eq!(img_sub.dimensions(), (640, 360));
+
+        ctrl.detach_host_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

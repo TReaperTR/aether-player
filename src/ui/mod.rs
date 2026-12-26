@@ -1,4 +1,5 @@
 pub mod addons_settings;
+pub mod calendar;
 pub mod cinema_player;
 pub mod command_palette;
 pub mod detail;
@@ -7,6 +8,7 @@ pub mod home;
 pub mod hover_stage;
 pub mod image_cache;
 pub mod library;
+pub mod person_drawer;
 pub mod player_panel;
 pub mod preview_drawer;
 pub mod reviews;
@@ -173,7 +175,7 @@ pub fn render_dropdown_backdrop(
 ) -> Option<AnyElement> {
     if matches!(
         app.open_dropdown,
-        OpenDropdown::None | OpenDropdown::StremioEmailModal
+        OpenDropdown::None | OpenDropdown::StremioEmailModal | OpenDropdown::LibraryStatsModal
     ) {
         return None;
     }
@@ -1435,6 +1437,57 @@ pub fn icon_nav_addons(sz: Pixels, color: Rgba) -> AnyElement {
     )
     .w(sz)
     .h(sz)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+/// Monochrome sidebar Calendar icon (rounded frame + 2 top rings + inner header hairline).
+pub fn icon_nav_calendar(color: Rgba, size: Pixels) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32();
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let pt = |nx: f32, ny: f32| point(px(x + nx * w), px(y + ny * h));
+
+            // Rounded outer calendar frame
+            let mut frame = PathBuilder::stroke(px(1.5));
+            frame.move_to(pt(0.24, 0.24));
+            frame.line_to(pt(0.76, 0.24));
+            frame.curve_to(pt(0.84, 0.32), pt(0.84, 0.24));
+            frame.line_to(pt(0.84, 0.76));
+            frame.curve_to(pt(0.76, 0.84), pt(0.84, 0.84));
+            frame.line_to(pt(0.24, 0.84));
+            frame.curve_to(pt(0.16, 0.76), pt(0.16, 0.84));
+            frame.line_to(pt(0.16, 0.32));
+            frame.curve_to(pt(0.24, 0.24), pt(0.16, 0.24));
+            if let Ok(path) = frame.build() {
+                window.paint_path(path, color);
+            }
+
+            // Two top calendar binding rings
+            for rx in [0.34, 0.66] {
+                let mut ring = PathBuilder::stroke(px(1.55));
+                ring.move_to(pt(rx, 0.14));
+                ring.line_to(pt(rx, 0.29));
+                if let Ok(path) = ring.build() {
+                    window.paint_path(path, color);
+                }
+            }
+
+            // Inner header divider hairline
+            let mut bar = PathBuilder::stroke(px(1.35));
+            bar.move_to(pt(0.16, 0.42));
+            bar.line_to(pt(0.84, 0.42));
+            if let Ok(path) = bar.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(size)
+    .h(size)
     .flex_shrink_0()
     .into_any_element()
 }

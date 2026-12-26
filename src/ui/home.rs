@@ -6,8 +6,9 @@ use gpui::{
 use crate::api::stremio::{
     metahub_background_url, DiscoverSort, DiscoverYearRange, MetaSummary,
 };
-use crate::app::AetherApp;
+use crate::app::{AetherApp, TASTE_RAIL_ID};
 use crate::core::library::{LibraryEntry, LibraryFilterTab};
+use crate::core::taste::TasteProfile;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     compute_responsive_grid_columns, compute_responsive_poster_card_size, format_runtime_tr,
@@ -37,14 +38,36 @@ pub const QUICK_GENRES: &[(&str, &str)] = &[
 enum RailSeeAllTarget {
     Library(LibraryFilterTab),
     Discover {
-        media_type: &'static str,
+        media_type: String,
         catalog_id: &'static str,
-        genre: &'static str,
+        genre: String,
         min_imdb: Option<f32>,
         year_range: DiscoverYearRange,
         sort: DiscoverSort,
         mood: Option<&'static str>,
     },
+}
+
+impl RailSeeAllTarget {
+    fn discover(
+        media_type: &str,
+        catalog_id: &'static str,
+        genre: &str,
+        min_imdb: Option<f32>,
+        year_range: DiscoverYearRange,
+        sort: DiscoverSort,
+        mood: Option<&'static str>,
+    ) -> Self {
+        Self::Discover {
+            media_type: media_type.to_string(),
+            catalog_id,
+            genre: genre.to_string(),
+            min_imdb,
+            year_range,
+            sort,
+            mood,
+        }
+    }
 }
 
 /// Renders the Apple TV+ x Netflix Editorial `Ana Sayfa`:
@@ -56,6 +79,9 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
     let stremio_lib_items = app.home_stremio_shelf();
     let top_rated_mixed = app.home_top_rated_mixed();
     let new_releases_mixed = app.home_new_releases_mixed();
+    let has_continue = !continue_items.is_empty();
+    let show_taste_rail = app.taste_profile.is_some()
+        && (!app.taste_recs.is_empty() || app.taste_recs_loading);
 
     div()
         .id("home-scroll-root")
@@ -91,8 +117,16 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                         .px(t.s(28.0))
                         .pt(t.s(10.0))
                         // Rail 1: İzlemeye Devam Et (clean 16:9 widescreen cards)
-                        .when(!continue_items.is_empty(), |el| {
+                        .when(has_continue, |el| {
                             el.child(render_continue_row(app, continue_items, t, cx))
+                        })
+                        // Personalized Taste Rail right after Continue Watching when active
+                        .when(has_continue && show_taste_rail, |el| {
+                            if let Some(profile) = app.taste_profile.as_ref() {
+                                el.child(render_taste_row(app, profile, t, cx))
+                            } else {
+                                el
+                            }
                         })
                         // Rail 2: Top 10 Trend Filmler
                         .child(render_top10_numbered_row(
@@ -100,15 +134,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                             "Top 10 Trend Filmler",
                             &app.home_bundle.trending_movies,
                             app.home_loading,
-                            RailSeeAllTarget::Discover {
-                                media_type: "movie",
-                                catalog_id: "top",
-                                genre: "",
-                                min_imdb: None,
-                                year_range: DiscoverYearRange::All,
-                                sort: DiscoverSort::Recommended,
-                                mood: None,
-                            },
+                            RailSeeAllTarget::discover(
+                                "movie",
+                                "top",
+                                "",
+                                None,
+                                DiscoverYearRange::All,
+                                DiscoverSort::Recommended,
+                                None,
+                            ),
                             app,
                             t,
                             cx,
@@ -119,19 +153,27 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                             "Top 10 Popüler Diziler",
                             &app.home_bundle.popular_series,
                             app.home_loading,
-                            RailSeeAllTarget::Discover {
-                                media_type: "series",
-                                catalog_id: "top",
-                                genre: "",
-                                min_imdb: None,
-                                year_range: DiscoverYearRange::All,
-                                sort: DiscoverSort::Recommended,
-                                mood: None,
-                            },
+                            RailSeeAllTarget::discover(
+                                "series",
+                                "top",
+                                "",
+                                None,
+                                DiscoverYearRange::All,
+                                DiscoverSort::Recommended,
+                                None,
+                            ),
                             app,
                             t,
                             cx,
                         ))
+                        // Personalized Taste Rail right after Top 10 Series when Continue Watching is empty
+                        .when(!has_continue && show_taste_rail, |el| {
+                            if let Some(profile) = app.taste_profile.as_ref() {
+                                el.child(render_taste_row(app, profile, t, cx))
+                            } else {
+                                el
+                            }
+                        })
                         // Rail 4: Stremio Kütüphanem
                         .when(!stremio_lib_items.is_empty(), |el| {
                             el.child(render_stremio_library_row(app, stremio_lib_items, t, cx))
@@ -143,15 +185,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                                 "IMDb Başyapıtlar",
                                 top_rated_mixed,
                                 app.home_loading,
-                                RailSeeAllTarget::Discover {
-                                    media_type: "movie",
-                                    catalog_id: "imdbRating",
-                                    genre: "",
-                                    min_imdb: Some(8.0),
-                                    year_range: DiscoverYearRange::All,
-                                    sort: DiscoverSort::ImdbDesc,
-                                    mood: None,
-                                },
+                                RailSeeAllTarget::discover(
+                                    "movie",
+                                    "imdbRating",
+                                    "",
+                                    Some(8.0),
+                                    DiscoverYearRange::All,
+                                    DiscoverSort::ImdbDesc,
+                                    None,
+                                ),
                                 app,
                                 t,
                                 cx,
@@ -164,15 +206,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                                 "Yeni Çıkanlar",
                                 new_releases_mixed,
                                 app.home_loading,
-                                RailSeeAllTarget::Discover {
-                                    media_type: "movie",
-                                    catalog_id: "year",
-                                    genre: "",
-                                    min_imdb: None,
-                                    year_range: DiscoverYearRange::Recent2025_2026,
-                                    sort: DiscoverSort::NewestDesc,
-                                    mood: None,
-                                },
+                                RailSeeAllTarget::discover(
+                                    "movie",
+                                    "year",
+                                    "",
+                                    None,
+                                    DiscoverYearRange::Recent2025_2026,
+                                    DiscoverSort::NewestDesc,
+                                    None,
+                                ),
                                 app,
                                 t,
                                 cx,
@@ -185,15 +227,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                                 "Bilim Kurgu & Gerilim",
                                 &app.home_bundle.scifi_thriller,
                                 false,
-                                RailSeeAllTarget::Discover {
-                                    media_type: "movie",
-                                    catalog_id: "top",
-                                    genre: "Sci-Fi",
-                                    min_imdb: None,
-                                    year_range: DiscoverYearRange::All,
-                                    sort: DiscoverSort::Recommended,
-                                    mood: None,
-                                },
+                                RailSeeAllTarget::discover(
+                                    "movie",
+                                    "top",
+                                    "Sci-Fi",
+                                    None,
+                                    DiscoverYearRange::All,
+                                    DiscoverSort::Recommended,
+                                    None,
+                                ),
                                 app,
                                 t,
                                 cx,
@@ -206,15 +248,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                                 "Aksiyon & Macera",
                                 &app.home_bundle.action_adventure,
                                 false,
-                                RailSeeAllTarget::Discover {
-                                    media_type: "movie",
-                                    catalog_id: "top",
-                                    genre: "Action",
-                                    min_imdb: None,
-                                    year_range: DiscoverYearRange::All,
-                                    sort: DiscoverSort::Recommended,
-                                    mood: None,
-                                },
+                                RailSeeAllTarget::discover(
+                                    "movie",
+                                    "top",
+                                    "Action",
+                                    None,
+                                    DiscoverYearRange::All,
+                                    DiscoverSort::Recommended,
+                                    None,
+                                ),
                                 app,
                                 t,
                                 cx,
@@ -227,15 +269,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                                 "Suç & Dram",
                                 &app.home_bundle.crime_drama,
                                 false,
-                                RailSeeAllTarget::Discover {
-                                    media_type: "series",
-                                    catalog_id: "top",
-                                    genre: "Crime",
-                                    min_imdb: None,
-                                    year_range: DiscoverYearRange::All,
-                                    sort: DiscoverSort::Recommended,
-                                    mood: None,
-                                },
+                                RailSeeAllTarget::discover(
+                                    "series",
+                                    "top",
+                                    "Crime",
+                                    None,
+                                    DiscoverYearRange::All,
+                                    DiscoverSort::Recommended,
+                                    None,
+                                ),
                                 app,
                                 t,
                                 cx,
@@ -248,15 +290,15 @@ pub fn render_home(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>
                                 "Animasyon & Fantastik",
                                 &app.home_bundle.animation_picks,
                                 false,
-                                RailSeeAllTarget::Discover {
-                                    media_type: "movie",
-                                    catalog_id: "top",
-                                    genre: "Animation",
-                                    min_imdb: None,
-                                    year_range: DiscoverYearRange::All,
-                                    sort: DiscoverSort::Recommended,
-                                    mood: None,
-                                },
+                                RailSeeAllTarget::discover(
+                                    "movie",
+                                    "top",
+                                    "Animation",
+                                    None,
+                                    DiscoverYearRange::All,
+                                    DiscoverSort::Recommended,
+                                    None,
+                                ),
                                 app,
                                 t,
                                 cx,
@@ -910,10 +952,11 @@ fn render_hero_billboard(
         .into_any_element()
 }
 
-/// Calm editorial rail header with borderless `Tümü >` link (ZERO bordered pill button!).
-fn render_rail_header(
+/// Calm editorial rail header with optional muted inline subtitle and borderless `Tümü >` link.
+fn render_rail_header_with_subtitle(
     id_prefix: &'static str,
     title: &'static str,
+    subtitle: Option<&str>,
     target: RailSeeAllTarget,
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
@@ -927,10 +970,34 @@ fn render_rail_header(
         .gap(t.s(12.0))
         .child(
             div()
-                .text_size(t.s(18.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text_primary)
-                .child(title),
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(t.s(10.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(t.s(18.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child(title),
+                )
+                .when_some(
+                    subtitle.map(str::trim).filter(|s| !s.is_empty()),
+                    |row, sub| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .text_size(t.s(12.5))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(sub.to_string()),
+                        )
+                    },
+                ),
         )
         .child(
             div()
@@ -958,9 +1025,9 @@ fn render_rail_header(
                         mood,
                     } => {
                         this.open_discover_preset(
-                            (*media_type).to_string(),
+                            media_type.clone(),
                             (*catalog_id).to_string(),
-                            (*genre).to_string(),
+                            genre.clone(),
                             *min_imdb,
                             *year_range,
                             *sort,
@@ -972,6 +1039,96 @@ fn render_rail_header(
                 .child("Tümü")
                 .child(icon_chevron(t.s(11.0), t.text_muted, true)),
         )
+        .into_any_element()
+}
+
+fn render_rail_header(
+    id_prefix: &'static str,
+    title: &'static str,
+    target: RailSeeAllTarget,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    render_rail_header_with_subtitle(id_prefix, title, None, target, t, cx)
+}
+
+/// Personalized 100% local `"Senin Zevkine Göre"` horizontal cinema poster rail routed via `TASTE_RAIL_ID`.
+fn render_taste_row(
+    app: &AetherApp,
+    profile: &TasteProfile,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    let (card_w, poster_h) = compute_responsive_poster_card_size(app.viewport_width_px, t);
+    let visible_cols = compute_responsive_grid_columns(app.viewport_width_px, t);
+    let arrow_top = px(((poster_h.as_f32() - t.s(36.0).as_f32()) * 0.5).max(80.0));
+    let top_genre = profile.top_genres.first().cloned().unwrap_or_default();
+    let media_type = match profile.media_type.as_str() {
+        "movie" => "movie",
+        "series" => "series",
+        _ => "all",
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(t.s(12.0))
+        .child(render_rail_header_with_subtitle(
+            TASTE_RAIL_ID,
+            "Senin Zevkine Göre",
+            Some(profile.subtitle_tr.as_str()),
+            RailSeeAllTarget::discover(
+                media_type,
+                "top",
+                &top_genre,
+                None,
+                DiscoverYearRange::All,
+                DiscoverSort::Recommended,
+                None,
+            ),
+            t,
+            cx,
+        ))
+        .child(if app.taste_recs_loading && app.taste_recs.is_empty() {
+            render_skeleton_row_responsive(app.viewport_width_px, t)
+        } else {
+            let count = app.taste_recs.len().min(24);
+            let cards: Vec<AnyElement> = app
+                .taste_recs
+                .iter()
+                .take(24)
+                .enumerate()
+                .map(|(idx, item)| {
+                    let prog = app
+                        .library
+                        .get(&item.id)
+                        .map(|e| e.progress_ratio())
+                        .filter(|&r| r > 0.02 && r < 0.96);
+                    render_cinema_poster_card_sized(
+                        &format!("{TASTE_RAIL_ID}-{idx}-{}", item.id),
+                        item,
+                        prog,
+                        None,
+                        card_w,
+                        poster_h,
+                        t,
+                        cx,
+                    )
+                })
+                .collect();
+
+            render_horizontal_scroll_rail(
+                TASTE_RAIL_ID,
+                count,
+                visible_cols,
+                t.s(16.0),
+                arrow_top,
+                cards,
+                app,
+                t,
+                cx,
+            )
+        })
         .into_any_element()
 }
 
@@ -1464,6 +1621,8 @@ mod tests {
             background: None,
             year: Some("2024".to_string()),
             imdb_rating: Some("8.4".to_string()),
+            genres: Vec::new(),
+            runtime_min: None,
             status: None,
             favorite: false,
             rating: None,

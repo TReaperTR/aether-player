@@ -16,7 +16,11 @@ use gpui::{
 };
 
 use crate::api::discover::{
-    fetch_imdb_advanced_discover, search_smart_with_concepts, AdvancedDiscoverQuery, DiscoverTheme,
+    fetch_imdb_advanced_discover, fetch_personalized_recommendations, search_smart_with_concepts,
+    AdvancedDiscoverQuery, DiscoverTheme,
+};
+use crate::api::person::{
+    fetch_person_filmography, get_cached_person_filmography, PersonCredit, PersonProfile,
 };
 use crate::api::reviews::{
     fetch_title_reviews_raw, get_cached_reviews, has_pending_review_translations,
@@ -38,9 +42,13 @@ use crate::core::ai_subtitles::{
     translate_cues_with_ai_progressive, AiSubtitleError, AiTranslationProgress,
     MediaSubtitleContext,
 };
+use crate::core::calendar::{
+    hydrate_calendar_schedule, load_cached_calendar_schedule, CalendarEpisodeItem,
+    CalendarSchedule,
+};
 use crate::core::config::{
     app_data_dir, config_file_path, select_auto_shader_profile, AiSubtitleProvider, AppConfig,
-    HoverDelayMode, PreferredLang, ThemeId, UiScale,
+    HoverDelayMode, PreferredLang, StreamProfile, ThemeId, UiScale,
 };
 use crate::core::library::{
     export_backup_to_file, import_backup_from_file, library_file_path, LibraryCounts,
@@ -55,15 +63,20 @@ use crate::core::subtitles::{
     search_subtitles_parallel, MatchTier, SkipSegment, SkipSegmentKind, SubtitleCandidate,
     VideoMatchContext,
 };
+use crate::core::taste::{
+    compute_taste_profile, compute_watch_stats, LibraryWatchStats, TasteProfile,
+};
 use crate::core::translate::{
     get_cached_turkish, get_cached_turkish_map, is_likely_turkish,
     normalize_text_preserving_paragraphs, prewarm_turkish_batch, translate_batch_to_turkish,
 };
+use crate::core::updater::{check_latest_github_release, UpdateCheckOutcome};
+use crate::player::mpv_ffi::{build_screenshot_path, chapter_at_time, ScreenshotMode};
 use crate::player::{
     discover_libmpv_path, normalize_render_size, resolve_magnet_info_hash,
-    shutdown_managed_streaming_server, MpvController, MpvState, MpvTrack, PreviewTrailerPlayer,
-    PreviewTrailerState, ServerHealth, ShaderProfile, StreamKind, StreamingBridge, SubStylePreset,
-    VideoFrame,
+    shutdown_managed_streaming_server, MpvChapter, MpvController, MpvState, MpvTrack,
+    PreviewTrailerPlayer, PreviewTrailerState, ServerHealth, ShaderProfile, StreamKind,
+    StreamingBridge, SubStylePreset, VideoFrame,
 };
 use crate::ui::addons_settings::{render_addons, render_settings};
 use crate::ui::cinema_player::{
@@ -177,16 +190,121 @@ struct SearchCacheSig {
     sort: DiscoverSort,
 }
 
+/// Official SourceForge Windows `libmpv-2.dll` download directory for fresh-PC onboarding.
+pub const LIBMPV_DOWNLOAD_URL: &str =
+    "https://sourceforge.net/projects/mpv-player-windows/files/libmpv/";
+
+/// Trusted GitHub repository URL prefix for in-app release downloads.
+const GITHUB_RELEASE_URL_PREFIX: &str = "https://github.com/TReaperTR/aether-player/";
+
+/// TTL for silently prefetched next-episode stream results (protects signed Debrid URLs).
+const NEXT_EPISODE_PREFETCH_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Rail ID routed directly to `AetherApp::taste_rail_scroll`.
+pub const TASTE_RAIL_ID: &str = "row-taste-recs";
+
+struct PreloadedStartupData {
+    session: StremioSession,
+    library: LibraryStore,
+    catalog_cache: CatalogCache,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NextEpisodePrefetchKey {
+    pub meta_id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub video_id: String,
+    pub has_debrid: bool,
+    pub stream_profile: StreamProfile,
+    pub preferred_lang: PreferredLang,
+}
+
+pub(crate) struct PrefetchedEpisodeStreams {
+    pub key: NextEpisodePrefetchKey,
+    pub report: AddonStreamFetchReport,
+    pub rank: StreamRankResult,
+    pub fetched_at: Instant,
+}
+
+/// Pure gate determining when the single-flight next-episode prefetcher should fire.
+pub(crate) fn should_trigger_next_ep_prefetch(
+    playing_trailer: bool,
+    playing: bool,
+    time_pos: f64,
+    duration: f64,
+) -> bool {
+    if playing_trailer || !playing || !duration.is_finite() || duration < 120.0 {
+        return false;
+    }
+    let pos = time_pos.max(0.0);
+    let remaining = duration - pos;
+    remaining <= 180.0 || (pos / duration) >= 0.85
+}
+
+/// Pure TTL & key freshness check for prefetched next-episode streams.
+pub(crate) fn is_prefetched_streams_usable(
+    cached: &PrefetchedEpisodeStreams,
+    key: &NextEpisodePrefetchKey,
+    now: Instant,
+) -> bool {
+    cached.key == *key
+        && now.saturating_duration_since(cached.fetched_at) < NEXT_EPISODE_PREFETCH_TTL
+        && cached.rank.best.is_some()
+}
+
+/// Filter tabs inside the Clickable Person Filmography slide-over drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PersonCreditsFilter {
+    #[default]
+    All,
+    Movies,
+    Series,
+}
+
+impl PersonCreditsFilter {
+    pub const ALL: &'static [PersonCreditsFilter] = &[
+        PersonCreditsFilter::All,
+        PersonCreditsFilter::Movies,
+        PersonCreditsFilter::Series,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::All => "Tümü",
+            Self::Movies => "Filmler",
+            Self::Series => "Diziler",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Home,
     Discover,
+    Calendar,
     Search,
     Detail { media_type: String, id: String },
     Player,
     Library,
     Addons,
     Settings,
+}
+
+impl Route {
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            Self::Home => "Ana Sayfa",
+            Self::Discover => "Keşfet",
+            Self::Calendar => "Takvim",
+            Self::Search => "Arama",
+            Self::Detail { .. } => "Detay",
+            Self::Player => "Oynatıcı",
+            Self::Library => "Kütüphane",
+            Self::Addons => "Eklentiler",
+            Self::Settings => "Ayarlar",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +417,8 @@ pub enum DemoPlayerPopover {
     Sources,
     Shortcuts,
     Settings,
+    Display,
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -739,6 +859,7 @@ pub enum OpenDropdown {
     LibraryType,
     LibraryCollection,
     LibrarySort,
+    LibraryStatsModal,
     DetailStreamFilter,
     DetailWatchMenu,
     StremioEmailModal,
@@ -800,6 +921,7 @@ pub struct AetherApp {
     // 120fps / 185Hz Smooth Damped Scrolling & Mouse-Draggable Horizontal Rails
     pub home_scroll: SmoothScrollState,
     pub discover_scroll: SmoothScrollState,
+    pub calendar_scroll: SmoothScrollState,
     pub search_scroll: SmoothScrollState,
     pub library_scroll: SmoothScrollState,
     pub detail_scroll: SmoothScrollState,
@@ -809,6 +931,8 @@ pub struct AetherApp {
     pub settings_scroll: SmoothScrollState,
     pub hover_reviews_scroll: SmoothScrollState,
     pub preview_drawer_scroll: SmoothScrollState,
+    pub person_drawer_scroll: SmoothScrollState,
+    pub taste_rail_scroll: SmoothScrollState,
     rail_scrolls: HashMap<String, SmoothScrollState>,
     active_rail_drag: Option<RailDragState>,
     last_rail_drag_ended: Option<Instant>,
@@ -817,6 +941,7 @@ pub struct AetherApp {
     library_version: u64,
     cached_library_version: u64,
     cached_library_counts: LibraryCounts,
+    cached_watch_stats: LibraryWatchStats,
     cached_continue_watching: Vec<LibraryEntry>,
     cached_stremio_shelf: Vec<LibraryEntry>,
     cached_completed_ids: HashSet<String>,
@@ -833,6 +958,7 @@ pub struct AetherApp {
 
     home_data_version: u64,
     cached_home_version: u64,
+    cached_home_hero_slides: Vec<MetaSummary>,
     cached_home_top_rated_mixed: Vec<MetaSummary>,
     cached_home_new_releases_mixed: Vec<MetaSummary>,
 
@@ -1055,6 +1181,41 @@ pub struct AetherApp {
     pub palette_query: String,
     pub palette_selected: usize,
 
+    // Release Calendar (`Route::Calendar`)
+    pub calendar_schedule: Option<CalendarSchedule>,
+    pub calendar_loading: bool,
+    pub calendar_hide_watched: bool,
+    pub calendar_selected_day: Option<chrono::NaiveDate>,
+    calendar_gen: u64,
+
+    // Clickable Person Filmography Slide-Over Drawer
+    pub person_drawer_open: bool,
+    pub person_drawer_query: String,
+    pub person_drawer_profile: Option<PersonProfile>,
+    pub person_drawer_loading: bool,
+    pub person_drawer_error: Option<String>,
+    pub person_drawer_filter: PersonCreditsFilter,
+    pub person_drawer_bio_expanded: bool,
+    person_drawer_gen: u64,
+
+    // Local "Senin Zevkine Göre" Taste Engine
+    pub taste_profile: Option<TasteProfile>,
+    pub taste_recs: Vec<MetaSummary>,
+    pub taste_recs_loading: bool,
+    pub taste_recs_sig: Option<u64>,
+    taste_gen: u64,
+
+    // Single-Flight Next-Episode Background Stream Prefetcher (0 UI wakeups, 15m TTL)
+    prefetched_next_episode: Option<PrefetchedEpisodeStreams>,
+    prefetch_in_flight_key: Option<NextEpisodePrefetchKey>,
+    prefetch_attempted_key: Option<NextEpisodePrefetchKey>,
+    demo_chapters_override: Option<Vec<MpvChapter>>,
+
+    // Fresh-PC `libmpv-2.dll` Setup Guide & GitHub Releases Update Checker
+    pub libmpv_guide_open: bool,
+    pub update_check_busy: bool,
+    pub update_check_outcome: Option<UpdateCheckOutcome>,
+
     // Quiet Apple OSD Toast
     pub toast_message: Option<String>,
     pub toast_is_error: bool,
@@ -1063,10 +1224,28 @@ pub struct AetherApp {
 
 impl AetherApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppConfig::load();
-        let session = StremioSession::load();
-        let library = LibraryStore::load();
-        let cached_home = CatalogCache::load().home_bundle.unwrap_or_default();
+        Self::new_with_preloaded(AppConfig::load(), None, window, cx)
+    }
+
+    fn new_with_preloaded(
+        config: AppConfig,
+        preloaded: Option<PreloadedStartupData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let PreloadedStartupData {
+            session,
+            mut library,
+            catalog_cache,
+        } = preloaded.unwrap_or_else(|| PreloadedStartupData {
+            session: StremioSession::load(),
+            library: LibraryStore::load(),
+            catalog_cache: CatalogCache::load(),
+        });
+        let backfilled_meta_count = library.backfill_metadata_from_catalog_cache(&catalog_cache);
+        let initial_calendar_schedule = load_cached_calendar_schedule(&library);
+        let initial_watch_stats = compute_watch_stats(&library);
+        let cached_home = catalog_cache.home_bundle.unwrap_or_default();
         let has_cached_home = !cached_home.trending_movies.is_empty()
             || !cached_home.popular_series.is_empty();
         let client = StremioClient::new();
@@ -1084,9 +1263,10 @@ impl AetherApp {
         let mpv_state = mpv.state();
         let preview_trailer = PreviewTrailerPlayer::new();
         let preview_trailer_state = preview_trailer.state();
-        let libmpv_path = discover_libmpv_path().map(|p| p.display().to_string());
+        // Reuse MpvController::new()'s discovered DLL path (avoids duplicate synchronous PATH scan!)
+        let libmpv_path = mpv_state.dll_path.clone();
         let libmpv_available = libmpv_path.is_some();
-        let ffmpeg_available = discover_ffmpeg_path().is_some();
+        let ffmpeg_available = false;
 
         let default_lib_tab = if library.counts().stremio_library > 0 {
             LibraryFilterTab::StremioLibrary
@@ -1161,6 +1341,7 @@ impl AetherApp {
             original_reviews: HashSet::new(),
             home_scroll: SmoothScrollState::new(),
             discover_scroll: SmoothScrollState::new(),
+            calendar_scroll: SmoothScrollState::new(),
             search_scroll: SmoothScrollState::new(),
             library_scroll: SmoothScrollState::new(),
             detail_scroll: SmoothScrollState::new(),
@@ -1170,12 +1351,15 @@ impl AetherApp {
             settings_scroll: SmoothScrollState::new(),
             hover_reviews_scroll: SmoothScrollState::new(),
             preview_drawer_scroll: SmoothScrollState::new(),
+            person_drawer_scroll: SmoothScrollState::new(),
+            taste_rail_scroll: SmoothScrollState::new(),
             rail_scrolls,
             active_rail_drag: None,
             last_rail_drag_ended: None,
             library_version: 1,
             cached_library_version: 0,
             cached_library_counts: LibraryCounts::default(),
+            cached_watch_stats: initial_watch_stats,
             cached_continue_watching: Vec::new(),
             cached_stremio_shelf: Vec::new(),
             cached_completed_ids: HashSet::new(),
@@ -1184,6 +1368,7 @@ impl AetherApp {
             library_visible_limit: 60,
             home_data_version: 1,
             cached_home_version: 0,
+            cached_home_hero_slides: Vec::new(),
             cached_home_top_rated_mixed: Vec::new(),
             cached_home_new_releases_mixed: Vec::new(),
             discover_data_version: 1,
@@ -1381,18 +1566,49 @@ impl AetherApp {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            calendar_schedule: initial_calendar_schedule,
+            calendar_loading: false,
+            calendar_hide_watched: false,
+            calendar_selected_day: None,
+            calendar_gen: 0,
+            person_drawer_open: false,
+            person_drawer_query: String::new(),
+            person_drawer_profile: None,
+            person_drawer_loading: false,
+            person_drawer_error: None,
+            person_drawer_filter: PersonCreditsFilter::All,
+            person_drawer_bio_expanded: false,
+            person_drawer_gen: 0,
+            taste_profile: None,
+            taste_recs: Vec::new(),
+            taste_recs_loading: false,
+            taste_recs_sig: None,
+            taste_gen: 0,
+            prefetched_next_episode: None,
+            prefetch_in_flight_key: None,
+            prefetch_attempted_key: None,
+            demo_chapters_override: None,
+            libmpv_guide_open: false,
+            update_check_busy: false,
+            update_check_outcome: None,
             toast_message: None,
             toast_is_error: false,
             toast_gen: 0,
         };
 
+        if backfilled_meta_count > 0 {
+            app.persist_library_async();
+        }
         app.ensure_view_caches();
+        app.probe_ffmpeg_async(cx);
         app.load_home_catalog(cx);
         if has_cached_home {
             app.queue_home_hero_translations(cx);
             app.prewarm_home_turkish(cx);
             app.prewarm_home_hero_reviews(cx);
+            app.prefetch_adjacent_hero_backdrops();
         }
+        app.refresh_taste_recommendations(cx);
         app.ensure_streaming_server_ready(cx);
         app.start_mpv_state_observer(cx);
         app.start_mpv_frame_observer(cx);
@@ -1405,6 +1621,30 @@ impl AetherApp {
             app.enrich_missing_library_metadata(cx);
         }
         app
+    }
+
+    pub fn route_label(&self) -> &'static str {
+        self.route.label_tr()
+    }
+
+    fn probe_ffmpeg_async(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let found = crate::tokio_handle()
+                .spawn_blocking(discover_ffmpeg_path)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if found {
+                let _ = this.update(cx, |app, cx| {
+                    if !app.ffmpeg_available {
+                        app.ffmpeg_available = true;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn is_gpu_direct_surface(&self) -> bool {
@@ -1438,6 +1678,7 @@ impl AetherApp {
     fn ensure_library_caches(&mut self) {
         if self.cached_library_version != self.library_version {
             self.cached_library_counts = self.library.counts();
+            self.cached_watch_stats = compute_watch_stats(&self.library);
             self.cached_continue_watching = self.library.continue_watching(12);
             self.cached_stremio_shelf = self.library.stremio_library_items(18);
             self.cached_completed_ids = self.library.completed_id_set();
@@ -1477,6 +1718,11 @@ impl AetherApp {
     #[inline]
     pub fn library_counts(&self) -> LibraryCounts {
         self.cached_library_counts
+    }
+
+    #[inline]
+    pub fn library_watch_stats(&self) -> &LibraryWatchStats {
+        &self.cached_watch_stats
     }
 
     #[inline]
@@ -1539,24 +1785,57 @@ impl AetherApp {
         &self.cached_filtered_streams
     }
 
+    fn rebuild_home_caches(&mut self) {
+        self.cached_home_hero_slides = if !self.home_bundle.hero_slides.is_empty() {
+            self.home_bundle
+                .hero_slides
+                .iter()
+                .take(5)
+                .map(|d| d.to_summary())
+                .collect()
+        } else {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            if let Some(ref h) = self.home_bundle.hero {
+                seen.insert(h.id.clone());
+                out.push(h.to_summary());
+            }
+            for item in self
+                .home_bundle
+                .trending_movies
+                .iter()
+                .chain(self.home_bundle.popular_series.iter())
+            {
+                if out.len() >= 5 {
+                    break;
+                }
+                if seen.insert(item.id.clone()) {
+                    out.push(item.clone());
+                }
+            }
+            out
+        };
+        self.cached_home_top_rated_mixed = interleave_metas_dedup(
+            &self.home_bundle.top_rated_movies,
+            &self.home_bundle.top_rated_series,
+            24,
+        );
+        self.cached_home_new_releases_mixed = interleave_metas_dedup(
+            &self.home_bundle.new_releases_movies,
+            &self.home_bundle.new_releases_series,
+            24,
+        );
+        self.cached_home_version = self.home_data_version;
+    }
+
     /// Rebuilds ALL O(1) memoized Home / Discover / Search / Detail / Library view caches ONLY
     /// when underlying data version or filter criteria change (0 per-frame allocations at 120fps!).
     fn ensure_view_caches(&mut self) {
         self.ensure_library_caches();
 
-        // 1. Home interleaved rails cache
+        // 1. Home hero slides & interleaved rails cache
         if self.cached_home_version != self.home_data_version {
-            self.cached_home_top_rated_mixed = interleave_metas_dedup(
-                &self.home_bundle.top_rated_movies,
-                &self.home_bundle.top_rated_series,
-                24,
-            );
-            self.cached_home_new_releases_mixed = interleave_metas_dedup(
-                &self.home_bundle.new_releases_movies,
-                &self.home_bundle.new_releases_series,
-                24,
-            );
-            self.cached_home_version = self.home_data_version;
+            self.rebuild_home_caches();
         }
 
         // 2. Discover filtered & sorted cache
@@ -1798,16 +2077,24 @@ impl AetherApp {
     // ========================================================================
 
     pub fn rail_scroll(&self, rail_id: &str) -> Option<&SmoothScrollState> {
+        if rail_id == TASTE_RAIL_ID {
+            return Some(&self.taste_rail_scroll);
+        }
         self.rail_scrolls.get(rail_id)
+    }
+
+    fn rail_scroll_mut(&mut self, rail_id: &str) -> &mut SmoothScrollState {
+        if rail_id == TASTE_RAIL_ID {
+            return &mut self.taste_rail_scroll;
+        }
+        self.rail_scrolls
+            .entry(rail_id.to_string())
+            .or_insert_with(SmoothScrollState::new)
     }
 
     pub fn scroll_rail_by(&mut self, rail_id: &str, delta_x: f32, cx: &mut Context<Self>) {
         self.dismiss_hover_stage_if_unpinned(cx);
-        let state = self
-            .rail_scrolls
-            .entry(rail_id.to_string())
-            .or_insert_with(SmoothScrollState::new);
-        state.scroll_x_by(delta_x);
+        self.rail_scroll_mut(rail_id).scroll_x_by(delta_x);
         cx.notify();
     }
 
@@ -1817,11 +2104,7 @@ impl AetherApp {
         ev: &ScrollEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let state = self
-            .rail_scrolls
-            .entry(rail_id.to_string())
-            .or_insert_with(SmoothScrollState::new);
-        if state.on_horizontal_wheel(ev) {
+        if self.rail_scroll_mut(rail_id).on_horizontal_wheel(ev) {
             self.dismiss_hover_stage_if_unpinned(cx);
             cx.notify();
             true
@@ -1847,6 +2130,7 @@ impl AetherApp {
         self.is_rail_dragging()
             || self.home_scroll.is_animating()
             || self.discover_scroll.is_animating()
+            || self.calendar_scroll.is_animating()
             || self.search_scroll.is_animating()
             || self.library_scroll.is_animating()
             || self.detail_scroll.is_animating()
@@ -1856,13 +2140,17 @@ impl AetherApp {
             || self.settings_scroll.is_animating()
             || self.hover_reviews_scroll.is_animating()
             || self.preview_drawer_scroll.is_animating()
+            || self.person_drawer_scroll.is_animating()
+            || self.taste_rail_scroll.is_animating()
             || self.rail_scrolls.values().any(|s| s.is_animating())
     }
 
     pub fn begin_rail_drag(&mut self, rail_id: &str, x: Pixels) {
-        self.rail_scrolls
-            .entry(rail_id.to_string())
-            .or_insert_with(SmoothScrollState::new);
+        if rail_id != TASTE_RAIL_ID {
+            self.rail_scrolls
+                .entry(rail_id.to_string())
+                .or_insert_with(SmoothScrollState::new);
+        }
         self.active_rail_drag = Some(RailDragState::begin(rail_id, x));
     }
 
@@ -1977,7 +2265,9 @@ impl AetherApp {
         } else {
             self.last_scroll_activity = Instant::now();
         }
-        if let Some(state) = self.rail_scrolls.get_mut(&rail_id) {
+        if rail_id == TASTE_RAIL_ID {
+            self.taste_rail_scroll.drag_x_by(dx);
+        } else if let Some(state) = self.rail_scrolls.get_mut(&rail_id) {
             state.drag_x_by(dx);
         }
         cx.notify();
@@ -1993,7 +2283,9 @@ impl AetherApp {
         if was_dragged {
             self.last_rail_drag_ended = Some(Instant::now());
             if let Some(vel) = release_vel {
-                if let Some(state) = self.rail_scrolls.get_mut(&rail_id) {
+                if rail_id == TASTE_RAIL_ID {
+                    self.taste_rail_scroll.release_drag_inertia_x(vel);
+                } else if let Some(state) = self.rail_scrolls.get_mut(&rail_id) {
                     state.release_drag_inertia_x(vel);
                 }
             }
@@ -2005,6 +2297,7 @@ impl AetherApp {
         let mut any = false;
         any |= self.home_scroll.step(window);
         any |= self.discover_scroll.step(window);
+        any |= self.calendar_scroll.step(window);
         any |= self.search_scroll.step(window);
         any |= self.library_scroll.step(window);
         any |= self.detail_scroll.step(window);
@@ -2014,6 +2307,8 @@ impl AetherApp {
         any |= self.settings_scroll.step(window);
         any |= self.hover_reviews_scroll.step(window);
         any |= self.preview_drawer_scroll.step(window);
+        any |= self.person_drawer_scroll.step(window);
+        any |= self.taste_rail_scroll.step(window);
         for rail in self.rail_scrolls.values_mut() {
             any |= rail.step(window);
         }
@@ -2328,6 +2623,9 @@ impl AetherApp {
         is_demo: bool,
         cx: &mut Context<Self>,
     ) {
+        if !is_demo && !self.libmpv_available {
+            return;
+        }
         if self.active_preview_key.as_deref() == Some(key.as_str())
             && (self.active_preview_frame.is_some()
                 || self.preview_trailer_state.loading
@@ -2591,7 +2889,7 @@ impl AetherApp {
     }
 
     fn prewarm_home_turkish(&mut self, cx: &mut Context<Self>) {
-        let mut batch = self.hero_slides();
+        let mut batch = self.hero_slides().to_vec();
         batch.extend(self.home_bundle.trending_movies.iter().take(12).cloned());
         batch.extend(self.home_bundle.popular_series.iter().take(12).cloned());
         batch.extend(self.home_bundle.top_rated_movies.iter().take(6).cloned());
@@ -2699,9 +2997,9 @@ impl AetherApp {
     fn queue_home_hero_translations(&mut self, cx: &mut Context<Self>) {
         let mut texts = Vec::new();
         for slide in self.hero_slides() {
-            if let Some(desc) = slide.description {
+            if let Some(ref desc) = slide.description {
                 if !desc.trim().is_empty() {
-                    texts.push(desc);
+                    texts.push(desc.clone());
                 }
             }
         }
@@ -2973,7 +3271,7 @@ impl AetherApp {
     fn prewarm_home_hero_reviews(&mut self, cx: &mut Context<Self>) {
         let hero_ids: Vec<String> = self
             .hero_slides()
-            .into_iter()
+            .iter()
             .take(2)
             .filter_map(|s| extract_imdb_id(&s.id))
             .collect();
@@ -3578,6 +3876,19 @@ impl AetherApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if !self.libmpv_available {
+            self.close_hover_stage(cx);
+            self.stop_preview_trailer(None, cx);
+            let yt_ids: Vec<String> = trailer_yt_id.into_iter().collect();
+            let fallback_url = best_trailer_watch_url(&id, &yt_ids, &title);
+            open_url_in_browser(&fallback_url);
+            self.show_toast(
+                "libmpv-2.dll bulunamadı — fragman tarayıcıda açılıyor",
+                false,
+                cx,
+            );
+            return;
+        }
         let resume_pos = self.preview_trailer.current_time_pos();
         let resolved_opt = self.active_preview_resolved.clone();
 
@@ -3641,6 +3952,7 @@ impl AetherApp {
         self.trailer_source_label = Some(resolved.source_label.clone());
         self.player_bar_expanded = true;
         self.demo_player_mode = None;
+        self.demo_chapters_override = None;
         self.hud_pinned_for_demo = false;
         self.up_next_dismissed = true;
         self.last_auto_skip_id = None;
@@ -3778,6 +4090,10 @@ impl AetherApp {
         let was_height = self.mpv_state.height;
         let was_shader = self.mpv_state.shader_profile;
         let was_media_title = self.mpv_state.media_title.clone();
+        let was_night_mode = self.mpv_state.night_mode_audio;
+        let was_audio_delay = self.mpv_state.audio_delay;
+        let was_chapters_len = self.mpv_state.chapters.len();
+        let was_current_chapter = self.mpv_state.current_chapter;
         let was_skip_id = active_skip_segment(&self.skip_segments, self.mpv_state.time_pos)
             .map(|s| s.id.clone());
         let was_up_next_window =
@@ -3787,7 +4103,20 @@ impl AetherApp {
         let was_xray_open = self.xray_open;
         let was_sub_translating = self.sub_translating;
 
+        let preserved_demo_chapter = if self.demo_chapters_override.is_some() {
+            self.mpv_state.current_chapter
+        } else {
+            None
+        };
         self.mpv_state = snapshot;
+        if let Some(ref demo_chapters) = self.demo_chapters_override {
+            if self.mpv_state.chapters.is_empty() {
+                self.mpv_state.chapters = demo_chapters.clone();
+                if self.mpv_state.current_chapter.is_none() {
+                    self.mpv_state.current_chapter = preserved_demo_chapter;
+                }
+            }
+        }
 
         // Track playback progress into LibraryStore every 10s (and push to Stremio Cloud if authenticated)
         let reached_new_eof = !was_eof && self.mpv_state.eof_reached;
@@ -3896,6 +4225,9 @@ impl AetherApp {
             }
         }
 
+        // Silent single-flight Next-Episode stream prefetcher (0 UI wakeups, 15-min TTL)
+        self.maybe_prefetch_next_episode_streams(cx);
+
         let now_skip_id = active_skip_segment(&self.skip_segments, self.mpv_state.time_pos)
             .map(|s| s.id.clone());
         let now_up_next_window =
@@ -3918,13 +4250,21 @@ impl AetherApp {
             || was_height != self.mpv_state.height
             || was_shader != self.mpv_state.shader_profile
             || was_media_title != self.mpv_state.media_title
+            || was_night_mode != self.mpv_state.night_mode_audio
+            || (was_audio_delay - self.mpv_state.audio_delay).abs() > 0.001
+            || was_chapters_len != self.mpv_state.chapters.len()
+            || was_current_chapter != self.mpv_state.current_chapter
             || was_xray_open != self.xray_open;
 
         let should_notify = should_notify_mpv_update(
             matches!(self.route, Route::Player),
             self.is_gpu_direct_surface(),
             was_hud_visible || now_hud_visible,
-            self.any_player_popover_open() || self.xray_open || self.palette_open,
+            self.any_player_popover_open()
+                || self.xray_open
+                || self.palette_open
+                || self.person_drawer_open
+                || self.libmpv_guide_open,
             state_changed,
             was_skip_id != now_skip_id,
             now_up_next_window,
@@ -3961,9 +4301,11 @@ impl AetherApp {
                         {
                             app.home_bundle = bundle;
                             app.home_data_version = app.home_data_version.wrapping_add(1);
+                            app.rebuild_home_caches();
                             app.queue_home_hero_translations(cx);
                             app.prewarm_home_turkish(cx);
                             app.prewarm_home_hero_reviews(cx);
+                            app.prefetch_adjacent_hero_backdrops();
                         }
                         app.home_error = None;
                     }
@@ -4117,6 +4459,9 @@ impl AetherApp {
             if matches!(route, Route::Discover) && self.discover_items.is_empty() {
                 self.reload_discover_smart(true, cx);
                 return;
+            }
+            if matches!(route, Route::Calendar) {
+                self.refresh_calendar_schedule(false, cx);
             }
             if matches!(route, Route::Library) {
                 self.prewarm_library_turkish(cx);
@@ -4525,13 +4870,16 @@ impl AetherApp {
                     .map(|m| m.id == id && m.media_type == media_type)
                     .unwrap_or(false);
                 if !already_loaded {
-                    self.open_detail_internal(media_type, id, false, false, cx);
+                    self.open_detail_internal(media_type, id, false, false, None, cx);
                     return;
                 }
             }
             Route::Discover if self.discover_items.is_empty() => {
                 self.reload_discover_smart(true, cx);
                 return;
+            }
+            Route::Calendar => {
+                self.refresh_calendar_schedule(false, cx);
             }
             Route::Library => {
                 self.prewarm_library_turkish(cx);
@@ -4551,39 +4899,403 @@ impl AetherApp {
     }
 
     // ========================================================================
+    // RELEASE CALENDAR (`Route::Calendar`), PERSON FILMOGRAPHY DRAWER,
+    // LOCAL TASTE ENGINE, FRESH-PC LIBMPV GUIDE & GITHUB RELEASE UPDATER
+    // ========================================================================
+
+    pub fn refresh_calendar_schedule(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.calendar_loading && !force_refresh {
+            return;
+        }
+        self.calendar_gen = self.calendar_gen.wrapping_add(1);
+        let gen = self.calendar_gen;
+        self.calendar_loading = true;
+        cx.notify();
+
+        let client = self.client.clone();
+        let library = self.library.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    hydrate_calendar_schedule(&client, &library, force_refresh).await
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.calendar_gen != gen {
+                    return;
+                }
+                app.calendar_loading = false;
+                if let Ok(schedule) = res {
+                    let mut overviews: Vec<String> = Vec::new();
+                    for ep in schedule
+                        .recent_7d
+                        .iter()
+                        .chain(schedule.upcoming_60d.iter())
+                        .chain(schedule.catchup_30d.iter())
+                    {
+                        if overviews.len() >= 36 {
+                            break;
+                        }
+                        if let Some(ref ov) = ep.overview {
+                            if !ov.trim().is_empty() {
+                                overviews.push(ov.clone());
+                            }
+                        }
+                    }
+                    app.calendar_schedule = Some(schedule);
+                    if !overviews.is_empty() {
+                        app.ensure_turkish_translations(overviews, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_calendar_hide_watched(&mut self, cx: &mut Context<Self>) {
+        self.calendar_hide_watched = !self.calendar_hide_watched;
+        cx.notify();
+    }
+
+    pub fn select_calendar_day(
+        &mut self,
+        day: Option<chrono::NaiveDate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar_selected_day = day;
+        cx.notify();
+    }
+
+    pub fn calendar_unwatched_recent_count(&self) -> usize {
+        self.calendar_schedule
+            .as_ref()
+            .map(|s| s.unwatched_recent_count)
+            .unwrap_or(0)
+    }
+
+    pub fn open_calendar_series_detail(
+        &mut self,
+        item: &CalendarEpisodeItem,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_detail("series".to_string(), item.series_id.clone(), cx);
+    }
+
+    pub fn play_calendar_episode(
+        &mut self,
+        item: &CalendarEpisodeItem,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.libmpv_available {
+            self.libmpv_guide_open = true;
+            cx.notify();
+            return;
+        }
+        let already_loaded = self
+            .detail_meta
+            .as_ref()
+            .map(|m| m.id == item.series_id && m.media_type.eq_ignore_ascii_case("series"))
+            .unwrap_or(false);
+        if already_loaded {
+            self.play_episode_smart(item.season, item.episode, item.ep_id.clone(), cx);
+            return;
+        }
+        self.open_detail_internal(
+            "series".to_string(),
+            item.series_id.clone(),
+            true,
+            true,
+            Some((item.season, item.episode, item.ep_id.clone())),
+            cx,
+        );
+    }
+
+    pub fn open_person_drawer(&mut self, name: String, cx: &mut Context<Self>) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.open_dropdown = OpenDropdown::None;
+        self.dismiss_hover_stage_if_unpinned(cx);
+        self.person_drawer_gen = self.person_drawer_gen.wrapping_add(1);
+        let gen = self.person_drawer_gen;
+        self.person_drawer_open = true;
+        self.person_drawer_query = trimmed.clone();
+        self.person_drawer_filter = PersonCreditsFilter::All;
+        self.person_drawer_bio_expanded = false;
+        self.person_drawer_error = None;
+        self.person_drawer_scroll.reset();
+
+        if let Some(cached) = get_cached_person_filmography(&trimmed) {
+            if let Some(ref bio) = cached.bio {
+                if !bio.trim().is_empty() {
+                    self.ensure_turkish_translations(vec![bio.clone()], cx);
+                }
+            }
+            self.person_drawer_profile = Some(cached);
+            self.person_drawer_loading = false;
+            cx.notify();
+            return;
+        }
+
+        self.person_drawer_profile = None;
+        self.person_drawer_loading = true;
+        cx.notify();
+
+        let query = trimmed;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move { fetch_person_filmography(&query).await })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.person_drawer_gen != gen || !app.person_drawer_open {
+                    return;
+                }
+                app.person_drawer_loading = false;
+                match res {
+                    Ok(Ok(profile)) => {
+                        if let Some(ref bio) = profile.bio {
+                            if !bio.trim().is_empty() {
+                                app.ensure_turkish_translations(vec![bio.clone()], cx);
+                            }
+                        }
+                        app.person_drawer_profile = Some(profile);
+                        app.person_drawer_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        app.person_drawer_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        app.person_drawer_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_person_drawer(&mut self, cx: &mut Context<Self>) {
+        self.person_drawer_gen = self.person_drawer_gen.wrapping_add(1);
+        if self.person_drawer_open || self.person_drawer_loading {
+            self.person_drawer_open = false;
+            self.person_drawer_loading = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_person_drawer_filter(
+        &mut self,
+        filter: PersonCreditsFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.person_drawer_filter != filter {
+            self.person_drawer_filter = filter;
+            self.person_drawer_scroll.reset();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_person_bio_expanded(&mut self, cx: &mut Context<Self>) {
+        self.person_drawer_bio_expanded = !self.person_drawer_bio_expanded;
+        cx.notify();
+    }
+
+    pub fn open_detail_from_person_credit(
+        &mut self,
+        credit: &PersonCredit,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_person_drawer(cx);
+        if matches!(self.route, Route::Player) {
+            self.exit_player_to_previous(None, true, cx);
+        }
+        self.open_detail(credit.media_type.clone(), credit.id.clone(), cx);
+    }
+
+    pub fn refresh_taste_recommendations(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = compute_taste_profile(&self.library) else {
+            let had_any = self.taste_profile.is_some()
+                || !self.taste_recs.is_empty()
+                || self.taste_recs_loading
+                || self.taste_recs_sig.is_some();
+            self.taste_gen = self.taste_gen.wrapping_add(1);
+            self.taste_profile = None;
+            self.taste_recs.clear();
+            self.taste_recs_loading = false;
+            self.taste_recs_sig = None;
+            if had_any {
+                cx.notify();
+            }
+            return;
+        };
+
+        let sig = profile.signature_hash;
+        if self.taste_recs_sig == Some(sig)
+            && (!self.taste_recs.is_empty() || self.taste_recs_loading)
+        {
+            self.taste_profile = Some(profile);
+            return;
+        }
+
+        let top_genres = profile.top_genres.clone();
+        let preferred_era = profile.preferred_era;
+        let media_type = profile.media_type.clone();
+        let watched_ids = profile.watched_ids.clone();
+
+        self.taste_profile = Some(profile);
+        self.taste_recs_sig = Some(sig);
+        self.taste_recs_loading = true;
+        self.taste_gen = self.taste_gen.wrapping_add(1);
+        let gen = self.taste_gen;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    fetch_personalized_recommendations(
+                        &top_genres,
+                        preferred_era,
+                        &media_type,
+                        &watched_ids,
+                        20,
+                    )
+                    .await
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.taste_gen != gen || app.taste_recs_sig != Some(sig) {
+                    return;
+                }
+                app.taste_recs_loading = false;
+                if let Ok(Ok(recs)) = res {
+                    let prewarm = recs.clone();
+                    app.taste_recs = recs;
+                    app.prewarm_turkish_for_summaries(&prewarm, 14, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_libmpv_status(&mut self, cx: &mut Context<Self>) {
+        let found = discover_libmpv_path();
+        self.libmpv_path = found.as_ref().map(|p| p.display().to_string());
+        self.libmpv_available = self.libmpv_path.is_some();
+        self.mpv_state.dll_path = self.libmpv_path.clone();
+        if self.libmpv_available {
+            self.libmpv_guide_open = false;
+            self.show_toast("libmpv-2.dll bulundu — video motoru hazır", false, cx);
+        } else {
+            self.show_toast(
+                "libmpv-2.dll henüz bulunamadı — dosyayı uygulama klasörüne kopyalayın",
+                true,
+                cx,
+            );
+        }
+    }
+
+    pub fn close_libmpv_guide(&mut self, cx: &mut Context<Self>) {
+        if self.libmpv_guide_open {
+            self.libmpv_guide_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn open_libmpv_download_page(&mut self, cx: &mut Context<Self>) {
+        open_url_in_browser(LIBMPV_DOWNLOAD_URL);
+        self.show_toast("libmpv indirme sayfası tarayıcıda açılıyor...", false, cx);
+    }
+
+    pub fn open_app_install_dir(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        else {
+            self.show_toast("Uygulama klasörü tespit edilemedi", true, cx);
+            return;
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        }
+        self.show_toast("Uygulama klasörü açılıyor...", false, cx);
+    }
+
+    pub fn check_for_app_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_check_busy {
+            return;
+        }
+        self.update_check_busy = true;
+        cx.notify();
+
+        let http = ai_subtitle_pooled_client().clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move { check_latest_github_release(&http).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.update_check_busy = false;
+                app.update_check_outcome = Some(res.unwrap_or(UpdateCheckOutcome::Unavailable));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_release_download_url(&mut self, url: String, cx: &mut Context<Self>) {
+        if !is_safe_release_download_url(&url) {
+            self.show_toast("Geçersiz sürüm bağlantısı engellendi", true, cx);
+            return;
+        }
+        open_url_in_browser(&url);
+        self.show_toast("GitHub sürüm sayfası tarayıcıda açılıyor...", false, cx);
+    }
+
+    // ========================================================================
     // HOME HERO CAROUSEL, LIBRARY TOGGLES & QUICK DISCOVER PRESETS
     // ========================================================================
 
-    pub fn hero_slides(&self) -> Vec<MetaSummary> {
-        if !self.home_bundle.hero_slides.is_empty() {
-            return self
-                .home_bundle
-                .hero_slides
-                .iter()
-                .take(5)
-                .map(|d| d.to_summary())
-                .collect();
+    #[inline]
+    pub fn hero_slides(&self) -> &[MetaSummary] {
+        &self.cached_home_hero_slides
+    }
+
+    fn prefetch_adjacent_hero_backdrops(&self) {
+        let len = self.cached_home_hero_slides.len();
+        if len <= 1 {
+            return;
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some(ref h) = self.home_bundle.hero {
-            seen.insert(h.id.clone());
-            out.push(h.to_summary());
-        }
-        for item in self
-            .home_bundle
-            .trending_movies
-            .iter()
-            .chain(self.home_bundle.popular_series.iter())
-        {
-            if out.len() >= 5 {
-                break;
-            }
-            if seen.insert(item.id.clone()) {
-                out.push(item.clone());
+        let active = self.hero_slide_index % len;
+        let next_idx = (active + 1) % len;
+        let prev_idx = (active + len - 1) % len;
+        for idx in [next_idx, prev_idx] {
+            if let Some(slide) = self.cached_home_hero_slides.get(idx) {
+                if let Some(url) = slide
+                    .background
+                    .clone()
+                    .or_else(|| metahub_background_url(&slide.id))
+                    .or_else(|| slide.poster.clone())
+                {
+                    crate::prefetch_image_to_disk_cache(url);
+                }
             }
         }
-        out
     }
 
     pub fn prev_hero_slide(&mut self, cx: &mut Context<Self>) {
@@ -4602,6 +5314,7 @@ impl AetherApp {
             } else {
                 self.hero_slide_index - 1
             };
+            self.prefetch_adjacent_hero_backdrops();
             cx.notify();
         }
     }
@@ -4618,6 +5331,7 @@ impl AetherApp {
                 self.stop_preview_trailer(None, cx);
             }
             self.hero_slide_index = (self.hero_slide_index + 1) % len;
+            self.prefetch_adjacent_hero_backdrops();
             cx.notify();
         }
     }
@@ -4634,6 +5348,7 @@ impl AetherApp {
                 self.stop_preview_trailer(None, cx);
             }
             self.hero_slide_index = idx % len;
+            self.prefetch_adjacent_hero_backdrops();
             cx.notify();
         }
     }
@@ -5138,6 +5853,7 @@ impl AetherApp {
                     self.discover_next_cursor.clone()
                 },
                 limit: 48,
+                ..Default::default()
             };
             let can_fallback_cinemeta =
                 reset_cursor && query.theme.is_none() && query.custom_keyword.is_none();
@@ -5496,7 +6212,7 @@ impl AetherApp {
 
     /// Always opens the full Movie/Series Detail page cleanly without auto-playing.
     pub fn open_detail(&mut self, media_type: String, id: String, cx: &mut Context<Self>) {
-        self.open_detail_internal(media_type, id, false, true, cx);
+        self.open_detail_internal(media_type, id, false, true, None, cx);
     }
 
     fn open_detail_internal(
@@ -5505,6 +6221,7 @@ impl AetherApp {
         id: String,
         autoplay: bool,
         record_history: bool,
+        target_episode: Option<(u32, u32, String)>,
         cx: &mut Context<Self>,
     ) {
         self.open_dropdown = OpenDropdown::None;
@@ -5577,9 +6294,24 @@ impl AetherApp {
                 app.detail_loading = false;
                 match res {
                     Ok(Ok(detail)) => {
-                        let initial_video_id = if detail.media_type == "series"
-                            && !detail.episodes.is_empty()
-                        {
+                        if app.library.upsert_metadata_from_detail(&detail) {
+                            app.persist_library_async();
+                            app.refresh_taste_recommendations(cx);
+                        }
+                        let initial_video_id = if let Some((s, e, ep_id)) = target_episode {
+                            app.selected_season = s;
+                            app.selected_episode = Some((s, e));
+                            if ep_id.trim().is_empty() {
+                                detail
+                                    .episodes
+                                    .iter()
+                                    .find(|ep| ep.season == s && ep.episode == e)
+                                    .map(|ep| ep.id.clone())
+                                    .unwrap_or_else(|| format!("{}:{}:{}", detail.id, s, e))
+                            } else {
+                                ep_id
+                            }
+                        } else if detail.media_type == "series" && !detail.episodes.is_empty() {
                             // Resume last watched episode if present in LibraryStore, else S1E1
                             let saved = app.library.get(&detail.id);
                             let picked = saved
@@ -5667,6 +6399,7 @@ impl AetherApp {
             sort: DiscoverSort::Recommended,
             after_cursor: None,
             limit: 14,
+            ..Default::default()
         };
         let exclude_id = meta.id.clone();
         let exclude_imdb = extract_imdb_id(&meta.id);
@@ -5729,6 +6462,139 @@ impl AetherApp {
         cx.notify();
     }
 
+    fn build_episode_prefetch_key(
+        &self,
+        meta_id: &str,
+        season: u32,
+        episode: u32,
+        video_id: &str,
+    ) -> NextEpisodePrefetchKey {
+        NextEpisodePrefetchKey {
+            meta_id: meta_id.to_string(),
+            season,
+            episode,
+            video_id: video_id.to_string(),
+            has_debrid: self.config.has_debrid,
+            stream_profile: self.config.stream_profile,
+            preferred_lang: self.config.preferred_lang,
+        }
+    }
+
+    fn invalidate_next_episode_prefetch(&mut self) {
+        self.prefetched_next_episode = None;
+        self.prefetch_in_flight_key = None;
+        self.prefetch_attempted_key = None;
+    }
+
+    fn maybe_prefetch_next_episode_streams(&mut self, cx: &mut Context<Self>) {
+        if !should_trigger_next_ep_prefetch(
+            self.playing_trailer,
+            self.mpv_state.playing,
+            self.mpv_state.time_pos,
+            self.mpv_state.duration,
+        ) {
+            return;
+        }
+        let Some(meta) = self.now_playing_meta.as_ref() else {
+            return;
+        };
+        let Some(cur) = self.now_playing_episode.as_ref() else {
+            return;
+        };
+        let Some(next_ep) = meta.next_episode(cur.season, cur.episode) else {
+            return;
+        };
+
+        let key =
+            self.build_episode_prefetch_key(&meta.id, next_ep.season, next_ep.episode, &next_ep.id);
+        if self.prefetch_in_flight_key.as_ref() == Some(&key)
+            || self.prefetch_attempted_key.as_ref() == Some(&key)
+        {
+            return;
+        }
+        if let Some(ref cached) = self.prefetched_next_episode {
+            if is_prefetched_streams_usable(cached, &key, Instant::now()) {
+                return;
+            }
+        }
+
+        self.prefetch_in_flight_key = Some(key.clone());
+        self.prefetch_attempted_key = Some(key.clone());
+
+        let client = self.client.clone();
+        let addons = self.session.stream_addons();
+        let media_type = meta.media_type.clone();
+        let video_id = next_ep.id.clone();
+        let profile = key.stream_profile;
+        let lang = key.preferred_lang;
+        let include_debrid = key.has_debrid;
+        let key_task = key;
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn(async move {
+                    let report = client
+                        .fetch_streams_progressive_filtered(
+                            &addons,
+                            &media_type,
+                            &video_id,
+                            include_debrid,
+                            |_| {},
+                        )
+                        .await;
+                    let rank =
+                        rank_streams_with_options(&report.streams, profile, lang, include_debrid);
+                    (report, rank)
+                })
+                .await;
+
+            // Intentionally ZERO `cx.notify()` and ZERO `stream_gen` bump -> 0 UI wakeups!
+            let _ = this.update(cx, |app, _| {
+                if app.prefetch_in_flight_key.as_ref() != Some(&key_task) {
+                    return;
+                }
+                app.prefetch_in_flight_key = None;
+                if let Ok((report, rank)) = res {
+                    if rank.best.is_some() {
+                        app.prefetched_next_episode = Some(PrefetchedEpisodeStreams {
+                            key: key_task,
+                            report,
+                            rank,
+                            fetched_at: Instant::now(),
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn try_consume_prefetched_episode(
+        &mut self,
+        season: u32,
+        episode: u32,
+        ep_id: &str,
+    ) -> Option<(AddonStreamFetchReport, StreamRankResult)> {
+        let meta_id = self
+            .detail_meta
+            .as_ref()
+            .or(self.now_playing_meta.as_ref())?
+            .id
+            .clone();
+        let key = self.build_episode_prefetch_key(&meta_id, season, episode, ep_id);
+        let usable = self
+            .prefetched_next_episode
+            .as_ref()
+            .map(|c| is_prefetched_streams_usable(c, &key, Instant::now()))
+            .unwrap_or(false);
+        if usable {
+            let cached = self.prefetched_next_episode.take()?;
+            Some((cached.report, cached.rank))
+        } else {
+            None
+        }
+    }
+
     pub fn select_episode(
         &mut self,
         season: u32,
@@ -5738,7 +6604,25 @@ impl AetherApp {
     ) {
         self.selected_season = season;
         self.selected_episode = Some((season, episode));
-        self.selected_video_id = Some(ep_id);
+        self.selected_video_id = Some(ep_id.clone());
+
+        if let Some((report, rank)) = self.try_consume_prefetched_episode(season, episode, &ep_id) {
+            self.stream_gen = self.stream_gen.wrapping_add(1);
+            self.streams_loading = false;
+            self.stream_report = report;
+            self.stream_rank = rank;
+            self.stream_data_version = self.stream_data_version.wrapping_add(1);
+            if self.pending_autoplay_streams {
+                self.pending_autoplay_streams = false;
+                if let Some(best) = self.stream_rank.best.clone() {
+                    self.play_ranked_stream(best, true, cx);
+                    return;
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         self.reload_streams(cx);
     }
 
@@ -5806,6 +6690,7 @@ impl AetherApp {
     /// Manual `Yenile` click: clears dead-addon circuit breaker cooldowns so every addon is retried.
     pub fn reload_streams_manual(&mut self, cx: &mut Context<Self>) {
         reset_addon_circuit_breaker();
+        self.invalidate_next_episode_prefetch();
         self.reload_streams(cx);
     }
 
@@ -5909,6 +6794,7 @@ impl AetherApp {
     pub fn toggle_has_debrid(&mut self, cx: &mut Context<Self>) {
         let next = !self.config.has_debrid;
         self.config.has_debrid = next;
+        self.invalidate_next_episode_prefetch();
         if !next && self.stream_filter.filter == StreamFilter::CachedInstant {
             self.stream_filter.filter = StreamFilter::All;
         }
@@ -5955,7 +6841,7 @@ impl AetherApp {
                 return;
             }
         }
-        self.open_detail_internal(media_type, id, true, true, cx);
+        self.open_detail_internal(media_type, id, true, true, None, cx);
     }
 
     pub fn play_best_stream(&mut self, cx: &mut Context<Self>) {
@@ -6220,6 +7106,7 @@ impl AetherApp {
         self.seek_preview_ratio = None;
         self.seek_hover_ratio = None;
         self.demo_player_mode = None;
+        self.demo_chapters_override = None;
         self.hud_pinned_for_demo = false;
         self.playing_trailer = false;
         self.trailer_source_label = None;
@@ -7038,7 +7925,9 @@ impl AetherApp {
         }
 
         // Start real live GPU (vo=gpu-next D3D11) or SW test pattern playback (ZERO external window!)
+        self.demo_chapters_override = None;
         let _ = self.mpv.play_test_pattern();
+        let _ = self.mpv.set_night_mode_audio(self.config.night_mode_audio);
         if matches!(mode, DemoPlayerMode::Shaders | DemoPlayerMode::XRay) {
             let _ = self.mpv.apply_shader_profile(ShaderProfile::CinemaClarity);
         }
@@ -7336,8 +8225,52 @@ impl AetherApp {
                 self.player_settings_open = true;
                 self.player_settings_page = PlayerSettingsPage::Root;
             }
+            DemoPlayerPopover::Display => {
+                self.player_settings_open = true;
+                self.player_settings_page = PlayerSettingsPage::Display;
+            }
+            DemoPlayerPopover::Audio => {
+                self.player_settings_open = true;
+                self.player_settings_page = PlayerSettingsPage::Audio;
+                self.audio_popover_open = true;
+            }
         }
         cx.notify();
+    }
+
+    /// Seeds 5 realistic Fallout S1E1 chapters into `mpv_state.chapters` (`current_chapter = Some(1)`)
+    /// so QA can inspect the chapter list inside Gear -> `Görüntü & Bilgi` via `--demo-player-chapters`.
+    pub fn seed_demo_player_chapters(&mut self, open_display_page: bool, cx: &mut Context<Self>) {
+        let chapters = vec![
+            MpvChapter {
+                title: "Soğuk Açılış · 2077".to_string(),
+                time: 0.0,
+            },
+            MpvChapter {
+                title: "Sığınak 33 Düğünü".to_string(),
+                time: 420.0,
+            },
+            MpvChapter {
+                title: "Yüzey Baskını".to_string(),
+                time: 1180.0,
+            },
+            MpvChapter {
+                title: "Çelik Kardeşliği".to_string(),
+                time: 2460.0,
+            },
+            MpvChapter {
+                title: "Ghoul'un Uyanışı".to_string(),
+                time: 3540.0,
+            },
+        ];
+        self.demo_chapters_override = Some(chapters.clone());
+        self.mpv_state.chapters = chapters;
+        self.mpv_state.current_chapter = Some(1);
+        if open_display_page {
+            self.open_player_settings_page(PlayerSettingsPage::Display, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     // ========================================================================
@@ -7417,6 +8350,16 @@ impl AetherApp {
         self.open_dropdown = OpenDropdown::None;
         self.close_hover_stage(cx);
         self.stop_preview_trailer(None, cx);
+        if !self.libmpv_available {
+            let fallback_url = best_trailer_watch_url(&meta.id, &yt_ids, &meta.name);
+            open_url_in_browser(&fallback_url);
+            self.show_toast(
+                "libmpv-2.dll bulunamadı — fragman tarayıcıda açılıyor",
+                false,
+                cx,
+            );
+            return;
+        }
         self.trailer_gen = self.trailer_gen.wrapping_add(1);
         let gen = self.trailer_gen;
         self.trailer_loading = true;
@@ -7602,6 +8545,14 @@ impl AetherApp {
         resume_pos: Option<f64>,
         cx: &mut Context<Self>,
     ) {
+        if !self.libmpv_available {
+            self.pending_autoplay_streams = false;
+            self.open_dropdown = OpenDropdown::None;
+            self.libmpv_guide_open = true;
+            cx.notify();
+            return;
+        }
+
         let Some(meta) = self
             .detail_meta
             .clone()
@@ -7610,6 +8561,7 @@ impl AetherApp {
             return;
         };
 
+        self.demo_chapters_override = None;
         self.playing_trailer = false;
         self.trailer_source_label = None;
 
@@ -7652,6 +8604,7 @@ impl AetherApp {
         self.now_playing_stream = Some(ranked.clone());
         self.player_bar_expanded = true;
         self.demo_player_mode = None;
+        self.demo_chapters_override = None;
         self.hud_pinned_for_demo = false;
         self.up_next_dismissed = false;
         self.last_auto_skip_id = None;
@@ -7749,6 +8702,7 @@ impl AetherApp {
         let sub_style: SubStylePreset = self.config.sub_style.into();
         let sub_scale = self.config.sub_scale;
         let sub_pos = self.config.sub_pos;
+        let night_mode_audio = self.config.night_mode_audio;
         let auto_load_sub = self.config.auto_load_sub;
         let skip_enabled = self.config.skip_intro_enabled;
         let title_for_toast = playback_title.clone();
@@ -7893,6 +8847,7 @@ impl AetherApp {
                     let _ = mpv.apply_sub_style(sub_style);
                     let _ = mpv.set_sub_scale(sub_scale);
                     let _ = mpv.set_sub_pos(sub_pos);
+                    let _ = mpv.set_night_mode_audio(night_mode_audio);
                     if auto_shader {
                         let _ = mpv.apply_shader_profile(recommended_shader);
                     }
@@ -8089,6 +9044,205 @@ impl AetherApp {
         let next_id = tracks[next_idx].id;
         self.wake_player_hud(cx);
         self.mpv_select_audio_track(Some(next_id), cx);
+    }
+
+    pub fn mpv_toggle_night_mode_audio(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.night_mode_audio;
+        self.config.night_mode_audio = next;
+        self.persist_config_async();
+        let _ = self.mpv.set_night_mode_audio(next);
+        self.mpv_state.night_mode_audio = next;
+        let msg = if next {
+            "Gece Modu: Açık"
+        } else {
+            "Gece Modu: Kapalı"
+        };
+        if matches!(self.route, Route::Player) {
+            self.wake_player_hud(cx);
+            self.show_player_osd(msg, cx);
+        } else {
+            self.show_toast(msg, false, cx);
+        }
+    }
+
+    pub fn mpv_adjust_audio_delay(&mut self, delta_secs: f64, cx: &mut Context<Self>) {
+        let next = match self.mpv.adjust_audio_delay(delta_secs) {
+            Ok(v) => v,
+            Err(_) => (self.mpv_state.audio_delay + delta_secs).clamp(-5.0, 5.0),
+        };
+        self.mpv_state.audio_delay = next;
+        let ms = (next * 1000.0).round() as i64;
+        let msg = if ms == 0 {
+            "Ses Gecikmesi: 0 ms".to_string()
+        } else {
+            format!("Ses Gecikmesi: {ms:+} ms")
+        };
+        if matches!(self.route, Route::Player) {
+            self.wake_player_hud(cx);
+            self.show_player_osd(msg, cx);
+        } else {
+            self.show_feedback(msg, false, cx);
+        }
+    }
+
+    pub fn mpv_reset_audio_delay(&mut self, cx: &mut Context<Self>) {
+        let _ = self.mpv.set_audio_delay(0.0);
+        self.mpv_state.audio_delay = 0.0;
+        if matches!(self.route, Route::Player) {
+            self.wake_player_hud(cx);
+            self.show_player_osd("Ses Gecikmesi: 0 ms", cx);
+        } else {
+            self.show_feedback("Ses Gecikmesi: 0 ms", false, cx);
+        }
+    }
+
+    fn format_chapter_osd(idx: usize, total: usize, title: &str) -> String {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            format!("Sahne {}/{total}", idx + 1)
+        } else {
+            format!("Sahne {}/{total} · {trimmed}", idx + 1)
+        }
+    }
+
+    pub fn mpv_prev_chapter(&mut self, cx: &mut Context<Self>) {
+        let total = self.mpv_state.chapters.len();
+        if total == 0 {
+            self.show_feedback("Bu videoda sahne bilgisi yok", false, cx);
+            return;
+        }
+        match self.mpv.prev_chapter() {
+            Ok(Some(ch)) => {
+                let idx = chapter_at_time(&self.mpv_state.chapters, ch.time)
+                    .map(|(i, _)| i)
+                    .or_else(|| {
+                        self.mpv_state
+                            .chapters
+                            .iter()
+                            .position(|c| (c.time - ch.time).abs() < 0.05 && c.title == ch.title)
+                    })
+                    .unwrap_or(0);
+                self.mpv_state.current_chapter = Some(idx);
+                let msg = Self::format_chapter_osd(idx, total, &ch.title);
+                self.wake_player_hud(cx);
+                self.show_player_osd(msg, cx);
+            }
+            Ok(None) | Err(_) if self.demo_chapters_override.is_some() => {
+                let cur = self.mpv_state.current_chapter.unwrap_or(0);
+                let next_idx = cur.saturating_sub(1);
+                self.mpv_seek_chapter(next_idx, cx);
+            }
+            Ok(None) => {
+                self.wake_player_hud(cx);
+                self.show_player_osd("İlk sahnedesiniz", cx);
+            }
+            Err(err) => {
+                self.show_toast(format!("Önceki sahneye geçilemedi: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn mpv_next_chapter(&mut self, cx: &mut Context<Self>) {
+        let total = self.mpv_state.chapters.len();
+        if total == 0 {
+            self.show_feedback("Bu videoda sahne bilgisi yok", false, cx);
+            return;
+        }
+        match self.mpv.next_chapter() {
+            Ok(Some(ch)) => {
+                let idx = chapter_at_time(&self.mpv_state.chapters, ch.time)
+                    .map(|(i, _)| i)
+                    .or_else(|| {
+                        self.mpv_state
+                            .chapters
+                            .iter()
+                            .position(|c| (c.time - ch.time).abs() < 0.05 && c.title == ch.title)
+                    })
+                    .unwrap_or(0);
+                self.mpv_state.current_chapter = Some(idx);
+                let msg = Self::format_chapter_osd(idx, total, &ch.title);
+                self.wake_player_hud(cx);
+                self.show_player_osd(msg, cx);
+            }
+            Ok(None) | Err(_) if self.demo_chapters_override.is_some() => {
+                let cur = self.mpv_state.current_chapter.unwrap_or(0);
+                let next_idx = (cur + 1).min(total.saturating_sub(1));
+                self.mpv_seek_chapter(next_idx, cx);
+            }
+            Ok(None) => {
+                self.wake_player_hud(cx);
+                self.show_player_osd("Son sahnedesiniz", cx);
+            }
+            Err(err) => {
+                self.show_toast(format!("Sonraki sahneye geçilemedi: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn mpv_seek_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
+        let total = self.mpv_state.chapters.len();
+        let Some(ch) = self.mpv_state.chapters.get(index).cloned() else {
+            return;
+        };
+        let _ = self.mpv.seek_chapter(index);
+        self.mpv_state.current_chapter = Some(index);
+        let msg = Self::format_chapter_osd(index, total, &ch.title);
+        self.wake_player_hud(cx);
+        self.show_player_osd(msg, cx);
+    }
+
+    pub fn mpv_capture_screenshot(&mut self, mode: ScreenshotMode, cx: &mut Context<Self>) {
+        let title = if let Some(meta) = self.now_playing_meta.as_ref() {
+            if let Some(ep) = self.now_playing_episode.as_ref() {
+                format!("{}_S{:02}E{:02}", meta.name, ep.season, ep.episode)
+            } else {
+                meta.name.clone()
+            }
+        } else if let Some(t) = self
+            .mpv_state
+            .media_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            t.to_string()
+        } else {
+            "AetherPlayer".to_string()
+        };
+        let time_pos = self.mpv_state.time_pos.max(0.0);
+        let mpv = self.mpv.clone();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let res = crate::tokio_handle()
+                .spawn_blocking(move || -> anyhow::Result<String> {
+                    let path = build_screenshot_path(&title, time_pos);
+                    mpv.capture_screenshot(&path, mode)?;
+                    let file_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("screenshot.png")
+                        .to_string();
+                    Ok(file_name)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(file_name)) => {
+                    app.show_feedback(
+                        format!("Ekran görüntüsü kaydedildi · {file_name}"),
+                        false,
+                        cx,
+                    );
+                }
+                Ok(Err(err)) => {
+                    app.show_toast(format!("Ekran görüntüsü alınamadı: {err}"), true, cx);
+                }
+                Err(err) => {
+                    app.show_toast(format!("Ekran görüntüsü görevi hatası: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn mpv_toggle_sub_visibility(&mut self, cx: &mut Context<Self>) {
@@ -8888,6 +10042,7 @@ impl AetherApp {
             Some(st) => format!("{meta_name} — {}", st.label_tr()),
             None => format!("{meta_name} — izleme durumu kaldırıldı"),
         };
+        self.refresh_taste_recommendations(cx);
         self.show_toast(msg, false, cx);
     }
 
@@ -8904,6 +10059,7 @@ impl AetherApp {
             meta.background.clone(),
         );
         self.persist_library_async();
+        self.refresh_taste_recommendations(cx);
         let is_fav = updated.map(|e| e.favorite).unwrap_or(false);
         self.show_toast(
             if is_fav {
@@ -8923,6 +10079,7 @@ impl AetherApp {
         self.library
             .set_rating(&meta.id, &meta.media_type, &meta.name, rating);
         self.persist_library_async();
+        self.refresh_taste_recommendations(cx);
         cx.notify();
     }
 
@@ -9074,6 +10231,9 @@ impl AetherApp {
                             false,
                             cx,
                         );
+                        app.invalidate_next_episode_prefetch();
+                        app.refresh_calendar_schedule(false, cx);
+                        app.refresh_taste_recommendations(cx);
                         app.enrich_missing_library_metadata(cx);
                     }
                     Ok(Err(err)) => {
@@ -9154,6 +10314,9 @@ impl AetherApp {
                             false,
                             cx,
                         );
+                        app.invalidate_next_episode_prefetch();
+                        app.refresh_calendar_schedule(false, cx);
+                        app.refresh_taste_recommendations(cx);
                         app.enrich_missing_library_metadata(cx);
                     }
                     Ok(Err(err)) => {
@@ -9290,6 +10453,9 @@ impl AetherApp {
                                         false,
                                         cx,
                                     );
+                                    app.invalidate_next_episode_prefetch();
+                                    app.refresh_calendar_schedule(false, cx);
+                                    app.refresh_taste_recommendations(cx);
                                     app.enrich_missing_library_metadata(cx);
                                 }
                                 Ok(Err(err)) => {
@@ -9392,6 +10558,7 @@ impl AetherApp {
                     let count = app.library.apply_enrichment_patches(&patches);
                     if count > 0 {
                         app.persist_library_async();
+                        app.refresh_taste_recommendations(cx);
                         cx.notify();
                     }
                 }
@@ -9403,6 +10570,7 @@ impl AetherApp {
     pub fn logout_stremio(&mut self, cx: &mut Context<Self>) {
         self.session.logout_to_guest();
         self.persist_session_async();
+        self.invalidate_next_episode_prefetch();
         self.health_results.clear();
         self.login_message = Some("Misafir Moduna geçildi.".to_string());
         self.show_toast("Hesaptan çıkıldı · Misafir Modu aktif", false, cx);
@@ -9428,6 +10596,7 @@ impl AetherApp {
                         let name = addon.name.clone();
                         app.session.add_or_update_addon(addon);
                         app.persist_session_async();
+                        app.invalidate_next_episode_prefetch();
                         app.custom_addon_url.clear();
                         app.active_input = ActiveInput::None;
                         app.show_toast(format!("Eklenti kuruldu: {name}"), false, cx);
@@ -9453,6 +10622,7 @@ impl AetherApp {
         {
             addon.enabled = !addon.enabled;
             self.persist_session_async();
+            self.invalidate_next_episode_prefetch();
             cx.notify();
         }
     }
@@ -9460,6 +10630,7 @@ impl AetherApp {
     pub fn remove_addon(&mut self, transport_url: String, cx: &mut Context<Self>) {
         if self.session.remove_addon(&transport_url) {
             self.persist_session_async();
+            self.invalidate_next_episode_prefetch();
             self.health_results
                 .retain(|r| !r.transport_url.eq_ignore_ascii_case(&transport_url));
             self.show_toast("Eklenti kaldırıldı", false, cx);
@@ -9575,11 +10746,13 @@ impl AetherApp {
         let prev_debrid = self.config.has_debrid;
         f(&mut self.config);
         self.config.sanitize();
-        if (self.config.stream_profile != prev_profile
+        let stream_prefs_changed = self.config.stream_profile != prev_profile
             || self.config.preferred_lang != prev_lang
-            || self.config.has_debrid != prev_debrid)
-            && !self.stream_report.streams.is_empty()
-        {
+            || self.config.has_debrid != prev_debrid;
+        if stream_prefs_changed {
+            self.invalidate_next_episode_prefetch();
+        }
+        if stream_prefs_changed && !self.stream_report.streams.is_empty() {
             self.stream_rank = rank_streams_with_options(
                 &self.stream_report.streams,
                 self.config.stream_profile,
@@ -9620,6 +10793,7 @@ impl AetherApp {
                 self.persist_config_async();
                 self.library = backup.library;
                 self.persist_library_async();
+                self.refresh_taste_recommendations(cx);
                 let count = self.library.entries.len();
                 self.backup_status = Some(format!(
                     "Geri yüklendi: {} ({count} kütüphane kaydı)",
@@ -9736,9 +10910,13 @@ impl AetherApp {
             return;
         }
 
-        // Escape dismisses overlays / dropdowns / preview sheet / active inputs / Fullscreen / Player / Detail back
+        // Escape dismisses person drawer -> libmpv guide -> palette -> dropdowns -> inputs -> hover -> preview -> popovers -> Fullscreen/Player -> Detail
         if key == "escape" {
-            if self.palette_open {
+            if self.person_drawer_open {
+                self.close_person_drawer(cx);
+            } else if self.libmpv_guide_open {
+                self.close_libmpv_guide(cx);
+            } else if self.palette_open {
                 self.close_palette(cx);
             } else if self.open_dropdown != OpenDropdown::None {
                 self.close_dropdown(cx);
@@ -9977,6 +11155,22 @@ impl AetherApp {
             return;
         }
 
+        // Ctrl-modified Cinema Player shortcuts (MUST sit BEFORE the `!ctrl_or_cmd` block!)
+        if matches!(self.route, Route::Player) && ctrl_or_cmd && !ks.modifiers.alt {
+            if ks.modifiers.shift && key.eq_ignore_ascii_case("s") {
+                self.mpv_capture_screenshot(ScreenshotMode::Video, cx);
+                return;
+            }
+            if !ks.modifiers.shift && key == "left" {
+                self.mpv_prev_chapter(cx);
+                return;
+            }
+            if !ks.modifiers.shift && key == "right" {
+                self.mpv_next_chapter(cx);
+                return;
+            }
+        }
+
         // Full Player Keyboard Shortcuts (Route::Player or active playback)
         if !ctrl_or_cmd
             && !ks.modifiers.alt
@@ -10065,6 +11259,21 @@ impl AetherApp {
                 }
                 "t" if in_player => {
                     self.toggle_always_on_top(cx);
+                }
+                "d" if in_player && ks.modifiers.shift => {
+                    self.mpv_toggle_night_mode_audio(cx);
+                }
+                "f12" if in_player && ks.modifiers.shift => {
+                    self.mpv_capture_screenshot(ScreenshotMode::Subtitles, cx);
+                }
+                "f12" if in_player => {
+                    self.mpv_capture_screenshot(ScreenshotMode::Video, cx);
+                }
+                "pageup" | "page_up" if in_player => {
+                    self.mpv_prev_chapter(cx);
+                }
+                "pagedown" | "page_down" if in_player => {
+                    self.mpv_next_chapter(cx);
                 }
                 "x" => {
                     self.toggle_cinema_xray(cx);
@@ -10221,7 +11430,11 @@ impl Render for AetherApp {
                 self.sync_latest_video_frame(Some(window), false, cx);
             }
 
+            if self.person_drawer_open && self.person_drawer_scroll.step(window) {
+                window.request_animation_frame();
+            }
             let cinema_stage = render_cinema_player(self, &t, window, cx);
+            let person_drawer_overlay = crate::ui::person_drawer::render_person_drawer(self, &t, cx);
             let error_toast = if self.toast_is_error {
                 render_toast(self, &t)
             } else {
@@ -10249,6 +11462,7 @@ impl Render for AetherApp {
                     .text_color(t.text_primary)
                     .overflow_hidden()
                     .child(cinema_stage)
+                    .when_some(person_drawer_overlay, |el, drawer| el.child(drawer))
                     .when_some(palette_overlay, |el, overlay| el.child(overlay))
                     .when_some(error_toast, |el, toast| el.child(toast)),
             );
@@ -10276,6 +11490,7 @@ impl Render for AetherApp {
         let main_view = match self.route {
             Route::Home => render_home(self, &t, cx),
             Route::Discover => render_discover(self, &t, cx),
+            Route::Calendar => crate::ui::calendar::render_calendar(self, &t, cx),
             Route::Search => render_search(self, &t, cx),
             Route::Detail { .. } => render_detail(self, &t, cx),
             Route::Player => unreachable!("handled above"),
@@ -10288,7 +11503,9 @@ impl Render for AetherApp {
         let dropdown_backdrop = render_dropdown_backdrop(self, cx);
         let hover_stage_overlay = render_hover_trailer_stage(self, &t, cx);
         let preview_overlay = render_preview_drawer(self, &t, cx);
+        let person_drawer_overlay = crate::ui::person_drawer::render_person_drawer(self, &t, cx);
         let stremio_email_modal = render_stremio_email_modal(self, &t, cx);
+        let libmpv_guide_modal = render_libmpv_guide_modal(self, &t, cx);
         let toast_overlay = render_toast(self, &t);
 
         image_cache(self.image_cache.clone()).size_full().child(
@@ -10361,14 +11578,209 @@ impl Render for AetherApp {
                 .when_some(hover_stage_overlay, |el, stage| el.child(stage))
                 // Apple TV+ x Stremio Quick-Preview Cinema Sheet overlay
                 .when_some(preview_overlay, |el, sheet| el.child(sheet))
+                // Clickable Person Filmography Slide-Over Sheet overlay
+                .when_some(person_drawer_overlay, |el, drawer| el.child(drawer))
                 // Centered Apple Stremio Email/Password Modal Popover
                 .when_some(stremio_email_modal, |el, modal| el.child(modal))
+                // Fresh-PC `libmpv-2.dll` 2-Step Setup Guide Modal
+                .when_some(libmpv_guide_modal, |el, modal| el.child(modal))
                 // Floating Ctrl+K Command Palette overlay
                 .when_some(palette_overlay, |el, overlay| el.child(overlay))
                 // Quiet bottom-center Apple OSD Toast
                 .when_some(toast_overlay, |el, toast| el.child(toast)),
         )
     }
+}
+
+/// Renders the frosted 2-step `libmpv-2.dll` onboarding guide modal when video playback is
+/// requested on a fresh PC without `libmpv-2.dll` (or via `--demo-libmpv-missing`).
+fn render_libmpv_guide_modal(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> Option<gpui::AnyElement> {
+    if !app.libmpv_guide_open {
+        return None;
+    }
+
+    let cta_hover = t.cta_bg_hover;
+    let hover_control = t.bg_control_hover;
+
+    Some(
+        div()
+            .id("libmpv-guide-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(t.bg_scrim)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_libmpv_guide(cx);
+            }))
+            .child(
+                div()
+                    .id("libmpv-guide-card")
+                    .w(t.s(520.0))
+                    .max_w(gpui::relative(0.92))
+                    .rounded(px(16.0))
+                    .bg(t.bg_popover)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow(t.modal_shadow())
+                    .p(t.s(24.0))
+                    .flex()
+                    .flex_col()
+                    .gap(t.s(16.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .justify_between()
+                            .gap(t.s(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(16.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text_primary)
+                                            .child("libmpv-2.dll Kurulumu Gerekli"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(12.5))
+                                            .text_color(t.text_secondary)
+                                            .child("Donanım hızlandırmalı video oynatma için libmpv motoru bulunamadı."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("libmpv-guide-close-btn")
+                                    .w(t.s(28.0))
+                                    .h(t.s(28.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_control)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_control))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_libmpv_guide(cx);
+                                    }))
+                                    .child(crate::ui::icon_close(t.s(11.0), t.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(t.s(14.0))
+                            .rounded(px(10.0))
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(t.s(8.0))
+                            .child(
+                                div()
+                                    .text_size(t.s(12.5))
+                                    .text_color(t.text_primary)
+                                    .child("1. mpv-dev-x86_64 paketinden libmpv-2.dll dosyasını indirin (veya Stremio kurun)."),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.s(12.5))
+                                    .text_color(t.text_primary)
+                                    .child("2. libmpv-2.dll dosyasını aether-gpui.exe yanına kopyalayın ve Yeniden Tara'ya tıklayın."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(t.s(8.0))
+                            .child(
+                                div()
+                                    .id("libmpv-guide-download-btn")
+                                    .h(t.s(34.0))
+                                    .px(t.s(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.cta_bg)
+                                    .text_color(t.cta_text)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(t.s(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(cta_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_libmpv_download_page(cx);
+                                    }))
+                                    .child("libmpv İndir"),
+                            )
+                            .child(
+                                div()
+                                    .id("libmpv-guide-open-dir-btn")
+                                    .h(t.s(34.0))
+                                    .px(t.s(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_control)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(t.s(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_control))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_app_install_dir(cx);
+                                    }))
+                                    .child("Uygulama Klasörünü Aç"),
+                            )
+                            .child(
+                                div()
+                                    .id("libmpv-guide-rescan-btn")
+                                    .h(t.s(34.0))
+                                    .px(t.s(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_control)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(t.s(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_control))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_libmpv_status(cx);
+                                    }))
+                                    .child("Yeniden Tara"),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Writes a JSON file atomically via a sibling `.json.tmp` and rename so crashes never truncate data.
@@ -10382,16 +11794,45 @@ fn write_atomic_json(path: &Path, write_fn: impl FnOnce(&Path) -> anyhow::Result
     }
 }
 
-/// Opens an external HTTP(S) URL safely in the OS default browser without blocking the UI thread.
+/// Validates that an external browser URL uses HTTP(S) and contains zero shell metacharacters
+/// (`&`, `|`, `<`, `>`, `^`, `"`, `\r`, `\n`, or control characters) before invoking `cmd /C start`.
+pub(crate) fn is_safe_browser_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '\r' | '\n' | '\0') || c.is_control()
+    })
+}
+
+/// Validates that an in-app GitHub Release download URL belongs strictly to AetherPlayer's repository.
+pub(crate) fn is_safe_release_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with(GITHUB_RELEASE_URL_PREFIX) && is_safe_browser_url(trimmed)
+}
+
+/// Opens an external HTTP(S) URL safely in the OS default browser without blocking the UI thread
+/// or flashing a console window on Windows.
 fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    if !is_safe_browser_url(trimmed) {
         return;
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(not(target_os = "windows"))]
@@ -10452,8 +11893,20 @@ pub fn launch(app: Application) {
                 Some(DemoPlayerPopover::Shortcuts)
             }
             "settings" | "ayarlar" | "gear" => Some(DemoPlayerPopover::Settings),
+            "display" | "goruntu" | "görüntü" | "chapters" | "bolumler-sahne" => {
+                Some(DemoPlayerPopover::Display)
+            }
+            "audio" | "ses" => Some(DemoPlayerPopover::Audio),
             _ => None,
         });
+    let demo_player_chapters = args.iter().any(|a| a == "--demo-player-chapters");
+    let demo_libmpv_missing = args.iter().any(|a| a == "--demo-libmpv-missing");
+    let start_person = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--person="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let start_settings_tab = args
         .iter()
         .find_map(|a| a.strip_prefix("--settings-tab="))
@@ -10487,7 +11940,31 @@ pub fn launch(app: Application) {
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
 
-    let launch_maximized = AppConfig::load().start_maximized && !windowed && !smoke_test;
+    // Load AppConfig ONCE and pre-load disk stores + translation/reviews caches on a parallel
+    // background thread BEFORE `app.run(...)` initializes D3D11/WindowsPlatform (~50-90ms overlap).
+    let initial_config = AppConfig::load();
+    let launch_maximized = initial_config.start_maximized && !windowed && !smoke_test;
+    let preload_handle = std::thread::Builder::new()
+        .name("aether-startup-preload".to_string())
+        .spawn(|| {
+            let session_h = std::thread::spawn(StremioSession::load);
+            let library_h = std::thread::spawn(LibraryStore::load);
+            let catalog_h = std::thread::spawn(CatalogCache::load);
+            let tr_h = std::thread::spawn(crate::core::translate::warm_cache);
+            let rev_h = std::thread::spawn(crate::api::reviews::warm_cache);
+
+            let session = session_h.join().unwrap_or_else(|_| StremioSession::load());
+            let library = library_h.join().unwrap_or_else(|_| LibraryStore::load());
+            let catalog_cache = catalog_h.join().unwrap_or_else(|_| CatalogCache::load());
+            let _ = tr_h.join();
+            let _ = rev_h.join();
+            PreloadedStartupData {
+                session,
+                library,
+                catalog_cache,
+            }
+        })
+        .ok();
 
     app.run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
@@ -10517,8 +11994,10 @@ pub fn launch(app: Application) {
                         });
                     });
                 }
+                let preloaded = preload_handle.and_then(|h| h.join().ok());
                 cx.new(|cx| {
-                    let mut view = AetherApp::new(window, cx);
+                    let mut view =
+                        AetherApp::new_with_preloaded(initial_config, preloaded, window, cx);
                     if let Some(ref theme_arg) = start_theme {
                         let parsed = match theme_arg.to_ascii_lowercase().as_str() {
                             "fusion" => Some(ThemeId::Fusion),
@@ -10533,12 +12012,22 @@ pub fn launch(app: Application) {
                         }
                     }
                     let effective_demo_player = demo_player.or_else(|| {
-                        demo_player_popover.map(|_| DemoPlayerMode::Default)
+                        if demo_player_popover.is_some() || demo_player_chapters {
+                            Some(DemoPlayerMode::Default)
+                        } else {
+                            None
+                        }
                     });
                     if let Some(demo_mode) = effective_demo_player {
                         view.start_demo_player(demo_mode, window, cx);
                         if let Some(pop) = demo_player_popover {
                             view.apply_demo_player_popover(pop, cx);
+                        }
+                        if demo_player_chapters {
+                            if demo_player_popover.is_none() {
+                                view.apply_demo_player_popover(DemoPlayerPopover::Display, cx);
+                            }
+                            view.seed_demo_player_chapters(demo_player_popover.is_none(), cx);
                         }
                     } else if let Some(ref search_arg) = start_search {
                         view.run_quick_search(search_arg.clone(), cx);
@@ -10557,6 +12046,7 @@ pub fn launch(app: Application) {
                     } else if let Some(ref route_arg) = start_route {
                         match route_arg.to_ascii_lowercase().as_str() {
                             "discover" => view.navigate(Route::Discover, cx),
+                            "calendar" | "takvim" => view.navigate(Route::Calendar, cx),
                             "search" => view.open_search_route(Some(window), cx),
                             "library" => view.navigate(Route::Library, cx),
                             "addons" => view.navigate(Route::Addons, cx),
@@ -10564,6 +12054,15 @@ pub fn launch(app: Application) {
                             "player" => view.enter_player_route(Some(window), cx),
                             _ => {}
                         }
+                    }
+                    if demo_libmpv_missing {
+                        view.libmpv_available = false;
+                        view.libmpv_path = None;
+                        view.mpv_state.dll_path = None;
+                        view.libmpv_guide_open = true;
+                    }
+                    if let Some(ref person_name) = start_person {
+                        view.open_person_drawer(person_name.clone(), cx);
                     }
                     if effective_demo_player.is_none() && open_studio {
                         view.player_bar_expanded = true;
@@ -10637,6 +12136,9 @@ pub fn launch(app: Application) {
                                 "library-type" => OpenDropdown::LibraryType,
                                 "library-collection" => OpenDropdown::LibraryCollection,
                                 "library-sort" => OpenDropdown::LibrarySort,
+                                "stats" | "library-stats" | "istatistikler" => {
+                                    OpenDropdown::LibraryStatsModal
+                                }
                                 "detail-filter" => OpenDropdown::DetailStreamFilter,
                                 "watch" | "detail-watch" | "detail-watch-menu" => {
                                     OpenDropdown::DetailWatchMenu
@@ -10644,6 +12146,11 @@ pub fn launch(app: Application) {
                                 "stremio-email" | "email-modal" => OpenDropdown::StremioEmailModal,
                                 _ => OpenDropdown::None,
                             };
+                            if parsed_dd == OpenDropdown::LibraryStatsModal
+                                && matches!(view.route, Route::Home)
+                            {
+                                view.navigate(Route::Library, cx);
+                            }
                             if parsed_dd != OpenDropdown::None {
                                 view.open_dropdown = parsed_dd;
                             }
@@ -10657,6 +12164,9 @@ pub fn launch(app: Application) {
                             Route::Home => view.home_scroll.set_immediate_offset(0.0, -scroll_y),
                             Route::Discover => {
                                 view.discover_scroll.set_immediate_offset(0.0, -scroll_y)
+                            }
+                            Route::Calendar => {
+                                view.calendar_scroll.set_immediate_offset(0.0, -scroll_y)
                             }
                             Route::Search => {
                                 view.search_scroll.set_immediate_offset(0.0, -scroll_y)
@@ -11205,16 +12715,186 @@ mod tests {
     }
 
     #[test]
+    fn person_credits_filter_variants_and_turkish_labels() {
+        assert_eq!(PersonCreditsFilter::default(), PersonCreditsFilter::All);
+        assert_eq!(
+            PersonCreditsFilter::ALL,
+            &[
+                PersonCreditsFilter::All,
+                PersonCreditsFilter::Movies,
+                PersonCreditsFilter::Series,
+            ]
+        );
+        assert_eq!(PersonCreditsFilter::All.label_tr(), "Tümü");
+        assert_eq!(PersonCreditsFilter::Movies.label_tr(), "Filmler");
+        assert_eq!(PersonCreditsFilter::Series.label_tr(), "Diziler");
+    }
+
+    #[test]
+    fn route_calendar_labels_window_title_and_history_navigation() {
+        assert_eq!(Route::Calendar.label_tr(), "Takvim");
+        assert_eq!(Route::Home.label_tr(), "Ana Sayfa");
+        assert_eq!(Route::Player.label_tr(), "Oynatıcı");
+        assert_eq!(
+            compute_window_title(&Route::Calendar, None, None, None),
+            "AetherPlayer"
+        );
+
+        let mut history = Vec::new();
+        let mut forward = Vec::new();
+        let mut route = Route::Home;
+        push_route_history(&mut history, &mut forward, route.clone());
+        route = Route::Calendar;
+        assert_eq!(
+            step_route_back(&route, &mut history, &mut forward),
+            Some(Route::Home)
+        );
+        route = Route::Home;
+        assert_eq!(
+            step_route_forward(&route, &mut history, &mut forward),
+            Some(Route::Calendar)
+        );
+    }
+
+    #[test]
+    fn next_episode_prefetch_trigger_key_and_ttl_invalidation() {
+        // Trigger gate: requires !trailer, playing, duration >= 120s, and <=180s left OR >=85%
+        assert!(!should_trigger_next_ep_prefetch(true, true, 1700.0, 1800.0));
+        assert!(!should_trigger_next_ep_prefetch(false, false, 1700.0, 1800.0));
+        assert!(!should_trigger_next_ep_prefetch(false, true, 100.0, 110.0));
+        assert!(!should_trigger_next_ep_prefetch(false, true, 1200.0, 3600.0));
+        assert!(should_trigger_next_ep_prefetch(false, true, 3420.0, 3600.0));
+        assert!(should_trigger_next_ep_prefetch(false, true, 3100.0, 3600.0));
+
+        let key = NextEpisodePrefetchKey {
+            meta_id: "tt12637874".to_string(),
+            season: 1,
+            episode: 2,
+            video_id: "tt12637874:1:2".to_string(),
+            has_debrid: true,
+            stream_profile: StreamProfile::Balanced,
+            preferred_lang: PreferredLang::Tr,
+        };
+        let raw_stream = RawAddonStream {
+            addon_id: "com.test.addon".to_string(),
+            addon_name: "TestAddon".to_string(),
+            name: "1080p".to_string(),
+            title: "Fallout.S01E02.1080p.WEB-DL.mkv".to_string(),
+            description: String::new(),
+            url: Some("https://cdn.example/fallout-s1e2.mkv".to_string()),
+            external_url: None,
+            info_hash: None,
+            file_idx: None,
+            sources: Vec::new(),
+            filename: Some("Fallout.S01E02.1080p.WEB-DL.mkv".to_string()),
+            binge_group: None,
+            video_size: None,
+            request_headers: Default::default(),
+            is_external_hint: false,
+        };
+        let rank = rank_streams_with_options(
+            &[raw_stream],
+            StreamProfile::Balanced,
+            PreferredLang::Tr,
+            true,
+        );
+        assert!(rank.best.is_some());
+
+        let now = Instant::now();
+        let cached = PrefetchedEpisodeStreams {
+            key: key.clone(),
+            report: AddonStreamFetchReport::default(),
+            rank,
+            fetched_at: now,
+        };
+
+        assert!(is_prefetched_streams_usable(&cached, &key, now));
+        assert!(is_prefetched_streams_usable(
+            &cached,
+            &key,
+            now + Duration::from_secs(14 * 60)
+        ));
+        // Expired after 15-min TTL
+        assert!(!is_prefetched_streams_usable(
+            &cached,
+            &key,
+            now + Duration::from_secs(15 * 60 + 1)
+        ));
+        // Debrid/profile/language mismatch invalidates hit
+        let mut no_debrid = key.clone();
+        no_debrid.has_debrid = false;
+        assert!(!is_prefetched_streams_usable(&cached, &no_debrid, now));
+        let mut diff_profile = key.clone();
+        diff_profile.stream_profile = StreamProfile::Max4k;
+        assert!(!is_prefetched_streams_usable(&cached, &diff_profile, now));
+        // Empty rank.best is never usable
+        let empty_cached = PrefetchedEpisodeStreams {
+            key: key.clone(),
+            report: AddonStreamFetchReport::default(),
+            rank: StreamRankResult::default(),
+            fetched_at: now,
+        };
+        assert!(!is_prefetched_streams_usable(&empty_cached, &key, now));
+    }
+
+    #[test]
+    fn browser_url_and_release_url_guards_reject_shell_metacharacters() {
+        assert!(is_safe_browser_url("https://github.com/TReaperTR/aether-player/releases"));
+        assert!(is_safe_browser_url(LIBMPV_DOWNLOAD_URL));
+        assert!(is_safe_browser_url("http://127.0.0.1:11470/stats.json"));
+
+        // Non-HTTP(S) schemes rejected
+        assert!(!is_safe_browser_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("https://"));
+        assert!(!is_safe_browser_url(""));
+
+        // Shell metacharacters (& | < > ^ " \r \n) strictly rejected
+        for bad in [
+            "https://example.com/?a=1&calc.exe",
+            "https://example.com/|whoami",
+            "https://example.com/<script>",
+            "https://example.com/>out.txt",
+            "https://example.com/^cmd",
+            "https://example.com/\"&calc",
+            "https://example.com/\rcalc",
+            "https://example.com/\ncalc",
+        ] {
+            assert!(
+                !is_safe_browser_url(bad),
+                "expected shell-unsafe URL to be rejected: {bad:?}"
+            );
+        }
+
+        // Release URL must match exact GitHub repo prefix AND pass metacharacter guard
+        assert!(is_safe_release_download_url(
+            "https://github.com/TReaperTR/aether-player/releases/tag/v0.2.0"
+        ));
+        assert!(!is_safe_release_download_url(
+            "https://github.com/evil/repo/releases/tag/v0.2.0"
+        ));
+        assert!(!is_safe_release_download_url(
+            "https://github.com/TReaperTR/aether-player/releases&calc"
+        ));
+    }
+
+    #[test]
     fn app_and_ui_mod_contain_zero_unicode_emojis() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for rel in ["src/app.rs", "src/ui/mod.rs"] {
+        for rel in [
+            "src/app.rs",
+            "src/ui/mod.rs",
+            "src/ui/calendar.rs",
+            "src/ui/person_drawer.rs",
+        ] {
             let content = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
             for (line_idx, line) in content.lines().enumerate() {
                 for ch in line.chars() {
                     let cp = ch as u32;
-                    let is_emoji = (0x1F300..=0x1FAFF).contains(&cp)
+                    let is_emoji = (0x1F000..=0x1FFFF).contains(&cp)
                         || (0x2600..=0x27BF).contains(&cp)
+                        || (0x231A..=0x23FA).contains(&cp)
                         || cp == 0xFE0F;
                     assert!(
                         !is_emoji,

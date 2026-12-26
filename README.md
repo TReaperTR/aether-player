@@ -9,18 +9,52 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Version-v0.2.0-09090c?style=flat-square" alt="Version v0.2.0" />
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/UI-GPUI%200.3%20(D3D11)-111319?style=flat-square" alt="GPUI 0.3 Direct3D 11" />
   <img src="https://img.shields.io/badge/Video-libmpv%20gpu--next-E50914?style=flat-square" alt="libmpv gpu-next" />
-  <img src="https://img.shields.io/badge/Tests-303%20Passing-2ea043?style=flat-square" alt="303 Tests Passing" />
+  <a href="https://github.com/TReaperTR/aether-player/actions/workflows/ci.yml"><img src="https://github.com/TReaperTR/aether-player/actions/workflows/ci.yml/badge.svg" alt="Windows CI" /></a>
+  <img src="https://img.shields.io/badge/Tests-369%20Passing-2ea043?style=flat-square" alt="369 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
-AetherPlayer GPUI is a pure native Windows cinema player built on Zed's GPU-accelerated [GPUI 0.3.0](https://www.gpui.rs/) framework and dynamic `libmpv-2.dll` FFI — delivering instant startup, 120fps hardware-accelerated navigation, direct GPU `vo=gpu-next` (`gpu-api=d3d11`, `hwdec=d3d11va`) 60fps+ playback with real bundled MPV GLSL shaders composited underneath a transparent DirectComposition Apple TV+ HUD, 1-to-1 Stremio Cloud Library sync (including 1-click browser Link login), and Netflix × Prime Video Discovery & Search — without Electron or WebView overhead.
+AetherPlayer GPUI is a pure native Windows cinema player built on Zed's GPU-accelerated [GPUI 0.3.0](https://www.gpui.rs/) framework and dynamic `libmpv-2.dll` FFI — delivering instant startup, 120fps hardware-accelerated navigation, direct GPU `vo=gpu-next` (`gpu-api=d3d11`, `hwdec=d3d11va`) 60fps+ playback with real bundled MPV GLSL shaders composited underneath a transparent DirectComposition Apple TV+ HUD, live series Release Calendar, clickable cast/director filmography sheets, 100% local personalized taste recommendations & Sinefil watch stats, 1-to-1 Stremio Cloud Library sync (including 1-click browser Link login), and Netflix × Prime Video Discovery & Search — without Electron or WebView overhead.
+
+---
+
+## Quick Start (GitHub Release — Windows x64)
+
+AetherPlayer ships as a portable single-binary Windows GUI application (`Subsystem = Windows GUI`, zero console window, zero VC++ Redistributable or OpenSSL dependencies):
+
+1. **Download & Extract** `AetherPlayer-v0.2.0-windows-x64.zip` from [GitHub Releases](https://github.com/TReaperTR/aether-player/releases) (and optionally verify `SHA256SUMS.txt`).
+2. **Provide `libmpv-2.dll`** *(one-time setup)*:
+   - If **Stremio** or **Stremio Enhanced** is already installed, AetherPlayer auto-discovers `libmpv-2.dll` automatically — just double-click `aether-gpui.exe`!
+   - On a fresh Windows PC, download `libmpv-2.dll` from [`mpv-dev-x86_64`](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) and drop it right beside `aether-gpui.exe` (if missing when starting playback, AetherPlayer opens a guided 2-step **`libmpv-2.dll Kurulumu Gerekli`** modal with direct download, install-folder shortcut, and live **`Yeniden Tara`**).
+
+See [CHANGELOG.md](CHANGELOG.md) for full `v0.2.0` release notes.
 
 ---
 
 ## Key Features
+
+### What's New in `v0.2.0` — Calendar, Person Filmography, Local Taste, Cinema DSP & Portability
+- **Live Series Release Calendar (`Takvim` — `src/core/calendar.rs`, `src/ui/calendar.rs`, `src/ui/shell.rs`)**:
+  - Dedicated **`Takvim`** sidebar route (with quiet unwatched recent-episode count badge) and `Ctrl+K` Command Palette entry (`Yayın Takvimi`).
+  - Interactive 7-day (`Pzt..Paz`) week strip, `İzlenenleri Gizle` filter, strict Season 0 promo filtering, 6-hour persistent disk cache (`%APPDATA%\aether-gpui\calendar_cache.json`), and 3 chronological buckets (`Yeni Yayınlandı (Son 7 Gün)`, `Bu Hafta & Yaklaşanlar` capped at `+60d`, `Son Yayınlananlar (Son 30 Gün)`).
+  - Responsive 3/4-column borderless 16:9 episode cards with Turkish relative countdowns (`Bugün`, `Dün`, `Yarın`, `3 gün sonra`), automatic series backdrop fallback for unaired episodes, and 1-click `Oynat` on aired episodes.
+- **Clickable Cast, Director & Writer Filmography Sheet (`src/api/person.rs`, `src/ui/person_drawer.rs`)**:
+  - Click any cast, director, or writer credit on `Route::Detail` or inside Cinema Player **X-Ray** (without interrupting playback) to open a right-anchored frosted **Person Filmography Sheet**.
+  - Single-round-trip IMDb GraphQL `mainSearch(NAME)` lookup with 30-minute in-memory cache, `63×` lighter `UX280` circular `72×72` portrait (with monogram fallback), translated Turkish bio & localized professions (`Oyuncu`, `Yapımcı`, `Yönetmen`, `Senarist`), `Tümü | Filmler | Diziler` filter tabs, cameo/miscellaneous filtering, breakout-role ranking, and 3-column 2:3 filmography posters.
+- **100% Local `"Senin Zevkine Göre"` Home Rail & Sinefil Watch Stats (`src/core/taste.rs`, `src/ui/home.rs`, `src/ui/library.rs`)**:
+  - Zero-tracking local taste engine weighting watch status, favorites, ratings, and recency (with `0.75` Drama IDF damping and strict watched-title exclusion; hidden cleanly for guests or `< 3` genre-tagged titles) powering the smooth-scrollable **`Senin Zevkine Göre`** Home rail via multi-genre IMDb `advancedTitleSearch`.
+  - Centered frosted **`İzleme İstatistikleri`** modal on `Kütüphane` (`İstatistikler` button & `Ctrl+K`): 4 flat KPI tiles (`Toplam İzleme`, `Kütüphane`, `Ortalama Puanın`, `Tamamlanan`), `4px` segmented status distribution strip, Top 6 localized genres, and conditional 10-bar rating histogram (`rated_count >= 5`).
+- **Cinema Player Night Mode DRC, Audio Delay, Chapters, Screenshots & Binge Prefetch (`src/player/mpv_ffi.rs`, `src/ui/cinema_player.rs`, `src/app.rs`)**:
+  - **Night Mode Audio (`Shift + D`)**: Idempotent `libmpv` dynamic range compression (`lavfi=[dynaudnorm=f=150:g=15:p=0.9:m=10:c=1]`) persisted across sessions + live **`±50ms` Audio Delay** stepper (`-5.0s..=+5.0s`) inside Gear -> `Ses Kanalı`.
+  - **Native Chapters (`PgUp / PgDn`, `Ctrl+Left / Ctrl+Right`)**: Smart 3-second previous-chapter rule, hover seekbar chapter titles, and hairline-divided **`Bölümler (Sahne)`** chapter list inside Gear -> `Görüntü & Bilgi`.
+  - **Lossless PNG Screenshots (`F12 / Ctrl+Shift+S`, `Shift + F12` with subtitles)**: Saves Turkish-safe `.png` captures to `Pictures/AetherPlayer/` with GPU `screenshot-to-file` and software BGRA->RGB fallback.
+  - **Silent Next-Episode Stream Prefetch**: Pre-warms next-episode streams at `>= 75%` playback progress (`15`-min TTL, 0 UI wakeups) for instant binge transitions.
+- **Fresh-PC `libmpv-2.dll` Onboarding, In-App GitHub Releases Updater & Windows CI (`src/core/updater.rs`, `.github/workflows/ci.yml`, `build.rs`, `src/main.rs`)**:
+  - Native Windows GUI release binary (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, MSVC `/MANIFEST:NO`, unified `AetherPlayer/0.2.0` User-Agent), explicit on-demand **`Güncellemeleri Kontrol Et`** SemVer check in `Ayarlar -> Yedek & Sistem` & `Ctrl+K`, and automated `windows-latest` CI workflow.
 
 ### Apple TV+ × Infuse 8 Detail Redesign & IINA × uosc × Vidstack Cinema Player
 - **Full-Bleed Editorial Detail Page (`src/ui/detail.rs`, `src/ui/reviews.rs`, `src/core/translate.rs`, `src/api/stremio.rs`)**:
@@ -154,8 +188,10 @@ AetherPlayer GPUI is a pure native Windows cinema player built on Zed's GPU-acce
 
 ```text
 aether-gpui/
-├── Cargo.toml                      # GPUI 0.3.0 (D3D11), reqwest (Schannel), tokio, libloading
-├── build.rs                        # Pure-Rust Win32 .res generator (RT_ICON + RT_GROUP_ICON + RT_MANIFEST)
+├── .github/workflows/ci.yml        # Automated Windows MSVC build (-D warnings) + offline unit & hygiene CI
+├── Cargo.toml                      # v0.2.0 — GPUI 0.3.0 (D3D11), reqwest (Schannel), tokio, libloading
+├── CHANGELOG.md                    # Keep a Changelog history (v0.2.0 & v0.1.0)
+├── build.rs                        # Pure-Rust Win32 .res generator (RT_ICON + RT_GROUP_ICON + RT_MANIFEST + MSVC /MANIFEST:NO)
 ├── assets/
 │   ├── brand/
 │   │   ├── aether_logo.png             # 512x512 RGBA obsidian-squircle brand logo (transparent corners)
@@ -166,24 +202,28 @@ aether-gpui/
 │       ├── aether_cinema_clarity.glsl  # Bundled OLED micro-contrast & clarity MPV GLSL hook
 │       └── aether_anime_crisp.glsl     # Bundled GPU anime line-darkening & edge sharpen hook
 ├── src/
-│   ├── main.rs                     # GPUI WindowsPlatform bootstrap, Tokio bridge, ReqwestHttpClient & bounded disk poster cache pruning
-│   ├── app.rs                      # AetherApp root state, BoundedLruImageCache, zero-wakeup cinema gate, Back/Forward history, binge shortcuts & CLI flags
+│   ├── main.rs                     # Windows GUI release subsystem, GPUI bootstrap, Tokio bridge, atomic image cache & disk pruning
+│   ├── app.rs                      # AetherApp root state, BoundedLruImageCache, calendar/person/taste/updater/prefetch/DSP wiring & CLI flags
 │   ├── api/
-│   │   ├── discover.rs             # Live IMDb GraphQL advancedTitleSearch (16 curated themes, 22x resized posters, cursor pagination) & 50+ TR/EN concept search
-│   │   ├── stremio.rs              # Happy-Eyeballs auth/Link login, datastoreGet/Put, O(1) RAM meta cache, progressive streams & circuit breaker
+│   │   ├── discover.rs             # Live IMDb GraphQL advancedTitleSearch (16 themes, multi-genre taste recs, 22x resized posters) & TR/EN concept search
+│   │   ├── person.rs               # Single-RTT IMDb PersonFilmography GraphQL API, 30-min cache, UX280 portraits, cameo/misc filter & TR localization
+│   │   ├── stremio.rs              # Happy-Eyeballs auth/Link login, datastoreGet/Put, O(1) RAM meta cache, EnrichedMetaPatch & progressive streams
 │   │   ├── trailer.rs              # IMDb GraphQL 1080p MP4/HLS trailer resolver, smart ranker & 6-hour in-memory cache
 │   │   └── reviews.rs              # Simultaneous-race IMDb GraphQL reviews, 7-day disk cache & two-phase priority TR translation
 │   ├── core/
 │   │   ├── ai_subtitles.rs         # True LLM subtitle translation engine (Ollama/Gemini/Groq/OpenRouter/OpenAI), pooled HTTP/2 client, VTT cache & FFmpeg MKV extraction
-│   │   ├── config.rs               # AppConfig persistence (start_maximized, HoverDelayMode, AiSubtitleConfig, has_debrid default false, recent searches, auto-TR)
-│   │   ├── library.rs              # 1-to-1 Stremio cloud merge, watch-status CRUD, collections & key-redacted JSON backup
+│   │   ├── calendar.rs             # Live series Release Calendar engine (Season 0 filter, +60d cap, 7-day week strip & 6-hour disk cache)
+│   │   ├── config.rs               # AppConfig persistence (start_maximized, HoverDelayMode, night_mode_audio, AiSubtitleConfig, has_debrid default false)
+│   │   ├── library.rs              # 1-to-1 Stremio cloud merge, genre/runtime metadata backfill, watch-status CRUD, collections & key-redacted JSON backup
 │   │   ├── stream_ranker.rs        # 0-100 stream scorer, Debrid detection/filtering (include_debrid), Spotlight picks & failover queue
 │   │   ├── subtitles.rs            # Multi-source search, CP1254/SRT/VTT, AI EN->TR delegation, Skip-Intro (zero Google Translate)
-│   │   └── translate.rs            # Turkish detector, proactive Semaphore(1) prewarm_turkish_batch, O(1) tr_cache.json & 3-tier pooled HTTP/2 engine
+│   │   ├── taste.rs                # 100% local Taste Engine (Drama IDF damping, watched exclusion) & Sinefil LibraryWatchStats
+│   │   ├── translate.rs            # Turkish detector, proactive Semaphore(1) prewarm_turkish_batch, O(1) tr_cache.json & 3-tier pooled HTTP/2 engine
+│   │   └── updater.rs              # On-demand GitHub Releases SemVer 2.0.0 update checker with trusted repo URL validation
 │   ├── player/
 │   │   ├── video_host.rs           # Unowned behind-GPUI Win32 D3D11 video host HWND, HiDPI window icon & synchronized Always-On-Top
 │   │   ├── shaders.rs              # Bundled GLSL shader materializer & 5-profile ShaderProfile engine
-│   │   ├── mpv_ffi.rs              # Dynamic libmpv-2.dll FFI, vo=gpu-next/gpu/libmpv, MPV_STREAM_TUNING_OPTIONS & live GPU telemetry
+│   │   ├── mpv_ffi.rs              # Dynamic libmpv-2.dll FFI, vo=gpu-next/gpu/libmpv, Night Mode DRC, audio delay, chapters, PNG screenshots & tuning
 │   │   ├── preview_trailer.rs      # Lightweight secondary libmpv inline hover trailer engine (848x480 BGRA, black-frame skip, 28ms throttle)
 │   │   ├── render_ctx.rs           # Embedded vo=libmpv SW BGRA render fallback
 │   │   └── server.rs               # Silent 127.0.0.1:11470 auto-launcher (CREATE_NO_WINDOW, Win32 Job Object), auto-heal & tracker /create bridge
@@ -192,21 +232,23 @@ aether-gpui/
 │       ├── image_cache.rs          # 260-entry BoundedLruImageCache with resolved-first VRAM eviction via cx.drop_image
 │       ├── scroll.rs               # 120fps critically-damped SmoothScrollState & click-safe RailDragState engine
 │       ├── theme.rs                # 5 OLED themes + popover/sheet tokens + 4-step UI scaling
-│       ├── shell.rs                # 28x28 brand lockup Sidebar, Back/Forward Topbar, mini Now-Playing card & bottom-center OSD toast
-│       ├── home.rs                 # Editorial Hero Billboard, Continue Watching remaining time ('dk kaldı') & smooth Top 10/curated rails
+│       ├── shell.rs                # 28x28 brand lockup Sidebar (with Takvim), Back/Forward Topbar, mini Now-Playing card & OSD toast
+│       ├── home.rs                 # Editorial Hero Billboard, Continue Watching remaining time, personalized Senin Zevkine Göre & Top 10 rails
+│       ├── calendar.rs             # Release Calendar view (7-day Pzt..Paz strip, 16:9 episode still cards, backdrop fallback & hide-watched filter)
+│       ├── person_drawer.rs        # Right-anchored frosted Person Filmography Sheet (72x72 circular portrait, TR bio, tabs & 3-col filmography)
 │       ├── discover.rs             # Single 48px dropdown toolbar (Tema/Tür/Katalog/Filtreler/Sırala/Rastgele) & smooth responsive poster wall
 │       ├── preview_drawer.rs       # Apple TV+ x Stremio Quick-Preview Sheet (Detail-first Sayfaya Git, live banner trailer, TR episodes & reviews)
 │       ├── hover_stage.rs          # Centered Big 780px Cinema Hover Trailer Stage (live video, TR synopsis, Sayfaya Git & embedded TR reviews)
 │       ├── reviews.rs              # Editorial 2-column Apple TV+ IMDb user reviews section (decoded HTML entities, TR translation, spoiler veil, Orijinal/TR)
 │       ├── search.rs               # Minimalist Arama Hub (inline dropdowns, Detail-first Spotlight #1 & smooth responsive grids)
-│       ├── detail.rs               # Full-bleed Apple TV+ x Infuse 8 Detail (ClearLogo, Watch Popover, 16:9 Bölümler grid, Slide-Over Kaynaklar sheet & Benzer Yapımlar)
-│       ├── library.rs              # Slim Stremio Connect/header search bar, 7-tab toolbar, O(1) memoized counts & 60-item paginated grid
-│       ├── cinema_player.rs        # Feathered-scrim Route::Player HUD, borderless icons, unified Gear Ayarlar menu, flat Bölümler/Kaynaklar/Altyazı/?/X-Ray drawers
+│       ├── detail.rs               # Full-bleed Apple TV+ x Infuse 8 Detail (ClearLogo, clickable cast/director/writer, 16:9 Bölümler & Slide-Over Kaynaklar)
+│       ├── library.rs              # Slim Stremio header, 7-tab toolbar, İzleme İstatistikleri modal, O(1) memoized counts & 60-item paginated grid
+│       ├── cinema_player.rs        # Feathered-scrim Route::Player HUD, Night Mode DRC, ±50ms audio delay, chapters, F12 screenshot, clickable X-Ray & 26 shortcuts
 │       ├── player_panel.rs         # Harmonized borderless browse-mode companion bar & quick Cinema Player re-entry
-│       ├── addons_settings.rs      # 4-Tab Settings (Görünüm/Oynatma & GPU/AI Altyazı/Yedek & Sistem), Brand/Cache cards & Addon Health Scanner
-│       └── command_palette.rs      # Keyboard-navigable Ctrl+K Command Palette (Settings tabs, Always-On-Top, IMDb themes & live search)
+│       ├── addons_settings.rs      # 4-Tab Settings, v0.2.0 Brand/Updater card, fresh-PC libmpv links, Cache telemetry & Addon Health Scanner
+│       └── command_palette.rs      # Keyboard-navigable Ctrl+K Command Palette (Takvim, İstatistikler, Güncelleme, Settings tabs, Pin & IMDb themes)
 └── tests/
-    └── qa_integration.rs           # Brand PNG/ICO, performance invariants, 4-tab Settings/binge player, zero-emoji/email/Google-Translate & D3D11 smoke
+    └── qa_integration.rs           # v0.2.0 Calendar/Taste/Stats/Person/Updater/DSP/Portability/Zero-PII invariants, Brand PNG/ICO, zero-emoji & D3D11 smoke
 ```
 
 ---
@@ -238,8 +280,11 @@ cargo build --release
 | --- | --- |
 | `--smoke-test` | Opens a D3D11 GPUI window, presents 2 frames, prints `GPUI_SMOKE_OK: frame 2 presented on D3D11`, and exits cleanly. |
 | `--windowed` | Launches in a centered `1440×900` window instead of the default maximized cinema layout. |
-| `--route=discover\|search\|library\|addons\|settings\|player` | Launches directly into the specified view (including full-window `Route::Player`). |
+| `--route=discover\|search\|calendar\|library\|addons\|settings\|player` | Launches directly into the specified view (including `Takvim` Release Calendar and full-window `Route::Player`). |
 | `--settings-tab=appearance\|playback\|ai\|backup` | Opens `Ayarlar` directly on one of the 4 Settings tabs (`Görünüm`, `Oynatma & GPU`, `AI Altyazı`, `Yedek & Sistem`). |
+| `--person=<name>` | Opens the right-anchored frosted **Person Filmography Sheet** immediately on launch (e.g. `--detail=series:tt12637874 --person="Walton Goggins"`). |
+| `--demo-libmpv-missing` | Opens the fresh-PC **`libmpv-2.dll Kurulumu Gerekli`** onboarding setup guide modal on launch. |
+| `--demo-player-chapters` | Opens the full-window Cinema Player seeded with 5 chapters and Gear -> `Görüntü & Bilgi` showing `Ekran Görüntüsü Al (F12)` and `Bölümler (Sahne)`. |
 | `--demo-player-popover=episodes\|sources\|shortcuts\|settings` | Launches the full-window Cinema Player with seeded episodes/streams and the `Bölümler`, `Kaynaklar`, `?` `Klavye Kısayolları`, or unified Gear `Ayarlar` popover open. |
 | `--discover-theme=<slug\|topic>` | Opens `Keşfet` directly with a live IMDb curated theme (e.g. `--discover-theme=post-apocalyptic`) or custom topic active. |
 | `--search=<query>` | Opens the dedicated `Arama` Hub pre-populated with live concept + multi-source results (e.g. `--search="post apokaliptik diziler"` or `--search=tt15239678`). |
@@ -248,7 +293,7 @@ cargo build --release
 | `--preview=<type>:<imdb_id>` | Opens the Apple TV+ Quick-Preview Cinema Sheet directly over the active browse view (e.g. `--route=discover --preview=series:tt16358384`). |
 | `--preview-tab=reviews\|episodes` | Opens the Quick-Preview Sheet directly on the `Yorumlar` or `Bölümler` tab (e.g. `--preview=movie:tt15239678 --preview-tab=reviews`). |
 | `--hover-preview=<type>:<imdb_id>\|demo` | Opens the centered Big 16:9 Cinema Hover Trailer Stage pinned on launch with live decoded trailer frames and Turkish synopsis (e.g. `--route=discover --discover-theme=post-apocalyptic --hover-preview=series:tt12637874`). |
-| `--open-dropdown=<menu>` | Opens a floating dropdown popover on launch (`watch`, `theme`, `genre`, `catalog`, `filters`, `sort`, `library-type`, `library-collection`, `library-sort`, `detail-filter`, `stremio-email`). |
+| `--open-dropdown=<menu>` | Opens a floating dropdown popover on launch (`stats`, `watch`, `theme`, `genre`, `catalog`, `filters`, `sort`, `library-type`, `library-collection`, `library-sort`, `detail-filter`, `stremio-email`). |
 | `--trailer=<type>:<imdb_id>` | Resolves and plays the title's 1080p trailer directly inside the in-app `vo=gpu-next` D3D11 Cinema Player (e.g. `--trailer=movie:tt15239678`). |
 | `--scroll-y=<px>` | Scrolls the active vertical smooth-scroll view immediately to `<px>` on launch (e.g. `--scroll-y=748` to frame Top 10 rails). |
 | `--theme=fusion\|netflix\|prime\|apple_glass\|amoled` | Overrides the active cinema theme on launch. |
@@ -260,9 +305,10 @@ cargo build --release
 | `--open-studio` | Opens the browse-mode companion bar and Subtitle Studio on launch. |
 | `--open-palette` | Opens the `Ctrl+K` Command Palette overlay on launch. |
 
-### Verification Coverage (`cargo test` — 303/303 PASS, 0 Warnings)
-- **159 Unit Tests**: `decode_html_entities` (named/numeric/hex/typographic/double-encoded entities preserving URLs), `metahub_logo_url`, `PlayerSettingsPage` transitions, Detail `Escape` dismissal (`DetailWatchMenu` / `detail_sources_open` -> `go_back`), conflict-free `S` / `G-H` / `Shift+G` shortcuts, 16:9 episode grid metrics & monochrome stream formatting, `BoundedLruImageCache` 260-entry LRU eviction & clear semantics, bounded disk poster cache pruning (`500` files / `200 MiB`), `MPV_STREAM_TUNING_OPTIONS`, pooled `ai_subtitle_pooled_client()`, `should_notify_mpv_update` zero-wakeup cinema gate, `decode_brand_logo_bgra`, `apply_window_icon_to_gpui_hwnd` & synchronized `set_window_always_on_top`; `SettingsTab::from_cli`, Back/Forward `forward_history`, expanded `Ctrl+K` palette commands & Turkish folding, Continue Watching remaining time (`dk kaldı`), Detail episode watch-state classification, and `cinema_player` ranked stream rows & 22-keycap shortcuts; plus all 16 `DiscoverTheme` slugs, `resolve_concept_keywords`, `prewarm_turkish_batch`, true LLM `ai_subtitles` mock servers, `11470` streaming server auto-launch/Job Object, username privacy, No-Debrid filtering, `SmoothScrollState`, reviews/trailers, `PreviewTrailerPlayer`, GLSL shaders, and behind-HUD `VideoHost`.
-- **144 Integration Tests (`tests/qa_integration.rs`)**: `decode_html_entities` & `metahub_logo_url` preservation; Apple TV+ × Infuse 8 Detail redesign invariants (`metahub_logo_url`, `DetailWatchMenu`, `detail_sources_open`, `play_episode_smart`, `open_sources_for_episode`, `render_reviews_editorial_section`, zero `Skor ` cards / zero `border_l_1` admin dump); IINA × uosc × Vidstack Cinema Player anti-AI-slop invariants (zero `cinema-floating-dock`, unified `PlayerSettingsPage`, GPU-vector icons, `Shift + G` & `S` shortcuts); Brand PNG/ICO asset & 7-frame transparent-corner validation + pure-Rust PE `build.rs` audit; performance invariants (`BoundedLruImageCache`, pooled `ai_subtitle_pooled_client`, `should_notify_mpv_update`, `MPV_STREAM_TUNING_OPTIONS`, disk cache pruning); 4-tab Settings, expanded `Ctrl+K` palette, in-player controls, and holistic static zero-emoji / zero-`session.email` / zero-Google-Translate audits; plus live IMDb `advancedTitleSearch` & concept search, `0ms` Turkish prewarm cache, mock LLM progressive VTT pipeline, live `127.0.0.1:11470` auto-start, No-Debrid real-account audit, progressive reviews, trailers, GPU GLSL shaders, 65-frame BGRA stress, and native D3D11 GPUI `--smoke-test`.
+### Verification Coverage (`cargo test` — 369/369 PASS, 0 Warnings)
+- **195 Unit Tests**: Release Calendar (`Season 0` filtering, `+60d` cap, 7-day `Pzt..Paz` week strip, Turkish relative labels & disk cache round-trip), Local Taste Engine & Watch Stats (guest gate, Drama `0.75` IDF damping, recency boost, watched exclusion, Turkish watch-time formatting & 10-bin rating histogram), Person Filmography parser (cameo/miscellaneous exclusion, `UX280` portrait resizing, Turkish profession localization & minor-category filtering), GitHub Releases SemVer 2.0.0 updater (mock HTTP 200/404/429, draft/prerelease/untrusted-URL rejection), Night Mode DRC (`@nightmode:lavfi=[dynaudnorm=...]`), `±50ms` audio delay clamping/reset, chapter navigation 3s rule, Turkish-safe PNG screenshot capture (GPU + SW BGRA->RGB fallback), next-episode prefetch TTL, atomic image cache writes, `decode_html_entities`, `metahub_logo_url`, `BoundedLruImageCache` (260 cap), disk poster cache pruning, `MPV_STREAM_TUNING_OPTIONS`, `should_notify_mpv_update`, `SettingsTab`, Back/Forward history, `Ctrl+K` Command Palette, 16 `DiscoverTheme` slugs, LLM `ai_subtitles`, `11470` server auto-launch/Job Object, username privacy, No-Debrid ranking, `SmoothScrollState`, reviews/trailers, `PreviewTrailerPlayer`, GLSL shaders, and behind-HUD `VideoHost`.
+- **174 Integration Tests (`tests/qa_integration.rs`)**: `v020_calendar_taste_watch_stats_and_person_invariants`, `v020_updater_semver_and_playback_dsp_invariants`, `v020_ui_surfaces_and_zero_pii_hygiene_audit`, `html_entity_decoder_and_metahub_logo_url_preserve_urls`, Detail & Cinema Player anti-AI-slop invariants, Brand 7-frame PNG/ICO & pure-Rust `build.rs` PE validation, performance invariants, 4-tab Settings & holistic zero-emoji / zero-`session.email` / zero-Google-Translate / zero-PII static audits; plus live IMDb `advancedTitleSearch` & concept search, `0ms` Turkish prewarm cache, mock LLM progressive VTT pipeline, live `127.0.0.1:11470` auto-start, No-Debrid real-account audit, progressive reviews, trailers, GPU GLSL shaders, 65-frame BGRA stress, and native D3D11 GPUI `--smoke-test`.
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**: Runs `RUSTFLAGS=-D warnings cargo check --all-targets` plus **195** hermetic offline unit & hygiene integration tests on `windows-latest` MSVC on every push and PR.
 
 ---
 

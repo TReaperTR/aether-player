@@ -4,8 +4,8 @@ use crate::app::{ActiveInput, AetherApp, Route};
 use crate::core::config::{ThemeId, UiScale};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    icon_chevron, icon_nav_addons, icon_nav_discover, icon_nav_home, icon_nav_library,
-    icon_nav_settings, icon_search_glass,
+    icon_chevron, icon_nav_addons, icon_nav_calendar, icon_nav_discover, icon_nav_home,
+    icon_nav_library, icon_nav_settings, icon_search_glass,
 };
 
 #[derive(Clone, Copy)]
@@ -13,16 +13,19 @@ enum NavIcon {
     Home,
     Discover,
     Search,
+    Calendar,
     Library,
     Addons,
     Settings,
 }
 
-fn render_nav_icon(kind: NavIcon, sz: gpui::Pixels, color: gpui::Rgba) -> AnyElement {
+fn render_nav_icon(kind: NavIcon, t: &ThemeTokens, color: gpui::Rgba) -> AnyElement {
+    let sz = t.s(14.5);
     match kind {
         NavIcon::Home => icon_nav_home(sz, color),
         NavIcon::Discover => icon_nav_discover(sz, color),
         NavIcon::Search => icon_search_glass(sz, color),
+        NavIcon::Calendar => icon_nav_calendar(color, t.s(15.0)),
         NavIcon::Library => icon_nav_library(sz, color),
         NavIcon::Addons => icon_nav_addons(sz, color),
         NavIcon::Settings => icon_nav_settings(sz, color),
@@ -33,14 +36,16 @@ fn render_nav_icon(kind: NavIcon, sz: gpui::Pixels, color: gpui::Rgba) -> AnyEle
 pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherApp>) -> AnyElement {
     let sidebar_w = t.s(204.0);
     let counts = app.library_counts();
+    let calendar_unwatched = app.calendar_unwatched_recent_count();
     let is_home = matches!(app.route, Route::Home);
     let is_discover = matches!(app.route, Route::Discover);
     let is_search = matches!(app.route, Route::Search);
+    let is_calendar = matches!(app.route, Route::Calendar);
     let is_library = matches!(app.route, Route::Library);
     let is_addons = matches!(app.route, Route::Addons);
     let is_settings = matches!(app.route, Route::Settings);
 
-    let nav_items: [(&str, &str, NavIcon, Route, bool, Option<usize>); 6] = [
+    let nav_items: [(&str, &str, NavIcon, Route, bool, Option<usize>); 7] = [
         ("nav-home", "Ana Sayfa", NavIcon::Home, Route::Home, is_home, None),
         (
             "nav-discover",
@@ -57,6 +62,18 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
             Route::Search,
             is_search,
             None,
+        ),
+        (
+            "nav-calendar",
+            "Takvim",
+            NavIcon::Calendar,
+            Route::Calendar,
+            is_calendar,
+            if calendar_unwatched > 0 {
+                Some(calendar_unwatched)
+            } else {
+                None
+            },
         ),
         (
             "nav-library",
@@ -206,11 +223,7 @@ pub fn render_sidebar(app: &AetherApp, t: &ThemeTokens, cx: &mut Context<AetherA
                                             .flex_row()
                                             .items_center()
                                             .gap(t.s(10.0))
-                                            .child(render_nav_icon(
-                                                icon_kind,
-                                                t.s(14.5),
-                                                icon_color,
-                                            ))
+                                            .child(render_nav_icon(icon_kind, t, icon_color))
                                             .child(
                                                 div()
                                                     .text_size(t.s(13.0))
