@@ -7568,7 +7568,9 @@ fn v040_subtitle_engine_hoisted_regex_multi_source_and_recovery_invariants() {
     use serde_json::json;
 
     let root = manifest_dir();
-    let sub_src = fs::read_to_string(root.join("src/core/subtitles.rs")).expect("read subtitles.rs");
+    let sub_src = fs::read_to_string(root.join("src/core/subtitles.rs"))
+        .expect("read subtitles.rs")
+        .replace("\r\n", "\n");
     let sub_prod = sub_src.split("#[cfg(test)]").next().unwrap_or(&sub_src);
 
     // 1. OnceLock regex hoisting: ZERO inline Regex::new outside fn sub_re()
