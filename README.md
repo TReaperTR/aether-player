@@ -33,7 +33,7 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
 
 - **Instant Fast-Start Playback** — Automatically picks the fastest, healthiest free stream (direct HTTP & P2P, no Debrid required) and rolls over smoothly if a source stalls.
 - **Borderless Cinema Player** — Clean edge-fade controls, Night Mode audio balancing, chapter navigation, lossless PNG screenshots (`F12`), and built-in visual clarity presets for movies and anime.
-- **Contextual AI Subtitles** — Translate English subtitles into natural Turkish in one click using local or cloud AI (Ollama, Gemini, Groq, or OpenRouter) — real dialogue context instead of robotic literal translation.
+- **Free One-Click Subtitle Translation** — Translate English subtitles into natural Turkish in one click with zero setup (Reverso Neural, Google Translate, or built-in offline GPU AI) — or optionally plug in Ollama, Gemini, Groq, or OpenRouter.
 - **Smart Discovery & Search** — Instant search across movies, series, actors, directors, and 16+ curated themes (Post-Apocalyptic, Time Travel, Cyberpunk, and more), with inline trailer previews and clickable filmographies.
 - **Series Release Calendar** — Track recently aired and upcoming episodes for the shows you follow in a weekly calendar view.
 - **Stremio Cloud Sync & Local Stats** — Sign in with one click via Stremio Link to mirror your library and addons, get private on-device recommendations, and view your watch stats.
@@ -78,7 +78,7 @@ AetherPlayer is a fast, lightweight Windows cinema app built for Stremio users. 
 2. **`libmpv-2.dll` (one-time setup)** — Automatically detected if Stremio is already installed. Otherwise, download `libmpv-2.dll` from [`mpv-player-windows`](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) and drop it beside `aether-gpui.exe` (an in-app setup guide walks you through it if missing).
 3. **Launch `aether-gpui.exe`** — Browse immediately as a guest, or connect your Stremio account in one click.
 
-> **Optional AI Subtitles:** Install [Ollama](https://ollama.com/) for free local translation, or add a Gemini, Groq, or OpenRouter API key in **Settings → AI Subtitles**.
+> **Optional Custom AI Keys:** Free subtitle translation works out of the box with zero setup. Power users can also enable the built-in offline GPU AI or add an optional Gemini, Groq, OpenRouter, or Ollama key in **Settings → AI Subtitles**.
 
 <details>
 <summary><strong>For Developers — Build from source &amp; architecture</strong></summary>

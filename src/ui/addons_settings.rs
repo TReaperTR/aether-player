@@ -6,8 +6,8 @@ use gpui::{
 use crate::api::stremio::{extract_url_host, AddonHealthStatus};
 use crate::app::{ActiveInput, AetherApp, SettingsTab};
 use crate::core::config::{
-    AiSubtitleProvider, AiSubtitleTone, HoverDelayMode, PreferredLang, StreamProfile,
-    SubtitleStylePreset, ThemeId, UiScale,
+    AiSubtitleProvider, AiSubtitleTone, HoverDelayMode, LocalAiModelPreset, PreferredLang,
+    StreamProfile, SubtitleStylePreset, ThemeId, UiScale,
 };
 use crate::core::updater::{UpdateCheckOutcome, APP_VERSION};
 use crate::ui::image_cache::DEFAULT_MAX_IMAGES;
@@ -2005,8 +2005,9 @@ fn render_settings_ai_subtitles_tab(
                     }),
                 )),
         )
-        // Full AI Altyazı Çevirisi configuration card directly below above the fold
+        // Primary Zero-Config Free AI Card + Collapsible Optional Model & API Key Card
         .child(render_ai_subtitle_settings_card(app, t, cx))
+        .child(render_ai_advanced_optional_card(app, t, cx))
         .into_any_element()
 }
 
@@ -2613,45 +2614,65 @@ fn render_ai_subtitle_settings_card(
     t: &ThemeTokens,
     cx: &mut Context<AetherApp>,
 ) -> AnyElement {
+    const FREE_PROVIDERS: &[(AiSubtitleProvider, &str)] = &[
+        (AiSubtitleProvider::Auto, "Otomatik (Ücretsiz)"),
+        (AiSubtitleProvider::FreeCloud, "Ücretsiz Bulut (Reverso)"),
+        (AiSubtitleProvider::GoogleTranslate, "Google Translate"),
+        (AiSubtitleProvider::BuiltinLocal, "Ücretsiz Yerel AI (GPU)"),
+    ];
+
     let hover_bg = t.bg_surface_hover;
     let cta_hover = t.cta_bg_hover;
     let ai = &app.config.ai_sub;
     let provider = ai.provider;
 
-    let show_api_key = provider != AiSubtitleProvider::Ollama;
-    let show_base_url = matches!(
-        provider,
-        AiSubtitleProvider::Ollama
-            | AiSubtitleProvider::OpenAiCompatible
-            | AiSubtitleProvider::Auto
-    );
-    let show_ollama_chips = !app.ai_ollama_models.is_empty()
-        && matches!(provider, AiSubtitleProvider::Ollama | AiSubtitleProvider::Auto);
-
-    let env_var_hint = ai.detected_env_var_label();
-    let model_placeholder = if provider == AiSubtitleProvider::Auto {
-        "Otomatik (seçilen motorun varsayılan modeli)".to_string()
-    } else {
-        format!("Varsayılan: {}", provider.default_model())
+    let status_ready = match provider {
+        AiSubtitleProvider::Auto
+        | AiSubtitleProvider::FreeCloud
+        | AiSubtitleProvider::GoogleTranslate
+        | AiSubtitleProvider::Ollama => true,
+        AiSubtitleProvider::BuiltinLocal => app.local_ai_status.ready(),
+        AiSubtitleProvider::Gemini
+        | AiSubtitleProvider::Groq
+        | AiSubtitleProvider::OpenRouter
+        | AiSubtitleProvider::OpenAiCompatible => ai.has_explicit_or_env_key(),
     };
-    let api_key_placeholder = if env_var_hint.is_some() {
-        "Ortam değişkeninden algılandı (özel anahtar için yazın)"
+    let status_dot_color = if status_ready {
+        t.status_ok
     } else {
-        "API anahtarını yapıştırın (Ctrl+V)..."
+        t.status_warn
     };
-    let url_placeholder = provider.default_base_url().to_string();
-    let engine_badge = app.ai_subtitle_engine_badge();
+    let engine_summary = app.ai_active_engine_summary_tr();
 
-    let provider_chip_label = |p: AiSubtitleProvider| -> &'static str {
-        match p {
-            AiSubtitleProvider::Auto => "Otomatik",
-            AiSubtitleProvider::Ollama => "Ollama",
-            AiSubtitleProvider::Gemini => "Gemini",
-            AiSubtitleProvider::Groq => "Groq",
-            AiSubtitleProvider::OpenRouter => "OpenRouter",
-            AiSubtitleProvider::OpenAiCompatible => "OpenAI Uyumlu",
+    let mode_explainer = match provider {
+        AiSubtitleProvider::Auto => {
+            "Ek kurulum veya API anahtarı gerektirmez — Yerel AI kuruluysa ekran kartında, değilse indirmesiz Ücretsiz Bulut ile anında çevirir."
+        }
+        AiSubtitleProvider::FreeCloud => {
+            "0 MB indirme, API anahtarsız anında nöral Türkçe altyazı çevirisi (Reverso Nöral)."
+        }
+        AiSubtitleProvider::GoogleTranslate => {
+            "0 MB indirme, API anahtarsız ultra hızlı klasik toplu altyazı çevirisi."
+        }
+        AiSubtitleProvider::BuiltinLocal => {
+            "Tamamen çevrimdışı ve sınırsız; Vulkan GPU veya CPU üzerinde çalışır."
+        }
+        _ => {
+            "Özel sağlayıcı etkin; aşağıdan model, sunucu adresi veya API anahtarınızı yönetebilirsiniz."
         }
     };
+
+    let show_local_ai_row = matches!(
+        provider,
+        AiSubtitleProvider::BuiltinLocal | AiSubtitleProvider::Auto
+    );
+    let selected_preset = app.config.ai_sub_local_preset;
+    let selected_preset_ready = app
+        .local_ai_status
+        .installed_presets
+        .contains(&selected_preset)
+        && app.local_ai_status.runtime_installed;
+    let installing = app.local_ai_installing;
 
     div()
         .id("settings-ai-sub-card")
@@ -2663,7 +2684,7 @@ fn render_ai_subtitle_settings_card(
         .flex()
         .flex_col()
         .gap(t.s(14.0))
-        // Card header + active engine badge
+        // Card header + semantic status dot & active engine summary
         .child(
             div()
                 .flex()
@@ -2682,13 +2703,13 @@ fn render_ai_subtitle_settings_card(
                                 .text_size(t.s(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text_primary)
-                                .child("AI Altyazı Çevirisi"),
+                                .child("Ücretsiz AI Çeviri"),
                         )
                         .child(
                             div()
                                 .text_size(t.s(11.5))
                                 .text_color(t.text_muted)
-                                .child("İngilizce altyazıları sahne bağlamını koruyarak doğal sinema Türkçesine çevirir"),
+                                .child("AI Altyazı Çevirisi — API anahtarı veya ücretli abonelik gerekmeden doğal sinema Türkçesi"),
                         ),
                 )
                 .child(
@@ -2699,305 +2720,340 @@ fn render_ai_subtitle_settings_card(
                         .bg(t.bg_surface)
                         .border_1()
                         .border_color(t.border_subtle)
-                        .text_size(t.s(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_secondary)
-                        .child(format!("Etkin: {engine_badge}")),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(7.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(status_dot_color),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child(engine_summary),
+                        ),
                 ),
         )
-        // Row 1: Sağlayıcı segmented selector
+        // 3-Option Free Mode Selector + calm 1-line mode explainer
         .child(
             div()
                 .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(t.s(12.0))
+                .flex_col()
+                .gap(t.s(8.0))
                 .child(
                     div()
-                        .text_size(t.s(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child("Sağlayıcı"),
-                )
-                .child(
-                    div()
-                        .p(px(3.0))
-                        .rounded(px(10.0))
-                        .bg(t.bg_base)
-                        .border_1()
-                        .border_color(t.border_hairline)
                         .flex()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(3.0))
-                        .children(AiSubtitleProvider::ALL.iter().map(|&prov| {
-                            let active = provider == prov;
-                            div()
-                                .id(SharedString::from(format!("settings-ai-prov-{prov:?}")))
-                                .h(t.s(30.0))
-                                .px(t.s(11.0))
-                                .rounded(px(7.0))
-                                .bg(if active {
-                                    t.cta_bg
-                                } else {
-                                    gpui::rgba(0x00000000)
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(t.s(11.5))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if active {
-                                    t.cta_text
-                                } else {
-                                    t.text_secondary
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| if active { s } else { s.bg(hover_bg) })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_config(
-                                        |c| {
-                                            let prev_default = c.ai_sub.provider.default_model();
-                                            c.ai_sub.provider = prov;
-                                            if !prev_default.is_empty()
-                                                && c.ai_sub.model.trim() == prev_default
-                                            {
-                                                c.ai_sub.model.clear();
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                    this.ai_sub_needs_setup = false;
-                                    this.ai_test_status = None;
-                                    cx.notify();
-                                }))
-                                .child(provider_chip_label(prov))
-                        })),
-                ),
-        )
-        // Row 2: Model + API Anahtarı inputs
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(t.s(12.0))
-                // Model input column
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(t.s(260.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
+                        .justify_between()
+                        .gap(t.s(12.0))
                         .child(
                             div()
-                                .text_size(t.s(11.5))
+                                .text_size(t.s(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_secondary)
-                                .child("Model"),
+                                .text_color(t.text_primary)
+                                .child("Ücretsiz Mod"),
                         )
                         .child(
-                            render_pro_text_input(
-                                ProTextInputSpec::new(
-                                    "settings-ai-model-input",
-                                    ActiveInput::AiModel,
-                                    &ai.model,
-                                    &model_placeholder,
-                                    app,
-                                    t,
-                                )
-                                .height(t.s(36.0))
-                                .radius(t.button_radius())
-                                .font_size(t.s(12.0))
-                                .px_pad(t.s(12.0))
+                            div()
+                                .p(px(3.0))
+                                .rounded(px(10.0))
                                 .bg(t.bg_base)
-                                .bg_focused(t.bg_base)
-                                .border(t.border_subtle)
-                                .show_clear_button(true),
-                                t,
-                                cx,
-                            )
-                            .w_full(),
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(FREE_PROVIDERS.iter().map(|&(prov, label)| {
+                                    let active = provider == prov;
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-ai-free-mode-{prov:?}"
+                                        )))
+                                        .h(t.s(30.0))
+                                        .px(t.s(12.0))
+                                        .rounded(px(7.0))
+                                        .bg(if active {
+                                            t.cta_bg
+                                        } else {
+                                            gpui::rgba(0x00000000)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(t.s(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            t.cta_text
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| if active { s } else { s.bg(hover_bg) })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_config(
+                                                |c| {
+                                                    let prev_default =
+                                                        c.ai_sub.provider.default_model();
+                                                    c.ai_sub.provider = prov;
+                                                    if !prev_default.is_empty()
+                                                        && c.ai_sub.model.trim() == prev_default
+                                                    {
+                                                        c.ai_sub.model.clear();
+                                                    }
+                                                },
+                                                cx,
+                                            );
+                                            this.ai_sub_needs_setup = false;
+                                            this.ai_test_status = None;
+                                            this.refresh_local_ai_status(cx);
+                                        }))
+                                        .child(label)
+                                })),
                         ),
                 )
-                // API Anahtarı masked input column (hidden for local Ollama)
-                .when(show_api_key, |row| {
-                    row.child(
-                        div()
-                            .flex_1()
-                            .min_w(t.s(260.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(t.s(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(t.s(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_secondary)
-                                            .child("API Anahtarı"),
-                                    )
-                                    .when_some(
-                                        env_var_hint.filter(|_| ai.api_key.is_empty()),
-                                        |el, env_name| {
-                                            el.child(
-                                                div()
-                                                    .text_size(t.s(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.status_ok)
-                                                    .child(format!(
-                                                        "Ortam değişkeninden algılandı ({env_name})"
-                                                    )),
-                                            )
-                                        },
-                                    ),
-                            )
-                            .child(
-                                render_pro_text_input(
-                                    ProTextInputSpec::new(
-                                        "settings-ai-apikey-input",
-                                        ActiveInput::AiApiKey,
-                                        &ai.api_key,
-                                        api_key_placeholder,
-                                        app,
-                                        t,
-                                    )
-                                    .height(t.s(36.0))
-                                    .radius(t.button_radius())
-                                    .font_size(t.s(12.0))
-                                    .px_pad(t.s(12.0))
-                                    .bg(t.bg_base)
-                                    .bg_focused(t.bg_base)
-                                    .border(t.border_subtle)
-                                    .masked(true)
-                                    .show_clear_button(true),
-                                    t,
-                                    cx,
-                                )
-                                .w_full(),
-                            ),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_size(t.s(11.5))
+                        .text_color(t.text_muted)
+                        .child(mode_explainer),
+                ),
         )
-        // Quick-pick installed Ollama models when scanned
-        .when(show_ollama_chips, |el| {
-            el.child(
+        // Clean Built-In Local AI Row (when BuiltinLocal or Auto is selected)
+        .when(show_local_ai_row, |card| {
+            card.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(t.s(6.0))
-                    .child(
-                        div()
-                            .text_size(t.s(11.0))
-                            .text_color(t.text_muted)
-                            .child("Yerel modeller:"),
-                    )
-                    .children(app.ai_ollama_models.iter().take(10).enumerate().map(
-                        |(idx, model_name)| {
-                            let selected = ai.model.trim() == model_name;
-                            let pick = model_name.clone();
-                            div()
-                                .id(SharedString::from(format!("settings-ollama-model-{idx}")))
-                                .px(t.s(10.0))
-                                .py(px(4.0))
-                                .rounded(t.pill_radius())
-                                .bg(if selected { t.cta_bg } else { t.bg_surface })
-                                .border_1()
-                                .border_color(if selected {
-                                    t.cta_bg
-                                } else {
-                                    t.border_subtle
-                                })
-                                .text_size(t.s(11.0))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if selected {
-                                    t.cta_text
-                                } else {
-                                    t.text_primary
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| if selected { s } else { s.bg(hover_bg) })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let chosen = pick.clone();
-                                    this.update_config(|c| c.ai_sub.model = chosen, cx);
-                                    this.ai_sub_needs_setup = false;
-                                    this.ai_test_status = None;
-                                    cx.notify();
-                                }))
-                                .child(model_name.clone())
-                        },
-                    )),
-            )
-        })
-        // Row 3: Sunucu URL + Ollama Modellerini Tara (shown for Ollama / OpenAI Compatible / Auto)
-        .when(show_base_url, |el| {
-            el.child(
-                div()
+                    .id("settings-local-ai-row")
+                    .pt(t.s(12.0))
+                    .border_t_1()
+                    .border_color(t.border_hairline)
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(t.s(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_secondary)
-                            .child("Sunucu URL"),
-                    )
+                    .gap(t.s(8.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap(t.s(8.0))
-                            .child(
-                                render_pro_text_input(
-                                    ProTextInputSpec::new(
-                                        "settings-ai-baseurl-input",
-                                        ActiveInput::AiBaseUrl,
-                                        &ai.base_url,
-                                        &url_placeholder,
-                                        app,
-                                        t,
-                                    )
-                                    .height(t.s(36.0))
-                                    .radius(t.button_radius())
-                                    .font_size(t.s(12.0))
-                                    .px_pad(t.s(12.0))
-                                    .bg(t.bg_base)
-                                    .bg_focused(t.bg_base)
-                                    .border(t.border_subtle)
-                                    .show_clear_button(true),
-                                    t,
-                                    cx,
-                                )
-                                .flex_1()
-                                .min_w(t.s(260.0)),
-                            )
+                            .justify_between()
+                            .gap(t.s(12.0))
+                            // Left: Preset selector chips with quiet green dot on installed models
                             .child(
                                 div()
-                                    .id("settings-ai-scan-ollama")
-                                    .h(t.s(36.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(t.s(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .child("Dahili Yerel AI Modeli (GPU / CPU)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(t.s(6.0))
+                                            .children(LocalAiModelPreset::ALL.iter().map(
+                                                |&preset| {
+                                                    let active = selected_preset == preset;
+                                                    let installed = app
+                                                        .local_ai_status
+                                                        .installed_presets
+                                                        .contains(&preset);
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "settings-local-ai-preset-{}",
+                                                            preset.id()
+                                                        )))
+                                                        .h(t.s(30.0))
+                                                        .px(t.s(11.0))
+                                                        .rounded(t.pill_radius())
+                                                        .bg(if active {
+                                                            t.cta_bg
+                                                        } else {
+                                                            t.bg_surface
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            t.cta_bg
+                                                        } else {
+                                                            t.border_subtle
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(t.s(6.0))
+                                                        .text_size(t.s(11.0))
+                                                        .font_weight(if active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if active {
+                                                            t.cta_text
+                                                        } else {
+                                                            t.text_secondary
+                                                        })
+                                                        .cursor_pointer()
+                                                        .hover(move |s| {
+                                                            if active { s } else { s.bg(hover_bg) }
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this.local_ai_installing {
+                                                                    this.set_local_ai_preset(
+                                                                        preset, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                        .when(installed, |chip| {
+                                                            chip.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(t.status_ok),
+                                                            )
+                                                        })
+                                                        .child(preset.short_label_tr())
+                                                },
+                                            )),
+                                    ),
+                            )
+                            // Right: Install progress OR ready badge OR 1-click install CTA
+                            .child(if installing {
+                                let (stage_lbl, pct, speed_mbps) =
+                                    if let Some(ref p) = app.local_ai_install_progress {
+                                        (p.stage.clone(), p.pct, p.speed_mbps)
+                                    } else {
+                                        ("Kurulum hazırlanıyor...".to_string(), 0.0, 0.0)
+                                    };
+                                let fill_ratio = (pct / 100.0).clamp(0.03, 1.0);
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(t.s(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(t.s(10.5))
+                                                            .text_color(t.text_muted)
+                                                            .child(stage_lbl),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(t.s(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t.text_primary)
+                                                            .child(format!(
+                                                                "{pct:.0}% · {speed_mbps:.1} MB/s"
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(t.s(200.0))
+                                                    .h(px(4.0))
+                                                    .rounded_full()
+                                                    .bg(t.bg_base)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(gpui::relative(fill_ratio))
+                                                            .rounded_full()
+                                                            .bg(t.accent),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-local-ai-cancel-btn")
+                                            .h(t.s(30.0))
+                                            .px(t.s(12.0))
+                                            .rounded(t.pill_radius())
+                                            .bg(t.bg_surface)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_local_ai_install(cx);
+                                            }))
+                                            .child("İptal"),
+                                    )
+                                    .into_any_element()
+                            } else if selected_preset_ready {
+                                div()
+                                    .px(t.s(11.0))
+                                    .py(t.s(6.0))
+                                    .rounded(t.pill_radius())
+                                    .bg(t.bg_surface)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s(7.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(t.status_ok),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.status_ok)
+                                            .child("Kurulu ve hazır (GPU/CPU)"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("settings-local-ai-install-btn")
+                                    .h(t.s(32.0))
                                     .px(t.s(14.0))
                                     .rounded(t.pill_radius())
                                     .bg(t.bg_surface)
@@ -3006,24 +3062,35 @@ fn render_ai_subtitle_settings_card(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(t.s(12.0))
+                                    .text_size(t.s(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text_primary)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.detect_ollama_models_action(cx);
+                                        this.start_local_ai_install(cx);
                                     }))
-                                    .child(if app.ai_ollama_scanning {
-                                        "Taranıyor..."
-                                    } else {
-                                        "Ollama Modellerini Tara"
-                                    }),
-                            ),
+                                    .child("Yerel AI'ı Kur (Tek Tık)")
+                                    .into_any_element()
+                            }),
+                    )
+                    .when_some(
+                        app.local_ai_install_error
+                            .as_ref()
+                            .filter(|_| !installing),
+                        |row, err_msg| {
+                            row.child(
+                                div()
+                                    .text_size(t.s(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.status_err)
+                                    .child(err_msg.clone()),
+                            )
+                        },
                     ),
             )
         })
-        // Row 4: Çeviri Tonu segmented pills
+        // Çeviri Tonu segmented pills
         .child(
             div()
                 .pt(t.s(10.0))
@@ -3068,7 +3135,10 @@ fn render_ai_subtitle_settings_card(
                         .children(AiSubtitleTone::ALL.iter().map(|&tone| {
                             let active = ai.tone == tone;
                             div()
-                                .id(SharedString::from(format!("settings-ai-tone-{}", tone.id_str())))
+                                .id(SharedString::from(format!(
+                                    "settings-ai-tone-{}",
+                                    tone.id_str()
+                                )))
                                 .h(t.s(30.0))
                                 .px(t.s(12.0))
                                 .rounded(px(7.0))
@@ -3100,62 +3170,517 @@ fn render_ai_subtitle_settings_card(
                         })),
                 ),
         )
-        // Row 5: Test connection CTA + inline status + 1-line helper hint
+        // Test connection primary white CTA + inline status
         .child(
             div()
                 .pt(t.s(10.0))
                 .border_t_1()
                 .border_color(t.border_hairline)
                 .flex()
-                .flex_col()
-                .gap(t.s(8.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(t.s(12.0))
+                .child(
+                    div()
+                        .id("settings-ai-test-btn")
+                        .px(t.s(16.0))
+                        .py(t.s(8.0))
+                        .rounded(t.pill_radius())
+                        .bg(t.cta_bg)
+                        .text_color(t.cta_text)
+                        .text_size(t.s(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(cta_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.test_ai_subtitle_connection(cx);
+                        }))
+                        .child(if app.ai_test_busy {
+                            "Test Ediliyor..."
+                        } else {
+                            "AI Bağlantısını Test Et"
+                        }),
+                )
+                .when_some(app.ai_test_status.as_ref(), |row, (ok, msg)| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(t.s(220.0))
+                            .text_size(t.s(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if *ok { t.status_ok } else { t.status_err })
+                            .child(msg.clone()),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_ai_advanced_optional_card(
+    app: &AetherApp,
+    t: &ThemeTokens,
+    cx: &mut Context<AetherApp>,
+) -> AnyElement {
+    const CUSTOM_PROVIDERS: &[(AiSubtitleProvider, &str)] = &[
+        (AiSubtitleProvider::Ollama, "Ollama"),
+        (AiSubtitleProvider::Gemini, "Gemini"),
+        (AiSubtitleProvider::Groq, "Groq"),
+        (AiSubtitleProvider::OpenRouter, "OpenRouter"),
+        (AiSubtitleProvider::OpenAiCompatible, "OpenAI Uyumlu"),
+    ];
+
+    let hover_bg = t.bg_surface_hover;
+    let ai = &app.config.ai_sub;
+    let provider = ai.provider;
+    let expanded = app.ai_advanced_expanded;
+
+    let show_api_key = provider != AiSubtitleProvider::Ollama;
+    let show_ollama_chips = !app.ai_ollama_models.is_empty();
+    let env_var_hint = ai.detected_env_var_label();
+    let model_placeholder = if matches!(
+        provider,
+        AiSubtitleProvider::Auto
+            | AiSubtitleProvider::FreeCloud
+            | AiSubtitleProvider::GoogleTranslate
+            | AiSubtitleProvider::BuiltinLocal
+    ) {
+        "İsteğe bağlı özel model adı (ör: gemini-2.5-flash)".to_string()
+    } else {
+        format!("Varsayılan: {}", provider.default_model())
+    };
+    let api_key_placeholder = if env_var_hint.is_some() {
+        "Ortam değişkeninden algılandı (özel anahtar için yazın)"
+    } else {
+        "İsteğe bağlı API anahtarı (Ctrl+V)..."
+    };
+    let url_placeholder = if matches!(
+        provider,
+        AiSubtitleProvider::Ollama | AiSubtitleProvider::OpenAiCompatible
+    ) {
+        provider.default_base_url().to_string()
+    } else {
+        AiSubtitleProvider::Ollama.default_base_url().to_string()
+    };
+
+    div()
+        .id("settings-ai-advanced-card")
+        .rounded(t.panel_radius())
+        .bg(t.bg_elevated)
+        .border_1()
+        .border_color(t.border_hairline)
+        .flex()
+        .flex_col()
+        // Clickable hairline header row (collapsed by default when no API key is configured)
+        .child(
+            div()
+                .id("settings-ai-advanced-toggle")
+                .px(t.s(18.0))
+                .py(t.s(14.0))
+                .rounded(t.panel_radius())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s(12.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_ai_advanced_panel(cx);
+                }))
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(t.s(12.0))
+                        .flex_col()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .id("settings-ai-test-btn")
-                                .px(t.s(16.0))
-                                .py(t.s(8.0))
-                                .rounded(t.pill_radius())
-                                .bg(t.cta_bg)
-                                .text_color(t.cta_text)
-                                .text_size(t.s(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(cta_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.test_ai_subtitle_connection(cx);
-                                }))
-                                .child(if app.ai_test_busy {
-                                    "Test Ediliyor..."
-                                } else {
-                                    "AI Bağlantısını Test Et"
-                                }),
+                                .text_size(t.s(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child("Özel Model & API Anahtarı (İsteğe Bağlı)"),
                         )
-                        .when_some(app.ai_test_status.as_ref(), |row, (ok, msg)| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w(t.s(220.0))
-                                    .text_size(t.s(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if *ok { t.status_ok } else { t.status_err })
-                                    .child(msg.clone()),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .text_size(t.s(11.0))
+                                .text_color(t.text_muted)
+                                .child("İsterseniz harici Ollama, Gemini, Groq, OpenRouter veya OpenAI uyumlu kendi anahtarınızı bağlayın"),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(t.s(11.0))
-                        .text_color(t.text_muted)
-                        .child("Ücretsiz yerel AI (Ollama) veya Gemini / Groq / OpenRouter anahtarı ile bağlam korumalı sinema çevirisi."),
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(8.0))
+                        .child(
+                            div()
+                                .px(t.s(8.0))
+                                .py(px(3.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.bg_surface)
+                                .text_size(t.s(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_muted)
+                                .child("İsteğe Bağlı"),
+                        )
+                        .child(
+                            div()
+                                .px(t.s(10.0))
+                                .py(px(4.0))
+                                .rounded(t.pill_radius())
+                                .bg(t.bg_base)
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .text_size(t.s(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child(if expanded { "Gizle" } else { "Aç" }),
+                        ),
                 ),
         )
+        // Expanded custom provider configuration
+        .when(expanded, |card| {
+            card.child(
+                div()
+                    .px(t.s(18.0))
+                    .pt(t.s(14.0))
+                    .pb(t.s(18.0))
+                    .border_t_1()
+                    .border_color(t.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(t.s(14.0))
+                    // Custom provider chips
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(t.s(12.0))
+                            .child(
+                                div()
+                                    .text_size(t.s(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .child("Özel Sağlayıcı"),
+                            )
+                            .child(
+                                div()
+                                    .p(px(3.0))
+                                    .rounded(px(10.0))
+                                    .bg(t.bg_base)
+                                    .border_1()
+                                    .border_color(t.border_hairline)
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .children(CUSTOM_PROVIDERS.iter().map(|&(prov, label)| {
+                                        let active = provider == prov;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-ai-prov-{prov:?}"
+                                            )))
+                                            .h(t.s(30.0))
+                                            .px(t.s(11.0))
+                                            .rounded(px(7.0))
+                                            .bg(if active {
+                                                t.cta_bg
+                                            } else {
+                                                gpui::rgba(0x00000000)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(t.s(11.5))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                t.cta_text
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if active { s } else { s.bg(hover_bg) }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_config(
+                                                    |c| {
+                                                        let prev_default =
+                                                            c.ai_sub.provider.default_model();
+                                                        c.ai_sub.provider = prov;
+                                                        if !prev_default.is_empty()
+                                                            && c.ai_sub.model.trim()
+                                                                == prev_default
+                                                        {
+                                                            c.ai_sub.model.clear();
+                                                        }
+                                                    },
+                                                    cx,
+                                                );
+                                                this.ai_sub_needs_setup = false;
+                                                this.ai_test_status = None;
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    })),
+                            ),
+                    )
+                    // Model + Masked API Key inputs
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(t.s(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(t.s(260.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.s(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_secondary)
+                                            .child("Model"),
+                                    )
+                                    .child(
+                                        render_pro_text_input(
+                                            ProTextInputSpec::new(
+                                                "settings-ai-model-input",
+                                                ActiveInput::AiModel,
+                                                &ai.model,
+                                                &model_placeholder,
+                                                app,
+                                                t,
+                                            )
+                                            .height(t.s(36.0))
+                                            .radius(t.button_radius())
+                                            .font_size(t.s(12.0))
+                                            .px_pad(t.s(12.0))
+                                            .bg(t.bg_base)
+                                            .bg_focused(t.bg_base)
+                                            .border(t.border_subtle)
+                                            .show_clear_button(true),
+                                            t,
+                                            cx,
+                                        )
+                                        .w_full(),
+                                    ),
+                            )
+                            .when(show_api_key, |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(t.s(260.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(t.s(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.s(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(t.text_secondary)
+                                                        .child("API Anahtarı"),
+                                                )
+                                                .when_some(
+                                                    env_var_hint.filter(|_| ai.api_key.is_empty()),
+                                                    |el, env_name| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(t.s(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.status_ok)
+                                                                .child(format!(
+                                                                    "Ortam değişkeninden algılandı ({env_name})"
+                                                                )),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            render_pro_text_input(
+                                                ProTextInputSpec::new(
+                                                    "settings-ai-apikey-input",
+                                                    ActiveInput::AiApiKey,
+                                                    &ai.api_key,
+                                                    api_key_placeholder,
+                                                    app,
+                                                    t,
+                                                )
+                                                .height(t.s(36.0))
+                                                .radius(t.button_radius())
+                                                .font_size(t.s(12.0))
+                                                .px_pad(t.s(12.0))
+                                                .bg(t.bg_base)
+                                                .bg_focused(t.bg_base)
+                                                .border(t.border_subtle)
+                                                .masked(true)
+                                                .show_clear_button(true),
+                                                t,
+                                                cx,
+                                            )
+                                            .w_full(),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Quick-pick installed Ollama models when scanned
+                    .when(show_ollama_chips, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(t.s(6.0))
+                                .child(
+                                    div()
+                                        .text_size(t.s(11.0))
+                                        .text_color(t.text_muted)
+                                        .child("Yerel modeller:"),
+                                )
+                                .children(app.ai_ollama_models.iter().take(10).enumerate().map(
+                                    |(idx, model_name)| {
+                                        let selected = ai.model.trim() == model_name;
+                                        let pick = model_name.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-ollama-model-{idx}"
+                                            )))
+                                            .px(t.s(10.0))
+                                            .py(px(4.0))
+                                            .rounded(t.pill_radius())
+                                            .bg(if selected { t.cta_bg } else { t.bg_surface })
+                                            .border_1()
+                                            .border_color(if selected {
+                                                t.cta_bg
+                                            } else {
+                                                t.border_subtle
+                                            })
+                                            .text_size(t.s(11.0))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                t.cta_text
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if selected { s } else { s.bg(hover_bg) }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let chosen = pick.clone();
+                                                this.update_config(
+                                                    |c| c.ai_sub.model = chosen,
+                                                    cx,
+                                                );
+                                                this.ai_sub_needs_setup = false;
+                                                this.ai_test_status = None;
+                                                cx.notify();
+                                            }))
+                                            .child(model_name.clone())
+                                    },
+                                )),
+                        )
+                    })
+                    // Sunucu URL + Ollama Modellerini Tara
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(t.s(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child("Sunucu URL"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(t.s(8.0))
+                                    .child(
+                                        render_pro_text_input(
+                                            ProTextInputSpec::new(
+                                                "settings-ai-baseurl-input",
+                                                ActiveInput::AiBaseUrl,
+                                                &ai.base_url,
+                                                &url_placeholder,
+                                                app,
+                                                t,
+                                            )
+                                            .height(t.s(36.0))
+                                            .radius(t.button_radius())
+                                            .font_size(t.s(12.0))
+                                            .px_pad(t.s(12.0))
+                                            .bg(t.bg_base)
+                                            .bg_focused(t.bg_base)
+                                            .border(t.border_subtle)
+                                            .show_clear_button(true),
+                                            t,
+                                            cx,
+                                        )
+                                        .flex_1()
+                                        .min_w(t.s(260.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-ai-scan-ollama")
+                                            .h(t.s(36.0))
+                                            .px(t.s(14.0))
+                                            .rounded(t.pill_radius())
+                                            .bg(t.bg_surface)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(t.s(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.detect_ollama_models_action(cx);
+                                            }))
+                                            .child(if app.ai_ollama_scanning {
+                                                "Taranıyor..."
+                                            } else {
+                                                "Ollama Modellerini Tara"
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+        })
         .into_any_element()
 }
 

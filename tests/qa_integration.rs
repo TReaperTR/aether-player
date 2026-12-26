@@ -44,6 +44,8 @@ mod core {
     pub mod config;
     #[path = "../../src/core/library.rs"]
     pub mod library;
+    #[path = "../../src/core/local_ai.rs"]
+    pub mod local_ai;
     #[path = "../../src/core/stream_ranker.rs"]
     pub mod stream_ranker;
     #[path = "../../src/core/subtitles.rs"]
@@ -4381,11 +4383,21 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    // 1. Strict ZERO Google Translate static audit across subtitle backend & player subtitle UI
+    // 1. User-choice contract: GoogleTranslate is opt-in (default is Auto), zero API key required,
+    //    and legacy hardcoded translation endpoints never leak into subtitles.rs / player UI files.
     let root = manifest_dir();
+    assert_eq!(AiSubtitleProvider::default(), AiSubtitleProvider::Auto);
+    for free_p in [
+        AiSubtitleProvider::Auto,
+        AiSubtitleProvider::FreeCloud,
+        AiSubtitleProvider::GoogleTranslate,
+        AiSubtitleProvider::BuiltinLocal,
+    ] {
+        assert!(!free_p.needs_api_key(), "{free_p:?} must not require an API key");
+        assert!(AiSubtitleProvider::ALL.contains(&free_p));
+    }
     for rel in [
         "src/core/subtitles.rs",
-        "src/core/ai_subtitles.rs",
         "src/ui/cinema_player.rs",
         "src/ui/player_panel.rs",
     ] {
@@ -4395,9 +4407,8 @@ fn ai_subtitle_zero_google_translate_audit_and_mock_llm_pipeline() {
         let lower = code_only.to_ascii_lowercase();
         assert!(
             !lower.contains("translate.googleapis.com")
-                && !lower.contains("google translate")
                 && !lower.contains("translate_api_base"),
-            "{rel} MUST contain ZERO Google Translate URLs or references!"
+            "{rel} must NOT hardcode Google Translate GTX URLs!"
         );
     }
 
@@ -5062,9 +5073,26 @@ fn flagship_settings_tabs_palette_binge_player_and_static_hygiene_audit() {
         }
     }
 
+    // Free provider choice contract: 4 zero-key options with Auto default & optional Model/API Key
+    assert_eq!(
+        core::config::AiSubtitleProvider::default(),
+        core::config::AiSubtitleProvider::Auto
+    );
+    for free_p in [
+        core::config::AiSubtitleProvider::Auto,
+        core::config::AiSubtitleProvider::FreeCloud,
+        core::config::AiSubtitleProvider::GoogleTranslate,
+        core::config::AiSubtitleProvider::BuiltinLocal,
+    ] {
+        assert!(!free_p.needs_api_key());
+        assert!(core::config::AiSubtitleProvider::ALL.contains(&free_p));
+    }
+    assert!(
+        settings_src.contains("İsteğe Bağlı"),
+        "src/ui/addons_settings.rs must keep Model & API Key optional ('İsteğe Bağlı')"
+    );
     for rel in [
         "src/core/subtitles.rs",
-        "src/core/ai_subtitles.rs",
         "src/ui/cinema_player.rs",
         "src/ui/player_panel.rs",
         "src/ui/addons_settings.rs",
@@ -5072,8 +5100,8 @@ fn flagship_settings_tabs_palette_binge_player_and_static_hygiene_audit() {
         let raw = fs::read_to_string(root.join(rel)).unwrap();
         let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw).to_ascii_lowercase();
         assert!(
-            !prod.contains("translate.googleapis.com") && !prod.contains("google translate"),
-            "{rel} MUST contain ZERO Google Translate references!"
+            !prod.contains("translate.googleapis.com"),
+            "{rel} must not hardcode translate.googleapis.com directly!"
         );
     }
 }
@@ -5234,9 +5262,8 @@ fn cinema_player_anti_ai_slop_redesign_invariants() {
             .unwrap_or(&raw)
             .to_ascii_lowercase();
         assert!(
-            !prod_lower.contains("translate.googleapis.com")
-                && !prod_lower.contains("google translate"),
-            "{rel} must contain ZERO Google Translate references"
+            !prod_lower.contains("translate.googleapis.com"),
+            "{rel} must not hardcode translate.googleapis.com directly"
         );
         for (idx, line) in raw.lines().enumerate() {
             for ch in line.chars() {
@@ -5949,9 +5976,21 @@ fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
         }
     }
 
+    // User-choice contract: Auto default, 4 free zero-key choices, optional Model/API Key
+    assert_eq!(
+        core::config::AiSubtitleProvider::default(),
+        core::config::AiSubtitleProvider::Auto
+    );
+    for free_p in [
+        core::config::AiSubtitleProvider::Auto,
+        core::config::AiSubtitleProvider::FreeCloud,
+        core::config::AiSubtitleProvider::GoogleTranslate,
+        core::config::AiSubtitleProvider::BuiltinLocal,
+    ] {
+        assert!(!free_p.needs_api_key());
+    }
     for rel in [
         "src/core/subtitles.rs",
-        "src/core/ai_subtitles.rs",
         "src/ui/cinema_player.rs",
         "src/ui/player_panel.rs",
         "src/ui/addons_settings.rs",
@@ -5963,9 +6002,8 @@ fn v020_ui_surfaces_and_zero_pii_hygiene_audit() {
             .unwrap_or(&raw)
             .to_ascii_lowercase();
         assert!(
-            !prod_lower.contains("translate.googleapis.com")
-                && !prod_lower.contains("google translate"),
-            "{rel} must contain ZERO Google Translate references"
+            !prod_lower.contains("translate.googleapis.com"),
+            "{rel} must not hardcode translate.googleapis.com directly"
         );
     }
 
@@ -6483,4 +6521,221 @@ fn v030_readme_human_first_zero_pii_and_warm_idle_mpv_guard() {
         shell_rs.contains("app.has_active_playback_session()"),
         "src/ui/shell.rs must gate Oynatıcıya Dön status via has_active_playback_session()"
     );
+}
+
+#[test]
+fn v030_zero_cmd_free_ai_and_optional_apikey_invariants() {
+    use core::ai_subtitles::{
+        resolve_active_backend_with_preset, FREE_CLOUD_MODEL_ID, FREE_CLOUD_REVERSO_URL,
+        GOOGLE_TRANSLATE_GTX_URL, GOOGLE_TRANSLATE_MODEL_ID,
+    };
+    use core::config::{AiSubtitleConfig, AiSubtitleProvider, AppConfig, LocalAiModelPreset};
+    use core::local_ai::{inspect_local_ai_status_in, MIN_VALID_GGUF_BYTES};
+
+    let root = manifest_dir();
+
+    // 1. src/app.rs MUST NEVER spawn cmd.exe (uses native Win32 ShellExecuteW with URL safety guard)
+    let app_raw = fs::read_to_string(root.join("src/app.rs")).expect("read src/app.rs");
+    let app_prod = app_raw.split("#[cfg(test)]").next().unwrap_or(&app_raw);
+    assert!(
+        !app_prod.contains("Command::new(\"cmd\")")
+            && !app_prod.contains("Command::new(\"cmd.exe\")"),
+        "src/app.rs must contain ZERO Command::new(\"cmd\") calls"
+    );
+    for required in [
+        "ShellExecuteW",
+        "is_safe_browser_url",
+        "stop_builtin_local_ai()",
+        "pub local_ai_status: LocalAiInstallStatus",
+        "pub ai_advanced_expanded: bool",
+        "pub fn refresh_local_ai_status(&mut self",
+        "pub fn set_local_ai_preset(&mut self",
+        "pub fn start_local_ai_install(&mut self",
+        "pub fn cancel_local_ai_install(&mut self",
+        "pub fn toggle_ai_advanced_panel(&mut self",
+        "pub fn ai_active_engine_summary_tr(&self) -> String",
+        "Google Translate (İndirmesiz · Hazır)",
+        "test_ai_connection_with_preset",
+        "translate_cues_with_ai_progressive_with_preset",
+        "resolve_active_backend_with_preset",
+    ] {
+        assert!(
+            app_prod.contains(required),
+            "src/app.rs missing Local AI / ShellExecuteW invariant '{required}'"
+        );
+    }
+
+    // 2. All 4 free zero-key options exist (Auto, FreeCloud, GoogleTranslate, BuiltinLocal); default is Auto
+    assert_eq!(AiSubtitleProvider::default(), AiSubtitleProvider::Auto);
+    assert!(!AiSubtitleProvider::Auto.needs_api_key());
+    assert!(!AiSubtitleProvider::FreeCloud.needs_api_key());
+    assert!(AiSubtitleProvider::FreeCloud.env_var_names().is_empty());
+    assert!(!AiSubtitleProvider::GoogleTranslate.needs_api_key());
+    assert!(AiSubtitleProvider::GoogleTranslate.env_var_names().is_empty());
+    assert!(!AiSubtitleProvider::BuiltinLocal.needs_api_key());
+    assert!(AiSubtitleProvider::BuiltinLocal.env_var_names().is_empty());
+
+    let default_cfg = AppConfig::default();
+    assert_eq!(default_cfg.ai_sub.provider, AiSubtitleProvider::Auto);
+    assert!(default_cfg.ai_sub.api_key.is_empty());
+    assert_eq!(default_cfg.ai_sub_local_preset, LocalAiModelPreset::Gemma3_4B);
+
+    // Offline fresh-dir local AI status is cleanly not-ready
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let empty_root = std::env::temp_dir().join(format!("aether_qa_local_ai_empty_{uniq}"));
+    let empty_bin = empty_root.join("bin");
+    let empty_models = empty_root.join("models");
+    fs::create_dir_all(&empty_bin).expect("create temp empty bin");
+    fs::create_dir_all(&empty_models).expect("create temp empty models");
+    let fresh_status = inspect_local_ai_status_in(
+        &empty_bin,
+        &empty_models,
+        LocalAiModelPreset::Gemma3_4B,
+        MIN_VALID_GGUF_BYTES,
+        false,
+    );
+    let _ = fs::remove_dir_all(&empty_root);
+    assert!(!fresh_status.ready());
+    assert!(fresh_status.installed_presets.is_empty());
+
+    // Offline async verification: FreeCloud, GoogleTranslate & Auto all resolve cleanly without any API key
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+
+        let free_cfg = AiSubtitleConfig {
+            provider: AiSubtitleProvider::FreeCloud,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            ..Default::default()
+        };
+        let free_backend =
+            resolve_active_backend_with_preset(&free_cfg, LocalAiModelPreset::Gemma3_4B, &http)
+                .await
+                .expect("FreeCloud must resolve offline without any API key");
+        assert_eq!(free_backend.provider, AiSubtitleProvider::FreeCloud);
+        assert!(free_backend.api_key.is_none());
+        assert_eq!(free_backend.model, FREE_CLOUD_MODEL_ID);
+        assert_eq!(free_backend.base_url, FREE_CLOUD_REVERSO_URL);
+
+        let google_cfg = AiSubtitleConfig {
+            provider: AiSubtitleProvider::GoogleTranslate,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            ..Default::default()
+        };
+        let google_backend =
+            resolve_active_backend_with_preset(&google_cfg, LocalAiModelPreset::Gemma3_4B, &http)
+                .await
+                .expect("GoogleTranslate must resolve offline without any API key");
+        assert_eq!(google_backend.provider, AiSubtitleProvider::GoogleTranslate);
+        assert!(google_backend.api_key.is_none());
+        assert_eq!(google_backend.model, GOOGLE_TRANSLATE_MODEL_ID);
+        assert_eq!(google_backend.base_url, GOOGLE_TRANSLATE_GTX_URL);
+
+        // Zero-config Auto must NEVER fail with NotConfigured out of the box
+        let auto_cfg = AiSubtitleConfig {
+            provider: AiSubtitleProvider::Auto,
+            api_key: String::new(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: String::new(),
+            ..Default::default()
+        };
+        let auto_backend =
+            resolve_active_backend_with_preset(&auto_cfg, LocalAiModelPreset::Gemma3_4B, &http)
+                .await
+                .expect("Zero-config Auto must resolve out of the box without NotConfigured");
+        if !auto_cfg.has_explicit_or_env_key()
+            && !core::local_ai::inspect_local_ai_status(LocalAiModelPreset::Gemma3_4B).ready()
+        {
+            assert!(
+                matches!(
+                    auto_backend.provider,
+                    AiSubtitleProvider::FreeCloud
+                        | AiSubtitleProvider::Ollama
+                        | AiSubtitleProvider::OpenAiCompatible
+                ),
+                "Zero-config Auto without API key or local runtime must fall back to FreeCloud (or local daemon), got {:?}",
+                auto_backend.provider
+            );
+        }
+    });
+
+    // 3. addons_settings.rs exposes all 4 free choices & keeps Model/API Key optional ("İsteğe Bağlı")
+    let settings_raw = fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+        .expect("read src/ui/addons_settings.rs");
+    let settings_prod = settings_raw
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&settings_raw);
+    for token in [
+        "Ücretsiz AI Çeviri",
+        "Otomatik (Ücretsiz)",
+        "Ücretsiz Bulut (Reverso)",
+        "Google Translate",
+        "Ücretsiz Yerel AI (GPU)",
+        "Özel Model & API Anahtarı (İsteğe Bağlı)",
+        "İsteğe Bağlı",
+        "Yerel AI'ı Kur (Tek Tık)",
+        "Kurulu ve hazır (GPU/CPU)",
+        "toggle_ai_advanced_panel",
+        "start_local_ai_install",
+        "cancel_local_ai_install",
+        "set_local_ai_preset",
+        "ai_active_engine_summary_tr",
+    ] {
+        assert!(
+            settings_prod.contains(token),
+            "src/ui/addons_settings.rs missing zero-config AI UI token '{token}'"
+        );
+    }
+
+    let player_raw = fs::read_to_string(root.join("src/ui/cinema_player.rs"))
+        .expect("read src/ui/cinema_player.rs");
+    let player_prod = player_raw
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&player_raw);
+    assert!(
+        player_prod.contains("app.ai_active_engine_summary_tr()"),
+        "src/ui/cinema_player.rs must show app.ai_active_engine_summary_tr() in Altyazı Stüdyosu"
+    );
+    assert!(
+        !player_prod.contains("Otomatik (Ollama / AI Anahtarı)"),
+        "src/ui/cinema_player.rs must not display legacy 'Otomatik (Ollama / AI Anahtarı)' label"
+    );
+
+    // 4. Zero Unicode emojis across ALL UI, app, and subtitle/AI modules
+    let mut scan_files = vec![
+        root.join("src/app.rs"),
+        root.join("src/core/subtitles.rs"),
+        root.join("src/core/ai_subtitles.rs"),
+        root.join("src/core/local_ai.rs"),
+    ];
+    collect_rs_files(&root.join("src").join("ui"), &mut scan_files);
+    for file in scan_files {
+        let raw = fs::read_to_string(&file).expect("read source file");
+        for (idx, line) in raw.lines().enumerate() {
+            for ch in line.chars() {
+                assert!(
+                    !is_disallowed_emoji_char(ch),
+                    "{}:{} contains disallowed Unicode emoji U+{:04X}",
+                    file.display(),
+                    idx + 1,
+                    ch as u32
+                );
+            }
+        }
+    }
 }

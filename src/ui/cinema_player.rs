@@ -4322,7 +4322,10 @@ fn render_cinema_sub_tab_tracks(
             let src_tr = best_en.clone();
             let src_dual = best_en.clone();
             let source_lbl = best_en.display_label();
-            let engine_badge = app.ai_subtitle_engine_badge();
+            let engine_summary = app.ai_active_engine_summary_tr();
+            let engine_ready = !(app.config.ai_sub.provider
+                == crate::core::config::AiSubtitleProvider::BuiltinLocal
+                && !app.local_ai_status.ready());
 
             el.child(
                 div()
@@ -4342,26 +4345,38 @@ fn render_cinema_sub_tab_tracks(
                             .gap(px(3.0))
                             .child(
                                 div()
+                                    .text_size(t.s(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf5f5f7))
+                                    .child("Türkçe altyazı bulunamadı"),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(t.s(8.0))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(t.s(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf5f5f7))
-                                            .child("Türkçe altyazı bulunamadı"),
-                                    )
+                                    .gap(t.s(6.0))
                                     .child(
                                         div()
                                             .flex_shrink_0()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(if engine_ready {
+                                                t.status_ok
+                                            } else {
+                                                t.status_warn
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(t.s(11.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgba(0xf5f5f799))
-                                            .child(format!("Motor: {engine_badge}")),
+                                            .text_color(rgba(0xf5f5f7bf))
+                                            .child(format!("Motor: {engine_summary}")),
                                     ),
                             )
                             .child(
@@ -4421,7 +4436,7 @@ fn render_cinema_sub_tab_tracks(
             let (pct, done, total, model_lbl) = if let Some(ref p) = app.ai_sub_progress {
                 (p.percent, p.translated_cues, p.total_cues, p.model.clone())
             } else {
-                (0u8, 0usize, 0usize, app.ai_subtitle_engine_badge())
+                (0u8, 0usize, 0usize, app.ai_active_engine_summary_tr())
             };
             let headline = if total > 0 {
                 format!("AI Çeviri · %{pct} · {done}/{total} satır")
@@ -4520,7 +4535,7 @@ fn render_cinema_sub_tab_tracks(
         // 3. Flat Zero-Config Setup / Error Strip (ZERO nested box border)
         .when(show_error_bar, |el| {
             let err_text = app.ai_sub_error.clone().unwrap_or_else(|| {
-                "AI motoru yapılandırılmadı. Yerel Ollama başlatın veya Ayarlar'dan API anahtarı ekleyin."
+                "AI motoru yapılandırılmadı. Ayarlar'dan Ücretsiz Bulut'u seçin veya Ücretsiz Yerel AI'ı tek tıkla kurun."
                     .to_string()
             });
             let needs_setup = app.ai_sub_needs_setup;

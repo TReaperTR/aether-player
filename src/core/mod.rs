@@ -2,6 +2,7 @@ pub mod ai_subtitles;
 pub mod calendar;
 pub mod config;
 pub mod library;
+pub mod local_ai;
 pub mod stream_ranker;
 pub mod subtitles;
 pub mod taste;

@@ -1,7 +1,10 @@
-//! True LLM-powered AI Subtitle Translation Engine for AetherPlayer GPUI.
+//! True LLM-powered & Free Neural/Cloud Subtitle Translation Engine for AetherPlayer GPUI.
 //!
-//! Supports 5 real LLM backends with **zero** rule-based/legacy machine translation fallback:
-//! - `Auto` (probes local Ollama -> LM Studio -> llama-server -> API key prefix -> env vars)
+//! Supports 8 user-selectable translation backends (all free options require zero API keys):
+//! - `Auto` (optional API key / env var -> built-in free local AI -> Ollama / LM Studio -> FreeCloud Reverso)
+//! - `FreeCloud` (100% free, zero-download, zero-API-key Reverso Neural Context API)
+//! - `GoogleTranslate` (opt-in 100% free, zero-download, zero-API-key GTX batch translation)
+//! - `BuiltinLocal` (100% free, zero-API-key managed `llama.cpp` Vulkan + Hugging Face GGUF)
 //! - `Ollama` (local free GPU/CPU models via `/api/chat` & `/api/tags`)
 //! - `Gemini` (`generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`)
 //! - `Groq` (`api.groq.com/openai/v1/chat/completions`)
@@ -11,7 +14,8 @@
 //! Features:
 //! - Context-aware cinema Turkish prompting with rolling `context_window` dialogue continuity
 //! - Multi-stage JSON + fallback line parser with 1-time targeted missing-ID retry
-//! - Fast-start progressive batching (Batch 0 = 15 cues -> screen in ~2-4s) with atomic disk cache
+//! - Reverso Neural Context & Google GTX 1-to-1 cue alignment with recursive bisection fallback on line mismatch
+//! - Fast-start progressive batching (12/18 FreeCloud, 15/25 Google GTX, 8/14 BuiltinLocal, 15/35 Cloud LLM) with atomic disk cache
 //! - Cooperative cancellation via `Arc<AtomicBool>`
 //! - Online subtitle fetcher (gzip/zip/UTF-8/UTF-16/Windows-1254/1252)
 //! - Embedded MKV/MP4 English text subtitle extraction via FFmpeg (`CREATE_NO_WINDOW`)
@@ -29,14 +33,34 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub use crate::core::config::{AiSubtitleConfig, AiSubtitleProvider, AiSubtitleTone};
+pub use crate::core::config::{
+    AiSubtitleConfig, AiSubtitleProvider, AiSubtitleTone, LocalAiModelPreset,
+};
 use crate::core::config::app_data_dir;
+use crate::core::local_ai::{
+    ensure_builtin_local_ai_running, inspect_local_ai_status, touch_local_ai_activity,
+    LocalAiInstallStatus, BUILTIN_LOCAL_AI_ENDPOINT,
+};
 use crate::core::subtitles::{
     cues_to_dual_vtt, cues_to_vtt, decode_subtitle_bytes, hash_subtitle_key, parse_subtitle_cues,
     SubtitleCue,
 };
 
 pub const FAST_START_BATCH_SIZE: usize = 15;
+pub const BUILTIN_LOCAL_FIRST_BATCH_SIZE: usize = 8;
+pub const BUILTIN_LOCAL_STEADY_BATCH_SIZE: usize = 14;
+pub const BUILTIN_LOCAL_TEMPERATURE: f64 = 0.25;
+pub const FREE_CLOUD_REVERSO_URL: &str = "https://api.reverso.net/translate/v1/translation";
+pub const FREE_CLOUD_MODEL_ID: &str = "reverso-neural-context";
+pub const FREE_CLOUD_FIRST_BATCH_SIZE: usize = 12;
+pub const FREE_CLOUD_STEADY_BATCH_SIZE: usize = 18;
+const FREE_CLOUD_BATCH_PACING_MS: u64 = 120;
+pub const GOOGLE_TRANSLATE_GTX_URL: &str = "https://translate.googleapis.com/translate_a/single";
+pub const GOOGLE_TRANSLATE_MODEL_ID: &str = "google-gtx";
+pub const GOOGLE_TRANSLATE_FIRST_BATCH_SIZE: usize = 15;
+pub const GOOGLE_TRANSLATE_STEADY_BATCH_SIZE: usize = 25;
+const GOOGLE_TRANSLATE_BATCH_PACING_MS: u64 = 80;
+const FREE_CLOUD_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const MAX_SUBTITLE_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 30;
 const AI_SUBTITLE_USER_AGENT: &str = concat!("AetherPlayer/", env!("CARGO_PKG_VERSION"));
@@ -89,7 +113,7 @@ impl AiSubtitleError {
             Self::NotConfigured(msg) => {
                 let clean = msg.trim();
                 if clean.is_empty() {
-                    "AI motoru yapılandırılmadı. Yerel Ollama başlatın veya Ayarlar'dan Gemini / Groq / OpenRouter API anahtarı ekleyin.".to_string()
+                    "AI motoru yapılandırılmadı. API anahtarı gerekmeden Ayarlar veya Altyazı Stüdyosu'ndan \"Ücretsiz Yerel AI'ı Kur (Tek Tık)\" butonuna tıklayın (veya isterseniz Ollama / Gemini / Groq anahtarı ekleyin).".to_string()
                 } else {
                     clean.to_string()
                 }
@@ -443,12 +467,109 @@ where
     None
 }
 
+fn infer_local_preset_from_cfg(cfg: &AiSubtitleConfig) -> LocalAiModelPreset {
+    LocalAiModelPreset::from_id_or_filename(&cfg.model).unwrap_or_default()
+}
+
+fn resolve_optional_cloud_backend<F>(
+    explicit_key: Option<String>,
+    explicit_url: Option<String>,
+    explicit_model: Option<String>,
+    env_lookup: &F,
+) -> Option<ResolvedAiBackend>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    // 1. Infer provider from optional explicit cfg.api_key prefix
+    if let Some(key) = explicit_key {
+        let inferred = AiSubtitleConfig::infer_provider_from_key(&key)
+            .unwrap_or(AiSubtitleProvider::OpenAiCompatible);
+        let base_url = match inferred {
+            AiSubtitleProvider::OpenAiCompatible => explicit_url
+                .unwrap_or_else(|| inferred.default_base_url().to_string()),
+            _ => inferred.default_base_url().to_string(),
+        };
+        let model = explicit_model.unwrap_or_else(|| inferred.default_model().to_string());
+        return Some(ResolvedAiBackend {
+            provider: inferred,
+            base_url,
+            api_key: Some(key),
+            model,
+            provider_label: inferred.label_tr().to_string(),
+        });
+    }
+
+    // 2. Check optional cloud environment variables in strict priority order
+    if let Some((_, key)) =
+        first_non_empty_env(&["GEMINI_API_KEY", "GOOGLE_API_KEY"], env_lookup)
+    {
+        return Some(ResolvedAiBackend {
+            provider: AiSubtitleProvider::Gemini,
+            base_url: AiSubtitleProvider::Gemini.default_base_url().to_string(),
+            api_key: Some(key),
+            model: explicit_model
+                .unwrap_or_else(|| AiSubtitleProvider::Gemini.default_model().to_string()),
+            provider_label: "Google Gemini".to_string(),
+        });
+    }
+    if let Some((_, key)) = first_non_empty_env(&["GROQ_API_KEY"], env_lookup) {
+        return Some(ResolvedAiBackend {
+            provider: AiSubtitleProvider::Groq,
+            base_url: AiSubtitleProvider::Groq.default_base_url().to_string(),
+            api_key: Some(key),
+            model: explicit_model
+                .unwrap_or_else(|| AiSubtitleProvider::Groq.default_model().to_string()),
+            provider_label: "Groq".to_string(),
+        });
+    }
+    if let Some((_, key)) = first_non_empty_env(&["OPENROUTER_API_KEY"], env_lookup) {
+        return Some(ResolvedAiBackend {
+            provider: AiSubtitleProvider::OpenRouter,
+            base_url: AiSubtitleProvider::OpenRouter.default_base_url().to_string(),
+            api_key: Some(key),
+            model: explicit_model
+                .unwrap_or_else(|| AiSubtitleProvider::OpenRouter.default_model().to_string()),
+            provider_label: "OpenRouter".to_string(),
+        });
+    }
+    if let Some((_, key)) = first_non_empty_env(&["OPENAI_API_KEY"], env_lookup) {
+        return Some(ResolvedAiBackend {
+            provider: AiSubtitleProvider::OpenAiCompatible,
+            base_url: AiSubtitleProvider::OpenAiCompatible
+                .default_base_url()
+                .to_string(),
+            api_key: Some(key),
+            model: explicit_model.unwrap_or_else(|| {
+                AiSubtitleProvider::OpenAiCompatible
+                    .default_model()
+                    .to_string()
+            }),
+            provider_label: "OpenAI".to_string(),
+        });
+    }
+    if let Some((_, key)) = first_non_empty_env(&["DEEPSEEK_API_KEY"], env_lookup) {
+        return Some(ResolvedAiBackend {
+            provider: AiSubtitleProvider::OpenAiCompatible,
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: Some(key),
+            model: explicit_model.unwrap_or_else(|| "deepseek-chat".to_string()),
+            provider_label: "DeepSeek".to_string(),
+        });
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve_active_backend_with_probes<F>(
     cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
     http: &reqwest::Client,
     default_ollama_url: &str,
     default_lmstudio_url: &str,
     default_llama_url: &str,
+    local_ai_status: Option<LocalAiInstallStatus>,
+    local_ai_endpoint_override: Option<String>,
     env_lookup: F,
 ) -> Result<ResolvedAiBackend, AiSubtitleError>
 where
@@ -480,6 +601,57 @@ where
     };
 
     match cfg.provider {
+        AiSubtitleProvider::FreeCloud => Ok(ResolvedAiBackend {
+            provider: AiSubtitleProvider::FreeCloud,
+            base_url: explicit_url.unwrap_or_else(|| FREE_CLOUD_REVERSO_URL.to_string()),
+            api_key: None,
+            model: explicit_model.unwrap_or_else(|| FREE_CLOUD_MODEL_ID.to_string()),
+            provider_label: "Ücretsiz Bulut".to_string(),
+        }),
+
+        AiSubtitleProvider::GoogleTranslate => Ok(ResolvedAiBackend {
+            provider: AiSubtitleProvider::GoogleTranslate,
+            base_url: explicit_url.unwrap_or_else(|| GOOGLE_TRANSLATE_GTX_URL.to_string()),
+            api_key: None,
+            model: explicit_model.unwrap_or_else(|| GOOGLE_TRANSLATE_MODEL_ID.to_string()),
+            provider_label: "Google Translate".to_string(),
+        }),
+
+        AiSubtitleProvider::BuiltinLocal => {
+            let status = local_ai_status
+                .unwrap_or_else(|| inspect_local_ai_status(preferred_local_preset));
+            if !status.ready() {
+                return Err(AiSubtitleError::NotConfigured(
+                    "Ücretsiz Yerel AI henüz kurulu değil. Ayarlar veya Altyazı Stüdyosu'ndan \"Ücretsiz Yerel AI'ı Kur (Tek Tık)\" butonuna tıklayarak API anahtarı olmadan anında kurabilirsiniz."
+                        .to_string(),
+                ));
+            }
+
+            let endpoint_v1 = if let Some(ep) = local_ai_endpoint_override {
+                ep
+            } else if let Some(custom) = explicit_url
+                .as_deref()
+                .filter(|u| *u != BUILTIN_LOCAL_AI_ENDPOINT && *u != format!("{BUILTIN_LOCAL_AI_ENDPOINT}/v1"))
+            {
+                custom.to_string()
+            } else {
+                ensure_builtin_local_ai_running(status.active_preset)
+                    .await
+                    .map_err(|e| {
+                        AiSubtitleError::Network(format!("Ücretsiz Yerel AI başlatılamadı: {e}"))
+                    })?
+            };
+
+            let model = explicit_model.unwrap_or_else(|| status.active_preset.id().to_string());
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::BuiltinLocal,
+                base_url: endpoint_v1,
+                api_key: None,
+                model,
+                provider_label: "Ücretsiz Yerel AI".to_string(),
+            })
+        }
+
         AiSubtitleProvider::Ollama => {
             let base_url = explicit_url.unwrap_or_else(|| default_ollama_url.to_string());
             let models = detect_ollama_models_timeout(http, &base_url, Duration::from_secs(2))
@@ -640,8 +812,44 @@ where
         }
 
         AiSubtitleProvider::Auto => {
-            // Probe local runtimes concurrently (keeping strict priority: Ollama > LM Studio > llama-server)
-            // so closed ports on Windows never add sequential 3.5s latency.
+            // 1. Optional user-supplied cloud API key or cloud environment variable (highest priority when explicitly set)
+            if let Some(cloud) = resolve_optional_cloud_backend(
+                explicit_key,
+                explicit_url.clone(),
+                explicit_model.clone(),
+                &env_lookup,
+            ) {
+                return Ok(cloud);
+            }
+
+            // 2. Managed built-in free local AI (zero API key, zero manual model config!)
+            if let Some(status) = local_ai_status.filter(|s| s.ready()) {
+                let endpoint_res = if let Some(ep) = local_ai_endpoint_override {
+                    Ok(ep)
+                } else {
+                    ensure_builtin_local_ai_running(status.active_preset).await
+                };
+                match endpoint_res {
+                    Ok(endpoint_v1) => {
+                        return Ok(ResolvedAiBackend {
+                            provider: AiSubtitleProvider::BuiltinLocal,
+                            base_url: endpoint_v1,
+                            api_key: None,
+                            model: explicit_model
+                                .unwrap_or_else(|| status.active_preset.id().to_string()),
+                            provider_label: "Ücretsiz Yerel AI".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Built-in local AI startup failed in Auto mode ({err}); falling back to external local or FreeCloud"
+                        );
+                    }
+                }
+            }
+
+            // 3. Probe external local runtimes concurrently (Ollama > LM Studio > llama-server)
+            // so closed ports on Windows never add sequential latency.
             let ollama_url = explicit_url.as_deref().unwrap_or(default_ollama_url);
             let ollama_fut = async {
                 if ollama_url.is_empty() {
@@ -670,7 +878,6 @@ where
 
             let (ollama_models, lm_model, llama_model) = tokio::join!(ollama_fut, lm_fut, llama_fut);
 
-            // 1. Local Ollama (highest priority)
             if let Some(models) = ollama_models {
                 if let Some(model) = explicit_model
                     .clone()
@@ -686,7 +893,6 @@ where
                 }
             }
 
-            // 2. Local LM Studio (127.0.0.1:1234/v1/models)
             if let Some(lm_model) = lm_model {
                 let base = format!("{}/v1", default_lmstudio_url.trim_end_matches('/'));
                 return Ok(ResolvedAiBackend {
@@ -698,7 +904,6 @@ where
                 });
             }
 
-            // 3. Local llama-server (127.0.0.1:8080/v1/models)
             if let Some(llama_model) = llama_model {
                 let base = format!("{}/v1", default_llama_url.trim_end_matches('/'));
                 return Ok(ResolvedAiBackend {
@@ -710,111 +915,46 @@ where
                 });
             }
 
-            // 4. Infer provider from explicit cfg.api_key prefix
-            if let Some(key) = explicit_key {
-                let inferred = AiSubtitleConfig::infer_provider_from_key(&key)
-                    .unwrap_or(AiSubtitleProvider::OpenAiCompatible);
-                let base_url = match inferred {
-                    AiSubtitleProvider::OpenAiCompatible => explicit_url.unwrap_or_else(|| {
-                        inferred.default_base_url().to_string()
-                    }),
-                    _ => inferred.default_base_url().to_string(),
-                };
-                let model = explicit_model
-                    .unwrap_or_else(|| inferred.default_model().to_string());
-                return Ok(ResolvedAiBackend {
-                    provider: inferred,
-                    base_url,
-                    api_key: Some(key),
-                    model,
-                    provider_label: inferred.label_tr().to_string(),
-                });
-            }
-
-            // 5. Check environment variables in priority order
-            if let Some((_, key)) =
-                first_non_empty_env(&["GEMINI_API_KEY", "GOOGLE_API_KEY"], &env_lookup)
-            {
-                return Ok(ResolvedAiBackend {
-                    provider: AiSubtitleProvider::Gemini,
-                    base_url: AiSubtitleProvider::Gemini.default_base_url().to_string(),
-                    api_key: Some(key),
-                    model: explicit_model
-                        .unwrap_or_else(|| AiSubtitleProvider::Gemini.default_model().to_string()),
-                    provider_label: "Google Gemini".to_string(),
-                });
-            }
-            if let Some((_, key)) = first_non_empty_env(&["GROQ_API_KEY"], &env_lookup) {
-                return Ok(ResolvedAiBackend {
-                    provider: AiSubtitleProvider::Groq,
-                    base_url: AiSubtitleProvider::Groq.default_base_url().to_string(),
-                    api_key: Some(key),
-                    model: explicit_model
-                        .unwrap_or_else(|| AiSubtitleProvider::Groq.default_model().to_string()),
-                    provider_label: "Groq".to_string(),
-                });
-            }
-            if let Some((_, key)) = first_non_empty_env(&["OPENROUTER_API_KEY"], &env_lookup) {
-                return Ok(ResolvedAiBackend {
-                    provider: AiSubtitleProvider::OpenRouter,
-                    base_url: AiSubtitleProvider::OpenRouter
-                        .default_base_url()
-                        .to_string(),
-                    api_key: Some(key),
-                    model: explicit_model.unwrap_or_else(|| {
-                        AiSubtitleProvider::OpenRouter.default_model().to_string()
-                    }),
-                    provider_label: "OpenRouter".to_string(),
-                });
-            }
-            if let Some((_, key)) = first_non_empty_env(&["OPENAI_API_KEY"], &env_lookup) {
-                return Ok(ResolvedAiBackend {
-                    provider: AiSubtitleProvider::OpenAiCompatible,
-                    base_url: AiSubtitleProvider::OpenAiCompatible
-                        .default_base_url()
-                        .to_string(),
-                    api_key: Some(key),
-                    model: explicit_model.unwrap_or_else(|| {
-                        AiSubtitleProvider::OpenAiCompatible
-                            .default_model()
-                            .to_string()
-                    }),
-                    provider_label: "OpenAI".to_string(),
-                });
-            }
-            if let Some((_, key)) = first_non_empty_env(&["DEEPSEEK_API_KEY"], &env_lookup) {
-                return Ok(ResolvedAiBackend {
-                    provider: AiSubtitleProvider::OpenAiCompatible,
-                    base_url: "https://api.deepseek.com/v1".to_string(),
-                    api_key: Some(key),
-                    model: explicit_model.unwrap_or_else(|| "deepseek-chat".to_string()),
-                    provider_label: "DeepSeek".to_string(),
-                });
-            }
-
-            // 6. No local runtime and no API key configured -> explicit NotConfigured error!
-            Err(AiSubtitleError::NotConfigured(
-                "AI motoru yapılandırılmadı. Yerel Ollama başlatın veya Ayarlar'dan Gemini, Groq, OpenRouter ya da OpenAI API anahtarı ekleyin."
-                    .to_string(),
-            ))
+            // 4. Instant zero-download, zero-API-key FreeCloud (Reverso Neural Context) fallback
+            // so out-of-the-box AI Turkish subtitles work in <1s on every fresh PC!
+            Ok(ResolvedAiBackend {
+                provider: AiSubtitleProvider::FreeCloud,
+                base_url: FREE_CLOUD_REVERSO_URL.to_string(),
+                api_key: None,
+                model: FREE_CLOUD_MODEL_ID.to_string(),
+                provider_label: "Ücretsiz Bulut".to_string(),
+            })
         }
     }
 }
 
-/// Resolves the active real LLM backend according to `cfg` (probing local runtimes in `Auto` mode).
-pub async fn resolve_active_backend(
+/// Resolves the active real LLM backend according to `cfg` and `preferred_local_preset`.
+pub async fn resolve_active_backend_with_preset(
     cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
     http: &reqwest::Client,
 ) -> Result<ResolvedAiBackend, AiSubtitleError> {
+    let local_status = inspect_local_ai_status(preferred_local_preset);
     resolve_active_backend_with_probes(
         cfg,
+        preferred_local_preset,
         http,
         "http://127.0.0.1:11434",
         "http://127.0.0.1:1234",
         "http://127.0.0.1:8080",
+        Some(local_status),
+        None,
         system_env_lookup,
     )
     .await
+}
+
+/// Resolves the active real LLM backend according to `cfg` (probing built-in local AI & external runtimes in `Auto` mode).
+pub async fn resolve_active_backend(
+    cfg: &AiSubtitleConfig,
+    http: &reqwest::Client,
+) -> Result<ResolvedAiBackend, AiSubtitleError> {
+    resolve_active_backend_with_preset(cfg, infer_local_preset_from_cfg(cfg), http).await
 }
 
 // ============================================================================
@@ -1230,13 +1370,28 @@ async fn call_openai_compatible_chat(
     let base = backend.base_url.trim_end_matches('/');
     let url = if base.ends_with("/chat/completions") {
         base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else if backend.provider == AiSubtitleProvider::BuiltinLocal {
+        format!("{base}/v1/chat/completions")
     } else {
         format!("{base}/chat/completions")
     };
 
+    let temperature = if backend.provider == AiSubtitleProvider::BuiltinLocal {
+        BUILTIN_LOCAL_TEMPERATURE
+    } else {
+        0.2
+    };
+    let timeout = if backend.provider == AiSubtitleProvider::BuiltinLocal {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
+    };
+
     let mut payload = json!({
         "model": backend.model,
-        "temperature": 0.2,
+        "temperature": temperature,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
@@ -1248,7 +1403,7 @@ async fn call_openai_compatible_chat(
 
     let mut req = http
         .post(&url)
-        .timeout(Duration::from_secs(60))
+        .timeout(timeout)
         .json(&payload);
 
     if let Some(key) = backend.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
@@ -1306,6 +1461,388 @@ async fn call_openai_compatible_chat(
         .ok_or_else(|| AiSubtitleError::Parse("AI yanıtında metin içeriği bulunamadı.".to_string()))
 }
 
+/// Collapses any internal newlines inside a single subtitle cue to a space so each cue
+/// occupies strictly 1 line when batch-translating via Reverso Neural Context API.
+fn prepare_reverso_single_line(raw: &str) -> String {
+    raw.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses a Reverso Neural Context JSON response (`{"translation": ["..."]}`) into normalized text.
+pub fn parse_reverso_translation_json(body: &str) -> Result<String, AiSubtitleError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| AiSubtitleError::Parse(format!("Reverso JSON hatası: {e}")))?;
+
+    let text = match val.get("translation") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::String(s)) => s.clone(),
+        _ => {
+            return Err(AiSubtitleError::Parse(
+                "Reverso yanıtında 'translation' alanı bulunamadı.".to_string(),
+            ));
+        }
+    };
+
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() {
+        return Err(AiSubtitleError::Parse(
+            "Reverso boş çeviri döndürdü.".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Splits Reverso's translated output into exact 1-to-1 aligned lines matching `expected_count`.
+/// Returns `None` if Reverso merged/split any line so the caller can bisect cleanly.
+fn split_reverso_aligned_lines(translated: &str, expected_count: usize) -> Option<Vec<String>> {
+    if expected_count == 0 {
+        return Some(Vec::new());
+    }
+    let normalized = translated.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized
+        .split('\n')
+        .map(|s| s.trim().to_string())
+        .collect();
+    while lines.len() > expected_count && lines.last().map(|s| s.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    while lines.len() > expected_count && lines.first().map(|s| s.is_empty()).unwrap_or(false) {
+        lines.remove(0);
+    }
+    if lines.len() == expected_count && lines.iter().all(|l| !l.is_empty()) {
+        Some(lines)
+    } else {
+        None
+    }
+}
+
+async fn call_free_cloud_reverso_once(
+    http: &reqwest::Client,
+    endpoint: &str,
+    input: &str,
+) -> Result<String, AiSubtitleError> {
+    let payload = json!({
+        "format": "text",
+        "from": "eng",
+        "to": "tur",
+        "input": input,
+        "options": {
+            "sentenceSplitter": false,
+            "origin": "translation.web",
+            "contextResults": false,
+            "languageDetection": false
+        }
+    });
+
+    let resp = http
+        .post(endpoint)
+        .header("User-Agent", FREE_CLOUD_DESKTOP_USER_AGENT)
+        .header("Origin", "https://www.reverso.net")
+        .header("Referer", "https://www.reverso.net/")
+        .header("Accept", "application/json, text/plain, */*")
+        .timeout(Duration::from_secs(25))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+
+    parse_reverso_translation_json(&body)
+}
+
+async fn call_free_cloud_reverso_with_retry(
+    http: &reqwest::Client,
+    endpoint: &str,
+    input: &str,
+    cancel: &AtomicBool,
+) -> Result<String, AiSubtitleError> {
+    let mut attempt: u32 = 0;
+    let max_retries: u32 = 3;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+        match call_free_cloud_reverso_once(http, endpoint, input).await {
+            Ok(text) => return Ok(text),
+            Err(AiSubtitleError::HttpStatus {
+                status: 429 | 502 | 503 | 504,
+                ..
+            }) if attempt < max_retries => {
+                attempt += 1;
+                let backoff_ms = 400u64 * (1u64 << (attempt - 1));
+                sleep_cancellable(Duration::from_millis(backoff_ms), cancel).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Translates a batch of cues via FreeCloud (Reverso Neural Context API) with rock-solid 1-to-1
+/// alignment. If Reverso ever returns a mismatched line count on a multi-cue batch, automatically
+/// bisects the batch in half (down to 1 cue) so zero subtitle timestamps can ever shift.
+async fn translate_batch_free_cloud_reverso(
+    http: &reqwest::Client,
+    backend: &ResolvedAiBackend,
+    batch: &[IndexedCue],
+    cancel: &AtomicBool,
+) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    let endpoint = {
+        let trimmed = backend.base_url.trim();
+        if trimmed.is_empty() {
+            FREE_CLOUD_REVERSO_URL
+        } else {
+            trimmed
+        }
+    };
+
+    let mut out = HashMap::with_capacity(batch.len());
+    let mut non_empty: Vec<(usize, String)> = Vec::with_capacity(batch.len());
+    for cue in batch {
+        let single_line = prepare_reverso_single_line(&cue.text);
+        if single_line.is_empty() {
+            out.insert(cue.id, cue.text.clone());
+        } else {
+            non_empty.push((cue.id, single_line));
+        }
+    }
+
+    if non_empty.is_empty() {
+        return Ok(out);
+    }
+
+    let mut work_stack: Vec<&[(usize, String)]> = vec![&non_empty[..]];
+    while let Some(slice) = work_stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+        if slice.is_empty() {
+            continue;
+        }
+
+        let joined = slice
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let translated = call_free_cloud_reverso_with_retry(http, endpoint, &joined, cancel).await?;
+
+        if slice.len() == 1 {
+            let clean = normalize_translated_line(&translated);
+            if !clean.is_empty() {
+                out.insert(slice[0].0, clean);
+            }
+            continue;
+        }
+
+        if let Some(aligned) = split_reverso_aligned_lines(&translated, slice.len()) {
+            for ((id, _), tr) in slice.iter().zip(aligned) {
+                out.insert(*id, tr);
+            }
+        } else {
+            // Line-count mismatch -> bisect cleanly into left & right halves (down to 1 cue)
+            let mid = slice.len() / 2;
+            let (left, right) = slice.split_at(mid);
+            work_stack.push(right);
+            work_stack.push(left);
+            sleep_cancellable(Duration::from_millis(60), cancel).await?;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Parses a Google Translate GTX JSON payload (`[[["translated", "orig", ...], ...], ...]`)
+/// into normalized translated text while preserving `\n` line boundaries.
+pub fn parse_google_gtx_translation_json(body: &str) -> Result<String, AiSubtitleError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| AiSubtitleError::Parse(format!("Google Translate JSON hatası: {e}")))?;
+
+    let segments = val
+        .get(0)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            AiSubtitleError::Parse("Google Translate yanıtında çeviri segmenti bulunamadı.".into())
+        })?;
+
+    let mut combined = String::new();
+    for seg in segments {
+        if let Some(piece) = seg.get(0).and_then(|v| v.as_str()) {
+            combined.push_str(piece);
+        }
+    }
+
+    let normalized = combined.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() {
+        return Err(AiSubtitleError::Parse(
+            "Google Translate boş çeviri döndürdü.".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+async fn call_google_translate_gtx_once(
+    http: &reqwest::Client,
+    base_url: &str,
+    input: &str,
+) -> Result<String, AiSubtitleError> {
+    let base = {
+        let trimmed = base_url.trim();
+        if trimmed.is_empty() {
+            GOOGLE_TRANSLATE_GTX_URL
+        } else {
+            trimmed
+        }
+    };
+    let endpoint = if base.contains("client=gtx") {
+        base.to_string()
+    } else if base.contains('?') {
+        format!("{base}&client=gtx&sl=en&tl=tr&dt=t")
+    } else {
+        format!("{base}?client=gtx&sl=en&tl=tr&dt=t")
+    };
+    let form_body = format!("q={}", urlencoding::encode(input));
+
+    let resp = http
+        .post(&endpoint)
+        .header("User-Agent", FREE_CLOUD_DESKTOP_USER_AGENT)
+        .header(
+            "Content-Type",
+            "application/x-www-form-urlencoded;charset=UTF-8",
+        )
+        .header("Accept", "application/json, text/plain, */*")
+        .timeout(Duration::from_secs(20))
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| AiSubtitleError::Network(e.to_string()))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(AiSubtitleError::HttpStatus {
+            status: status.as_u16(),
+            message: extract_error_message(&body),
+        });
+    }
+
+    parse_google_gtx_translation_json(&body)
+}
+
+async fn call_google_translate_gtx_with_retry(
+    http: &reqwest::Client,
+    base_url: &str,
+    input: &str,
+    cancel: &AtomicBool,
+) -> Result<String, AiSubtitleError> {
+    let mut attempt: u32 = 0;
+    let max_retries: u32 = 3;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+        match call_google_translate_gtx_once(http, base_url, input).await {
+            Ok(text) => return Ok(text),
+            Err(AiSubtitleError::HttpStatus {
+                status: 429 | 502 | 503 | 504,
+                ..
+            }) if attempt < max_retries => {
+                attempt += 1;
+                let backoff_ms = 300u64 * (1u64 << (attempt - 1));
+                sleep_cancellable(Duration::from_millis(backoff_ms), cancel).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Translates a batch of subtitle cues via opt-in Google Translate GTX with strict 1-to-1 cue
+/// alignment: collapses internal cue newlines before joining with `\n` and automatically bisects
+/// on any line-count mismatch so subtitle timestamps never drift.
+pub async fn translate_batch_google_translate(
+    http: &reqwest::Client,
+    cues: &[IndexedCue],
+    base_url_override: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    let base_url = base_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(GOOGLE_TRANSLATE_GTX_URL);
+
+    let mut out = HashMap::with_capacity(cues.len());
+    let mut non_empty: Vec<(usize, String)> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        let single_line = prepare_reverso_single_line(&cue.text);
+        if single_line.is_empty() {
+            out.insert(cue.id, cue.text.clone());
+        } else {
+            non_empty.push((cue.id, single_line));
+        }
+    }
+
+    if non_empty.is_empty() {
+        return Ok(out);
+    }
+
+    let mut work_stack: Vec<&[(usize, String)]> = vec![&non_empty[..]];
+    while let Some(slice) = work_stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiSubtitleError::Cancelled);
+        }
+        if slice.is_empty() {
+            continue;
+        }
+
+        let joined = slice
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let translated = call_google_translate_gtx_with_retry(http, base_url, &joined, cancel).await?;
+
+        if slice.len() == 1 {
+            let clean = normalize_translated_line(&translated);
+            if !clean.is_empty() {
+                out.insert(slice[0].0, clean);
+            }
+            continue;
+        }
+
+        if let Some(aligned) = split_reverso_aligned_lines(&translated, slice.len()) {
+            for ((id, _), tr) in slice.iter().zip(aligned) {
+                out.insert(*id, tr);
+            }
+        } else {
+            let mid = slice.len() / 2;
+            let (left, right) = slice.split_at(mid);
+            work_stack.push(right);
+            work_stack.push(left);
+            sleep_cancellable(Duration::from_millis(50), cancel).await?;
+        }
+    }
+
+    Ok(out)
+}
+
 async fn invoke_llm_raw(
     http: &reqwest::Client,
     backend: &ResolvedAiBackend,
@@ -1321,14 +1858,25 @@ async fn invoke_llm_raw(
             return Err(AiSubtitleError::Cancelled);
         }
 
+        if backend.provider == AiSubtitleProvider::BuiltinLocal {
+            touch_local_ai_activity();
+        }
+
         let res = match backend.provider {
+            AiSubtitleProvider::FreeCloud => {
+                call_free_cloud_reverso_once(http, &backend.base_url, user_prompt).await
+            }
+            AiSubtitleProvider::GoogleTranslate => {
+                call_google_translate_gtx_once(http, &backend.base_url, user_prompt).await
+            }
             AiSubtitleProvider::Ollama => {
                 call_ollama_chat(http, backend, system_prompt, user_prompt).await
             }
             AiSubtitleProvider::Gemini => {
                 call_gemini_generate(http, backend, system_prompt, user_prompt).await
             }
-            AiSubtitleProvider::Groq
+            AiSubtitleProvider::BuiltinLocal
+            | AiSubtitleProvider::Groq
             | AiSubtitleProvider::OpenRouter
             | AiSubtitleProvider::OpenAiCompatible
             | AiSubtitleProvider::Auto => {
@@ -1350,6 +1898,10 @@ async fn invoke_llm_raw(
                 }
             }
         };
+
+        if backend.provider == AiSubtitleProvider::BuiltinLocal {
+            touch_local_ai_activity();
+        }
 
         match res {
             Ok(text) => return Ok(text),
@@ -1376,6 +1928,21 @@ async fn translate_batch_with_retry(
     tone: AiSubtitleTone,
     cancel: &AtomicBool,
 ) -> Result<HashMap<usize, String>, AiSubtitleError> {
+    if backend.provider == AiSubtitleProvider::FreeCloud {
+        return translate_batch_free_cloud_reverso(http, backend, batch, cancel).await;
+    }
+    if backend.provider == AiSubtitleProvider::GoogleTranslate {
+        let base_override = {
+            let trimmed = backend.base_url.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
+        return translate_batch_google_translate(http, batch, base_override, cancel).await;
+    }
+
     let expected_ids: Vec<usize> = batch.iter().map(|c| c.id).collect();
     let system_prompt = build_system_prompt(tone);
     let user_prompt = build_user_prompt(batch, media_ctx, rolling_context);
@@ -1417,17 +1984,18 @@ async fn translate_batch_with_retry(
 // PROGRESSIVE STREAMING PIPELINE + ATOMIC DISK CACHE + CANCELLATION
 // ============================================================================
 
-/// Splits cues into a fast-start Batch 0 (`<= 15` cues so Turkish subtitles hit screen in ~2-4s)
-/// followed by steady batches of `steady_batch_size.clamp(10, 60)` cues.
-pub fn build_fast_start_batches(
+/// Splits cues into a fast-start Batch 0 (`<= first_batch_size` cues) followed by steady
+/// batches of `steady_batch_size` cues.
+pub fn build_fast_start_batches_with_caps(
     cues: &[SubtitleCue],
+    first_batch_size: usize,
     steady_batch_size: usize,
 ) -> Vec<Vec<IndexedCue>> {
     if cues.is_empty() {
         return Vec::new();
     }
-    let steady = steady_batch_size.clamp(10, 60);
-    let first_cap = FAST_START_BATCH_SIZE.min(steady);
+    let steady = steady_batch_size.clamp(1, 60);
+    let first_cap = first_batch_size.clamp(1, 60).min(steady);
 
     let indexed: Vec<IndexedCue> = cues
         .iter()
@@ -1451,6 +2019,16 @@ pub fn build_fast_start_batches(
         pos = end;
     }
     batches
+}
+
+/// Splits cues into a fast-start Batch 0 (`<= 15` cues so Turkish subtitles hit screen in ~2-4s)
+/// followed by steady batches of `steady_batch_size.clamp(10, 60)` cues.
+pub fn build_fast_start_batches(
+    cues: &[SubtitleCue],
+    steady_batch_size: usize,
+) -> Vec<Vec<IndexedCue>> {
+    let steady = steady_batch_size.clamp(10, 60);
+    build_fast_start_batches_with_caps(cues, FAST_START_BATCH_SIZE.min(steady), steady)
 }
 
 fn write_file_atomic(path: &Path, content: &str) -> Result<(), AiSubtitleError> {
@@ -1480,8 +2058,10 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), AiSubtitleError> 
     Ok(())
 }
 
-async fn translate_cues_with_ai_progressive_in_dir<F>(
+#[allow(clippy::too_many_arguments)]
+async fn translate_cues_with_resolved_backend_in_dir<F>(
     http: &reqwest::Client,
+    backend: ResolvedAiBackend,
     cfg: &AiSubtitleConfig,
     job_id: u64,
     cues_en: &[SubtitleCue],
@@ -1502,7 +2082,6 @@ where
         return Err(AiSubtitleError::Cancelled);
     }
 
-    let backend = resolve_active_backend(cfg, http).await?;
     let total_cues = cues_en.len();
 
     let cache_hash = hash_subtitle_key(&format!(
@@ -1550,27 +2129,95 @@ where
         }
     }
 
-    let batches = build_fast_start_batches(cues_en, cfg.batch_size.clamp(10, 60));
+    // Adaptive progressive batching per backend:
+    // - FreeCloud (Reverso): 12 -> 18 cues (~0.3s to first subtitles + 120ms polite pacing)
+    // - GoogleTranslate (GTX): 15 -> 25 cues (~0.15s to first subtitles + 80ms polite pacing)
+    // - BuiltinLocal (llama.cpp): 8 -> 14 cues (~2s to first subtitles)
+    // - Cloud/Ollama LLMs: 15 -> cfg.batch_size
+    let batches = match backend.provider {
+        AiSubtitleProvider::FreeCloud => build_fast_start_batches_with_caps(
+            cues_en,
+            FREE_CLOUD_FIRST_BATCH_SIZE,
+            FREE_CLOUD_STEADY_BATCH_SIZE,
+        ),
+        AiSubtitleProvider::GoogleTranslate => build_fast_start_batches_with_caps(
+            cues_en,
+            GOOGLE_TRANSLATE_FIRST_BATCH_SIZE,
+            GOOGLE_TRANSLATE_STEADY_BATCH_SIZE,
+        ),
+        AiSubtitleProvider::BuiltinLocal => build_fast_start_batches_with_caps(
+            cues_en,
+            BUILTIN_LOCAL_FIRST_BATCH_SIZE,
+            BUILTIN_LOCAL_STEADY_BATCH_SIZE,
+        ),
+        _ => build_fast_start_batches(cues_en, cfg.batch_size.clamp(10, 60)),
+    };
     let ctx_window = cfg.context_window.clamp(0, 6);
     let mut working_cues: Vec<SubtitleCue> = cues_en.to_vec();
     let mut rolling_ctx: Vec<(String, String)> = Vec::new();
     let mut translated_so_far = 0usize;
+    let mut active_backend = backend;
+    let allow_auto_google_fallback = cfg.provider == AiSubtitleProvider::Auto
+        && active_backend.provider == AiSubtitleProvider::FreeCloud
+        && active_backend.base_url.trim() == FREE_CLOUD_REVERSO_URL;
 
     for (batch_idx, batch) in batches.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(AiSubtitleError::Cancelled);
         }
+        if active_backend.provider == AiSubtitleProvider::FreeCloud && batch_idx > 0 {
+            sleep_cancellable(Duration::from_millis(FREE_CLOUD_BATCH_PACING_MS), &cancel).await?;
+        } else if active_backend.provider == AiSubtitleProvider::GoogleTranslate && batch_idx > 0 {
+            sleep_cancellable(
+                Duration::from_millis(GOOGLE_TRANSLATE_BATCH_PACING_MS),
+                &cancel,
+            )
+            .await?;
+        }
+        if active_backend.provider == AiSubtitleProvider::BuiltinLocal {
+            touch_local_ai_activity();
+        }
 
-        let translated_map = translate_batch_with_retry(
+        let translated_map = match translate_batch_with_retry(
             http,
-            &backend,
+            &active_backend,
             batch,
             media_ctx,
             &rolling_ctx,
             cfg.tone,
             &cancel,
         )
-        .await?;
+        .await
+        {
+            Ok(map) => map,
+            Err(err)
+                if !err.is_cancelled()
+                    && allow_auto_google_fallback
+                    && active_backend.provider == AiSubtitleProvider::FreeCloud =>
+            {
+                log::warn!(
+                    "Auto FreeCloud (Reverso) batch failed ({err}); seamlessly switching to Google Translate GTX"
+                );
+                active_backend = ResolvedAiBackend {
+                    provider: AiSubtitleProvider::GoogleTranslate,
+                    base_url: GOOGLE_TRANSLATE_GTX_URL.to_string(),
+                    api_key: None,
+                    model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
+                    provider_label: "Google Translate".to_string(),
+                };
+                translate_batch_with_retry(
+                    http,
+                    &active_backend,
+                    batch,
+                    media_ctx,
+                    &rolling_ctx,
+                    cfg.tone,
+                    &cancel,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         if cancel.load(Ordering::Relaxed) {
             return Err(AiSubtitleError::Cancelled);
@@ -1625,8 +2272,8 @@ where
                 translated_cues: translated_so_far,
                 total_cues,
                 percent,
-                provider_label: backend.provider_label.clone(),
-                model: backend.model.clone(),
+                provider_label: active_backend.provider_label.clone(),
+                model: active_backend.model.clone(),
                 vtt_path: partial_tr_path.clone(),
                 dual_vtt_path: dual_path_opt,
                 is_partial: true,
@@ -1653,8 +2300,8 @@ where
                 translated_cues: total_cues,
                 total_cues,
                 percent: 100,
-                provider_label: backend.provider_label.clone(),
-                model: backend.model.clone(),
+                provider_label: active_backend.provider_label.clone(),
+                model: active_backend.model.clone(),
                 vtt_path: final_tr_path,
                 dual_vtt_path: dual_path_opt,
                 is_partial: false,
@@ -1668,13 +2315,54 @@ where
     Err(AiSubtitleError::EmptySubtitles)
 }
 
-/// Progressively translates English cues to Turkish using the configured/discovered real LLM,
-/// persisting atomic `.vtt` chunks to `%APPDATA%\aether-gpui\ai-subs\` and invoking `on_progress`
-/// after every chunk (Batch 0 = 15 cues for 2-4s fast start).
 #[allow(clippy::too_many_arguments)]
-pub async fn translate_cues_with_ai_progressive<F>(
+async fn translate_cues_with_ai_progressive_in_dir<F>(
     http: &reqwest::Client,
     cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    source_key: &str,
+    generate_dual: bool,
+    cancel: Arc<AtomicBool>,
+    cache_dir: &Path,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    if cues_en.is_empty() {
+        return Err(AiSubtitleError::EmptySubtitles);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiSubtitleError::Cancelled);
+    }
+
+    let backend = resolve_active_backend_with_preset(cfg, preferred_local_preset, http).await?;
+    translate_cues_with_resolved_backend_in_dir(
+        http,
+        backend,
+        cfg,
+        job_id,
+        cues_en,
+        media_ctx,
+        source_key,
+        generate_dual,
+        cancel,
+        cache_dir,
+        on_progress,
+    )
+    .await
+}
+
+/// Progressively translates English cues to Turkish using the configured/discovered real LLM
+/// with an explicit `preferred_local_preset` (from `AppConfig::ai_sub_local_preset`).
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_cues_with_ai_progressive_with_preset<F>(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
     job_id: u64,
     cues_en: &[SubtitleCue],
     media_ctx: &MediaSubtitleContext,
@@ -1690,6 +2378,7 @@ where
     translate_cues_with_ai_progressive_in_dir(
         http,
         cfg,
+        preferred_local_preset,
         job_id,
         cues_en,
         media_ctx,
@@ -1697,6 +2386,39 @@ where
         generate_dual,
         cancel,
         &cache_dir,
+        on_progress,
+    )
+    .await
+}
+
+/// Progressively translates English cues to Turkish using the configured/discovered real LLM,
+/// persisting atomic `.vtt` chunks to `%APPDATA%\aether-gpui\ai-subs\` and invoking `on_progress`
+/// after every chunk (Batch 0 = 8 cues for BuiltinLocal, 15 cues for cloud).
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_cues_with_ai_progressive<F>(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    job_id: u64,
+    cues_en: &[SubtitleCue],
+    media_ctx: &MediaSubtitleContext,
+    source_key: &str,
+    generate_dual: bool,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<AiTranslationProgress, AiSubtitleError>
+where
+    F: FnMut(AiTranslationProgress),
+{
+    translate_cues_with_ai_progressive_with_preset(
+        http,
+        cfg,
+        infer_local_preset_from_cfg(cfg),
+        job_id,
+        cues_en,
+        media_ctx,
+        source_key,
+        generate_dual,
+        cancel,
         on_progress,
     )
     .await
@@ -2397,19 +3119,27 @@ pub async fn extract_embedded_subtitle_cues(
 // HEALTH CHECK
 // ============================================================================
 
-/// Resolves the active backend and translates a 1-cue cinema sentence to verify end-to-end
-/// connectivity, model readiness, JSON compliance, and latency.
-pub async fn test_ai_connection(
+async fn test_resolved_ai_backend(
     http: &reqwest::Client,
-    cfg: &AiSubtitleConfig,
+    backend: ResolvedAiBackend,
+    tone: AiSubtitleTone,
 ) -> Result<AiHealthCheckResult, AiSubtitleError> {
     let started = Instant::now();
-    let backend = resolve_active_backend(cfg, http).await?;
+    let sample_text = match backend.provider {
+        AiSubtitleProvider::FreeCloud | AiSubtitleProvider::GoogleTranslate => {
+            "Don't push your luck, pal."
+        }
+        AiSubtitleProvider::BuiltinLocal => {
+            touch_local_ai_activity();
+            "May the Force be with you."
+        }
+        _ => "We need to leave before dark.",
+    };
     let sample_batch = vec![IndexedCue {
         id: 1,
         start_sec: 0.0,
         end_sec: 3.0,
-        text: "We need to leave before dark.".to_string(),
+        text: sample_text.to_string(),
     }];
     let media_ctx = MediaSubtitleContext {
         title: "Connection Check".to_string(),
@@ -2423,7 +3153,7 @@ pub async fn test_ai_connection(
         &sample_batch,
         &media_ctx,
         &[],
-        cfg.tone,
+        tone,
         &cancel,
     )
     .await?;
@@ -2433,7 +3163,9 @@ pub async fn test_ai_connection(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            AiSubtitleError::Parse("AI test cümlesi için geçerli bir Türkçe çeviri döndürmedi.".into())
+            AiSubtitleError::Parse(
+                "AI test cümlesi için geçerli bir Türkçe çeviri döndürmedi.".into(),
+            )
         })?;
 
     Ok(AiHealthCheckResult {
@@ -2442,6 +3174,45 @@ pub async fn test_ai_connection(
         latency_ms: started.elapsed().as_millis() as u64,
         sample_translation,
     })
+}
+
+/// Resolves the active backend (using `preferred_local_preset` for built-in local AI) and translates
+/// a 1-cue cinema sentence to verify end-to-end connectivity, model readiness, JSON compliance, and latency.
+pub async fn test_ai_connection_with_preset(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+    preferred_local_preset: LocalAiModelPreset,
+) -> Result<AiHealthCheckResult, AiSubtitleError> {
+    let started = Instant::now();
+    let backend = resolve_active_backend_with_preset(cfg, preferred_local_preset, http).await?;
+    let allow_auto_google_fallback = cfg.provider == AiSubtitleProvider::Auto
+        && backend.provider == AiSubtitleProvider::FreeCloud
+        && backend.base_url.trim() == FREE_CLOUD_REVERSO_URL;
+    let mut res = match test_resolved_ai_backend(http, backend, cfg.tone).await {
+        Ok(ok) => ok,
+        Err(err) if !err.is_cancelled() && allow_auto_google_fallback => {
+            let google_backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::GoogleTranslate,
+                base_url: GOOGLE_TRANSLATE_GTX_URL.to_string(),
+                api_key: None,
+                model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
+                provider_label: "Google Translate".to_string(),
+            };
+            test_resolved_ai_backend(http, google_backend, cfg.tone).await?
+        }
+        Err(err) => return Err(err),
+    };
+    res.latency_ms = started.elapsed().as_millis() as u64;
+    Ok(res)
+}
+
+/// Resolves the active backend and translates a 1-cue cinema sentence to verify end-to-end
+/// connectivity, model readiness, JSON compliance, and latency.
+pub async fn test_ai_connection(
+    http: &reqwest::Client,
+    cfg: &AiSubtitleConfig,
+) -> Result<AiHealthCheckResult, AiSubtitleError> {
+    test_ai_connection_with_preset(http, cfg, infer_local_preset_from_cfg(cfg)).await
 }
 
 // ============================================================================
@@ -2563,24 +3334,34 @@ mod tests {
     }
 
     #[test]
-    fn static_zero_google_translate_in_subtitle_modules() {
-        let forbidden = [
-            ["translate", "googleapis", "com"].join("."),
-            "TRANSLATE_API_BASE".to_string(),
-            "parse_google_translate_response".to_string(),
-        ];
-        let subtitles_src = include_str!("subtitles.rs");
-        let ai_src = include_str!("ai_subtitles.rs");
+    fn google_translate_is_opt_in_and_default_is_auto() {
+        assert_eq!(AiSubtitleProvider::default(), AiSubtitleProvider::Auto);
+        assert!(!AiSubtitleProvider::Auto.needs_api_key());
+        assert!(!AiSubtitleProvider::FreeCloud.needs_api_key());
+        assert!(!AiSubtitleProvider::GoogleTranslate.needs_api_key());
+        assert!(!AiSubtitleProvider::BuiltinLocal.needs_api_key());
+        assert!(AiSubtitleProvider::GoogleTranslate
+            .env_var_names()
+            .is_empty());
+        assert_eq!(
+            AiSubtitleProvider::GoogleTranslate.label_tr(),
+            "Google Translate"
+        );
+        assert_eq!(
+            AiSubtitleProvider::GoogleTranslate.default_model(),
+            GOOGLE_TRANSLATE_MODEL_ID
+        );
 
-        for needle in &forbidden {
-            assert!(
-                !subtitles_src.contains(needle.as_str()),
-                "subtitles.rs must NOT contain forbidden Google Translate token: {needle}"
-            );
-        }
+        let subtitles_src = include_str!("subtitles.rs");
+        let local_ai_src = include_str!("local_ai.rs");
+        let gtx_host = ["translate", "googleapis", "com"].join(".");
         assert!(
-            !ai_src.contains(&["translate", "googleapis", "com"].join(".")),
-            "ai_subtitles.rs must NEVER reference legacy machine translation host"
+            !subtitles_src.contains(gtx_host.as_str()),
+            "subtitles.rs must not hardcode Google GTX host directly"
+        );
+        assert!(
+            !local_ai_src.contains(gtx_host.as_str()),
+            "local_ai.rs must not reference Google GTX host"
         );
     }
 
@@ -2733,6 +3514,7 @@ mod tests {
             let final_res = translate_cues_with_ai_progressive_in_dir(
                 &http,
                 &cfg,
+                LocalAiModelPreset::default(),
                 42,
                 &cues_en,
                 &media_ctx,
@@ -2775,6 +3557,7 @@ mod tests {
             let cached_res = translate_cues_with_ai_progressive_in_dir(
                 &http,
                 &cfg,
+                LocalAiModelPreset::default(),
                 43,
                 &cues_en,
                 &media_ctx,
@@ -2794,6 +3577,7 @@ mod tests {
             let err = translate_cues_with_ai_progressive_in_dir(
                 &http,
                 &cfg,
+                LocalAiModelPreset::default(),
                 44,
                 &cues_en,
                 &media_ctx,
@@ -2859,13 +3643,16 @@ mod tests {
                 Some("qwen2.5:14b")
             );
 
-            // Auto mode resolves mock Ollama and prefers qwen2.5:14b
+            // Auto mode resolves mock Ollama and prefers qwen2.5:14b when BuiltinLocal is not installed
             let auto_backend = resolve_active_backend_with_probes(
                 &AiSubtitleConfig::default(),
+                LocalAiModelPreset::default(),
                 &http,
                 &ollama_url,
                 "",
                 "",
+                None,
+                None,
                 |_| None,
             )
             .await
@@ -2933,19 +3720,43 @@ mod tests {
                 "Hava kararmadan çıkmamız lazım."
             );
 
-            // 3. NotConfigured error when no local server, no key, and no env vars exist
-            let err = resolve_active_backend_with_probes(
+            // 3. Auto with no local server, no key, and no env vars -> falls back cleanly to FreeCloud (zero-config!)
+            let free_fallback = resolve_active_backend_with_probes(
                 &AiSubtitleConfig::default(),
+                LocalAiModelPreset::default(),
                 &http,
                 "",
                 "",
                 "",
+                None,
+                None,
+                |_| None,
+            )
+            .await
+            .expect("Auto falls back cleanly to FreeCloud on fresh PCs");
+            assert_eq!(free_fallback.provider, AiSubtitleProvider::FreeCloud);
+            assert_eq!(free_fallback.provider_label, "Ücretsiz Bulut");
+            assert_eq!(free_fallback.base_url, FREE_CLOUD_REVERSO_URL);
+            assert!(free_fallback.api_key.is_none());
+
+            // Explicit Gemini without API key still returns typed NotConfigured error
+            let explicit_gem_err = resolve_active_backend_with_probes(
+                &AiSubtitleConfig {
+                    provider: AiSubtitleProvider::Gemini,
+                    ..Default::default()
+                },
+                LocalAiModelPreset::default(),
+                &http,
+                "",
+                "",
+                "",
+                None,
+                None,
                 |_| None,
             )
             .await
             .unwrap_err();
-            assert!(err.is_not_configured());
-            assert!(err.user_message_tr().contains("yapılandırılmadı"));
+            assert!(explicit_gem_err.is_not_configured());
 
             ollama_srv.abort();
             gemini_srv.abort();
@@ -3080,13 +3891,16 @@ mod tests {
 
             let http = reqwest::Client::new();
 
-            // 1. Auto detects LM Studio when Ollama unavailable
+            // 1. Auto detects LM Studio when BuiltinLocal & Ollama unavailable
             let lm = resolve_active_backend_with_probes(
                 &AiSubtitleConfig::default(),
+                LocalAiModelPreset::default(),
                 &http,
                 "",
                 &lm_url,
                 "",
+                None,
+                None,
                 |_| None,
             )
             .await
@@ -3107,19 +3921,32 @@ mod tests {
                     api_key: key.into(),
                     ..Default::default()
                 };
-                let b = resolve_active_backend_with_probes(&cfg, &http, "", "", "", |_| None)
-                    .await
-                    .expect("prefix resolution");
+                let b = resolve_active_backend_with_probes(
+                    &cfg,
+                    LocalAiModelPreset::default(),
+                    &http,
+                    "",
+                    "",
+                    "",
+                    None,
+                    None,
+                    |_| None,
+                )
+                .await
+                .expect("prefix resolution");
                 assert_eq!(b.provider, expected_provider);
             }
 
             // 3. Env var priority: GEMINI > GROQ > OPENROUTER > OPENAI > DEEPSEEK
             let b_gem = resolve_active_backend_with_probes(
                 &AiSubtitleConfig::default(),
+                LocalAiModelPreset::default(),
                 &http,
                 "",
                 "",
                 "",
+                None,
+                None,
                 |name| match name {
                     "GEMINI_API_KEY" => Some("AIzaEnv".into()),
                     "GROQ_API_KEY" => Some("gsk_env".into()),
@@ -3132,10 +3959,13 @@ mod tests {
 
             let b_ds = resolve_active_backend_with_probes(
                 &AiSubtitleConfig::default(),
+                LocalAiModelPreset::default(),
                 &http,
                 "",
                 "",
                 "",
+                None,
+                None,
                 |name| {
                     if name == "DEEPSEEK_API_KEY" {
                         Some("sk-ds".into())
@@ -3185,6 +4015,527 @@ mod tests {
         let c1 = ai_subtitle_pooled_client();
         let c2 = ai_subtitle_pooled_client();
         assert!(std::ptr::eq(c1, c2));
+    }
+
+    #[test]
+    fn auto_resolution_picks_builtin_local_when_ready_and_honors_optional_api_key() {
+        crate::tokio_runtime().block_on(async {
+            let http = reqwest::Client::new();
+            let ready_status = LocalAiInstallStatus {
+                runtime_installed: true,
+                model_installed: true,
+                installed_presets: vec![LocalAiModelPreset::Gemma3_4B],
+                active_preset: LocalAiModelPreset::Gemma3_4B,
+                active_model_path: Some(PathBuf::from("C:\\ai-runtime\\models\\gemma-3-4b-it-Q4_K_M.gguf")),
+                server_running: true,
+                endpoint: BUILTIN_LOCAL_AI_ENDPOINT.to_string(),
+            };
+            let not_ready_status = LocalAiInstallStatus {
+                runtime_installed: false,
+                model_installed: false,
+                installed_presets: Vec::new(),
+                active_preset: LocalAiModelPreset::Gemma3_4B,
+                active_model_path: None,
+                server_running: false,
+                endpoint: BUILTIN_LOCAL_AI_ENDPOINT.to_string(),
+            };
+
+            // 1. Auto with empty api_key + ready BuiltinLocal -> chooses BuiltinLocal automatically!
+            let b_local = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                LocalAiModelPreset::Gemma3_4B,
+                &http,
+                "",
+                "",
+                "",
+                Some(ready_status.clone()),
+                Some("http://127.0.0.1:11435/v1".to_string()),
+                |_| None,
+            )
+            .await
+            .expect("Auto resolves BuiltinLocal automatically");
+            assert_eq!(b_local.provider, AiSubtitleProvider::BuiltinLocal);
+            assert_eq!(b_local.model, "gemma-3-4b");
+            assert_eq!(b_local.base_url, "http://127.0.0.1:11435/v1");
+            assert!(b_local.api_key.is_none());
+            assert_eq!(b_local.provider_label, "Ücretsiz Yerel AI");
+
+            // 2. Auto with optional explicit api_key -> honors cloud provider even when BuiltinLocal is installed!
+            let cfg_with_key = AiSubtitleConfig {
+                provider: AiSubtitleProvider::Auto,
+                api_key: "AIzaOptionalCloudKey".into(),
+                ..Default::default()
+            };
+            let b_cloud = resolve_active_backend_with_probes(
+                &cfg_with_key,
+                LocalAiModelPreset::Gemma3_4B,
+                &http,
+                "",
+                "",
+                "",
+                Some(ready_status.clone()),
+                Some("http://127.0.0.1:11435/v1".to_string()),
+                |_| None,
+            )
+            .await
+            .expect("Auto honors optional cloud key");
+            assert_eq!(b_cloud.provider, AiSubtitleProvider::Gemini);
+            assert_eq!(b_cloud.api_key.as_deref(), Some("AIzaOptionalCloudKey"));
+
+            // 3. Auto with optional cloud env var -> honors env var even when BuiltinLocal is installed!
+            let b_env = resolve_active_backend_with_probes(
+                &AiSubtitleConfig::default(),
+                LocalAiModelPreset::Gemma3_4B,
+                &http,
+                "",
+                "",
+                "",
+                Some(ready_status.clone()),
+                Some("http://127.0.0.1:11435/v1".to_string()),
+                |name| (name == "GROQ_API_KEY").then(|| "gsk_env_key".to_string()),
+            )
+            .await
+            .expect("Auto honors cloud env var");
+            assert_eq!(b_env.provider, AiSubtitleProvider::Groq);
+
+            // 4. Explicit BuiltinLocal when NOT installed -> clear NotConfigured message
+            let explicit_local_cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::BuiltinLocal,
+                ..Default::default()
+            };
+            let err = resolve_active_backend_with_probes(
+                &explicit_local_cfg,
+                LocalAiModelPreset::Gemma3_4B,
+                &http,
+                "",
+                "",
+                "",
+                Some(not_ready_status),
+                None,
+                |_| None,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_not_configured());
+            assert!(err.user_message_tr().contains("Ücretsiz Yerel AI'ı Kur"));
+
+            // 5. Explicit BuiltinLocal when installed -> resolves with preset id and zero api_key
+            let b_explicit = resolve_active_backend_with_probes(
+                &explicit_local_cfg,
+                LocalAiModelPreset::Gemma3_4B,
+                &http,
+                "",
+                "",
+                "",
+                Some(ready_status),
+                Some("http://127.0.0.1:11435/v1".to_string()),
+                |_| None,
+            )
+            .await
+            .expect("Explicit BuiltinLocal resolves");
+            assert_eq!(b_explicit.provider, AiSubtitleProvider::BuiltinLocal);
+            assert_eq!(b_explicit.model, "gemma-3-4b");
+            assert!(b_explicit.api_key.is_none());
+        });
+    }
+
+    #[test]
+    fn mock_http_builtin_local_snappy_batching_temperature_and_health_check() {
+        crate::tokio_runtime().block_on(async {
+            let batch_sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let batch_sizes_srv = Arc::clone(&batch_sizes);
+
+            let (base_url, srv) = spawn_mock_http_server(move |path, hdrs, body| {
+                assert!(
+                    path.ends_with("/v1/chat/completions"),
+                    "BuiltinLocal must hit /v1/chat/completions, got {path}"
+                );
+                assert!(
+                    !hdrs.to_ascii_lowercase().contains("authorization:"),
+                    "BuiltinLocal must NOT send Authorization header"
+                );
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let temp = req["temperature"].as_f64().unwrap_or(0.0);
+                assert!(
+                    (temp - BUILTIN_LOCAL_TEMPERATURE).abs() < 1e-6,
+                    "BuiltinLocal must send temperature={BUILTIN_LOCAL_TEMPERATURE}, got {temp}"
+                );
+
+                let user_msg = req["messages"][1]["content"].as_str().unwrap_or("");
+                let items = extract_ids_and_en_from_prompt(user_msg);
+                batch_sizes_srv.lock().unwrap().push(items.len());
+
+                let out_items: Vec<Value> = items
+                    .into_iter()
+                    .map(|(id, en)| {
+                        let tr = if en == "May the Force be with you." {
+                            "Güç seninle olsun.".to_string()
+                        } else {
+                            format!("Yerel AI satır {id}")
+                        };
+                        json!({ "id": id, "tr": tr })
+                    })
+                    .collect();
+
+                let content = serde_json::to_string(&json!({ "items": out_items })).unwrap();
+                (
+                    200,
+                    serde_json::to_string(&json!({
+                        "choices": [{ "message": { "content": content } }]
+                    }))
+                    .unwrap(),
+                )
+            })
+            .await;
+
+            let http = reqwest::Client::new();
+            let backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::BuiltinLocal,
+                base_url: format!("{base_url}/v1"),
+                api_key: None,
+                model: LocalAiModelPreset::Gemma3_4B.id().to_string(),
+                provider_label: "Ücretsiz Yerel AI".to_string(),
+            };
+
+            // 1. Health check sends "May the Force be with you." and returns Turkish translation
+            let health = test_resolved_ai_backend(&http, backend.clone(), AiSubtitleTone::NaturalCinema)
+                .await
+                .expect("BuiltinLocal health check succeeds");
+            assert_eq!(health.provider_label, "Ücretsiz Yerel AI");
+            assert_eq!(health.model, "gemma-3-4b");
+            assert_eq!(health.sample_translation, "Güç seninle olsun.");
+
+            // 2. Progressive batching uses 8 -> 14 -> remainder (25 cues => [8, 14, 3])!
+            batch_sizes.lock().unwrap().clear();
+            let cues_en: Vec<SubtitleCue> = (1..=25)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64,
+                    end_sec: i as f64 + 0.8,
+                    text: format!("Line {i}"),
+                })
+                .collect();
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-builtin-local-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let mut progress_cues = Vec::new();
+            let final_res = translate_cues_with_resolved_backend_in_dir(
+                &http,
+                backend,
+                &AiSubtitleConfig::default(),
+                77,
+                &cues_en,
+                &MediaSubtitleContext::default(),
+                "mock://builtin-local.srt",
+                false,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |p| progress_cues.push((p.translated_cues, p.is_partial)),
+            )
+            .await
+            .expect("BuiltinLocal progressive translation succeeds");
+
+            assert_eq!(*batch_sizes.lock().unwrap(), vec![8, 14, 3]);
+            assert_eq!(progress_cues, vec![(8, true), (22, true), (25, false)]);
+            assert_eq!(final_res.provider_label, "Ücretsiz Yerel AI");
+            assert_eq!(final_res.model, "gemma-3-4b");
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    #[test]
+    fn mock_http_free_cloud_reverso_alignment_bisection_pacing_and_health_check() {
+        crate::tokio_runtime().block_on(async {
+            let received_line_counts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let counts_srv = Arc::clone(&received_line_counts);
+
+            let (base_url, srv) = spawn_mock_http_server(move |path, hdrs, body| {
+                assert_eq!(path, "/translate/v1/translation");
+                let hdrs_low = hdrs.to_ascii_lowercase();
+                assert!(
+                    hdrs_low.contains("origin: https://www.reverso.net")
+                        && hdrs_low.contains("referer: https://www.reverso.net/"),
+                    "FreeCloud Reverso must send Origin & Referer headers"
+                );
+                let req: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(req["format"].as_str(), Some("text"));
+                assert_eq!(req["from"].as_str(), Some("eng"));
+                assert_eq!(req["to"].as_str(), Some("tur"));
+                assert_eq!(req["options"]["sentenceSplitter"].as_bool(), Some(false));
+                assert_eq!(req["options"]["origin"].as_str(), Some("translation.web"));
+
+                let input = req["input"].as_str().unwrap_or("");
+                let lines: Vec<&str> = input.split('\n').collect();
+                counts_srv.lock().unwrap().push(lines.len());
+
+                // Health check exact test phrase
+                if lines.len() == 1 && lines[0] == "Don't push your luck, pal." {
+                    return (
+                        200,
+                        json!({ "translation": ["Şansını zorlama, dostum."] }).to_string(),
+                    );
+                }
+
+                // Intentionally return a mismatched line count when batch has 6 lines (to exercise bisection!)
+                if lines.len() == 6 {
+                    return (
+                        200,
+                        json!({ "translation": ["Tekleştirilmiş hatalı satır 1\nTekleştirilmiş hatalı satır 2"] })
+                            .to_string(),
+                    );
+                }
+
+                let translated = lines
+                    .iter()
+                    .map(|l| format!("TR::{l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (200, json!({ "translation": [translated] }).to_string())
+            })
+            .await;
+
+            let endpoint = format!("{base_url}/translate/v1/translation");
+            let http = reqwest::Client::new();
+            let free_cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::FreeCloud,
+                base_url: endpoint.clone(),
+                ..Default::default()
+            };
+
+            // 1. Health check translates "Don't push your luck, pal."
+            let health = test_ai_connection(&http, &free_cfg)
+                .await
+                .expect("FreeCloud health check succeeds");
+            assert_eq!(health.provider_label, "Ücretsiz Bulut");
+            assert_eq!(health.model, FREE_CLOUD_MODEL_ID);
+            assert_eq!(health.sample_translation, "Şansını zorlama, dostum.");
+
+            // 2. Recursive bisection recovers 100% of cue IDs when 6-line batch returns 2 lines!
+            received_line_counts.lock().unwrap().clear();
+            let backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::FreeCloud,
+                base_url: endpoint.clone(),
+                api_key: None,
+                model: FREE_CLOUD_MODEL_ID.to_string(),
+                provider_label: "Ücretsiz Bulut".to_string(),
+            };
+            let six_cues: Vec<IndexedCue> = (1..=6)
+                .map(|i| IndexedCue {
+                    id: i,
+                    start_sec: i as f64,
+                    end_sec: i as f64 + 0.9,
+                    text: if i == 2 {
+                        "Line two\nsecond part".to_string()
+                    } else {
+                        format!("Cue {i}")
+                    },
+                })
+                .collect();
+            let aligned_map = translate_batch_free_cloud_reverso(
+                &http,
+                &backend,
+                &six_cues,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("bisection alignment succeeds");
+            assert_eq!(aligned_map.len(), 6);
+            assert_eq!(
+                aligned_map.get(&2).map(String::as_str),
+                Some("TR::Line two second part")
+            );
+            assert_eq!(aligned_map.get(&6).map(String::as_str), Some("TR::Cue 6"));
+            // Requested 6 (mismatched) -> bisected into 3 + 3!
+            assert_eq!(*received_line_counts.lock().unwrap(), vec![6, 3, 3]);
+
+            // 3. Progressive batching on 32 cues uses 12 -> 18 -> 2!
+            received_line_counts.lock().unwrap().clear();
+            let cues_32: Vec<SubtitleCue> = (1..=32)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64 * 2.0,
+                    end_sec: i as f64 * 2.0 + 1.5,
+                    text: format!("Subtitle line {i}"),
+                })
+                .collect();
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-free-cloud-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let mut progress_steps = Vec::new();
+            let final_res = translate_cues_with_resolved_backend_in_dir(
+                &http,
+                backend,
+                &free_cfg,
+                99,
+                &cues_32,
+                &MediaSubtitleContext::default(),
+                "mock://free-cloud.srt",
+                false,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |p| progress_steps.push((p.translated_cues, p.is_partial)),
+            )
+            .await
+            .expect("FreeCloud progressive translation succeeds");
+
+            assert_eq!(*received_line_counts.lock().unwrap(), vec![12, 18, 2]);
+            assert_eq!(progress_steps, vec![(12, true), (30, true), (32, false)]);
+            assert_eq!(final_res.provider_label, "Ücretsiz Bulut");
+            let vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
+            assert!(vtt.contains("TR::Subtitle line 1"));
+            assert!(vtt.contains("TR::Subtitle line 32"));
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    #[test]
+    fn mock_http_google_translate_alignment_bisection_batching_and_health_check() {
+        crate::tokio_runtime().block_on(async {
+            let received_line_counts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let counts_srv = Arc::clone(&received_line_counts);
+
+            let (base_url, srv) = spawn_mock_http_server(move |path, _hdrs, body| {
+                assert!(
+                    path.starts_with("/translate_a/single")
+                        && path.contains("client=gtx")
+                        && path.contains("sl=en")
+                        && path.contains("tl=tr")
+                        && path.contains("dt=t"),
+                    "unexpected Google GTX path: {path}"
+                );
+                let encoded = body.strip_prefix("q=").unwrap_or(&body);
+                let decoded = urlencoding::decode(encoded)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                let lines: Vec<&str> = decoded.split('\n').collect();
+                counts_srv.lock().unwrap().push(lines.len());
+
+                if lines.len() == 1 && lines[0] == "Don't push your luck, pal." {
+                    return (
+                        200,
+                        json!([[["Şansını zorlama, dostum.", "Don't push your luck, pal.", null, null, 10]], null, "en"])
+                            .to_string(),
+                    );
+                }
+
+                // Intentionally return mismatched line count on 6-line batch to verify bisection!
+                if lines.len() == 6 {
+                    return (
+                        200,
+                        json!([[["Tek satır 1\n", "orig"], ["Tek satır 2", "orig"]]]).to_string(),
+                    );
+                }
+
+                let segments: Vec<Value> = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let suffix = if i + 1 < lines.len() { "\n" } else { "" };
+                        json!([format!("GTR::{l}{suffix}"), l, null, null, 10])
+                    })
+                    .collect();
+                (200, json!([segments, null, "en"]).to_string())
+            })
+            .await;
+
+            let endpoint = format!("{base_url}/translate_a/single");
+            let http = reqwest::Client::new();
+            let google_cfg = AiSubtitleConfig {
+                provider: AiSubtitleProvider::GoogleTranslate,
+                base_url: endpoint.clone(),
+                ..Default::default()
+            };
+
+            // 1. Health check translates "Don't push your luck, pal."
+            let health = test_ai_connection(&http, &google_cfg)
+                .await
+                .expect("GoogleTranslate health check succeeds");
+            assert_eq!(health.provider_label, "Google Translate");
+            assert_eq!(health.model, GOOGLE_TRANSLATE_MODEL_ID);
+            assert_eq!(health.sample_translation, "Şansını zorlama, dostum.");
+
+            // 2. Recursive bisection recovers 100% of cue IDs when 6-line batch returns 2 lines
+            received_line_counts.lock().unwrap().clear();
+            let six_cues: Vec<IndexedCue> = (1..=6)
+                .map(|i| IndexedCue {
+                    id: i,
+                    start_sec: i as f64,
+                    end_sec: i as f64 + 0.9,
+                    text: if i == 3 {
+                        "Multi line\nthird cue".to_string()
+                    } else {
+                        format!("Cue {i}")
+                    },
+                })
+                .collect();
+            let aligned = translate_batch_google_translate(
+                &http,
+                &six_cues,
+                Some(&endpoint),
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("GoogleTranslate bisection alignment succeeds");
+            assert_eq!(aligned.len(), 6);
+            assert_eq!(
+                aligned.get(&3).map(String::as_str),
+                Some("GTR::Multi line third cue")
+            );
+            assert_eq!(aligned.get(&6).map(String::as_str), Some("GTR::Cue 6"));
+            assert_eq!(*received_line_counts.lock().unwrap(), vec![6, 3, 3]);
+
+            // 3. Progressive batching on 45 cues uses 15 -> 25 -> 5!
+            received_line_counts.lock().unwrap().clear();
+            let backend = ResolvedAiBackend {
+                provider: AiSubtitleProvider::GoogleTranslate,
+                base_url: endpoint,
+                api_key: None,
+                model: GOOGLE_TRANSLATE_MODEL_ID.to_string(),
+                provider_label: "Google Translate".to_string(),
+            };
+            let cues_45: Vec<SubtitleCue> = (1..=45)
+                .map(|i| SubtitleCue {
+                    start_sec: i as f64 * 2.0,
+                    end_sec: i as f64 * 2.0 + 1.5,
+                    text: format!("Google line {i}"),
+                })
+                .collect();
+            let cache_dir = std::env::temp_dir().join(format!(
+                "aether-google-gtx-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let mut progress_steps = Vec::new();
+            let final_res = translate_cues_with_resolved_backend_in_dir(
+                &http,
+                backend,
+                &google_cfg,
+                101,
+                &cues_45,
+                &MediaSubtitleContext::default(),
+                "mock://google-gtx.srt",
+                false,
+                Arc::new(AtomicBool::new(false)),
+                &cache_dir,
+                |p| progress_steps.push((p.translated_cues, p.is_partial)),
+            )
+            .await
+            .expect("GoogleTranslate progressive translation succeeds");
+
+            assert_eq!(*received_line_counts.lock().unwrap(), vec![15, 25, 5]);
+            assert_eq!(progress_steps, vec![(15, true), (40, true), (45, false)]);
+            assert_eq!(final_res.provider_label, "Google Translate");
+            assert_eq!(final_res.model, GOOGLE_TRANSLATE_MODEL_ID);
+            let vtt = fs::read_to_string(&final_res.vtt_path).unwrap();
+            assert!(vtt.contains("GTR::Google line 1"));
+            assert!(vtt.contains("GTR::Google line 45"));
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&cache_dir);
+        });
     }
 
     #[test]

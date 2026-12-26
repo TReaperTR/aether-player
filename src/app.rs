@@ -41,8 +41,8 @@ use crate::api::trailer::{best_trailer_watch_url, resolve_trailer_stream, Resolv
 use crate::core::ai_subtitles::{
     ai_subtitle_pooled_client, detect_ollama_models, discover_ffmpeg_path,
     download_and_parse_subtitle_cues, extract_embedded_subtitle_cues, is_text_subtitle_codec,
-    pick_best_ollama_model, resolve_active_backend, test_ai_connection,
-    translate_cues_with_ai_progressive, AiSubtitleError, AiTranslationProgress,
+    pick_best_ollama_model, resolve_active_backend_with_preset, test_ai_connection_with_preset,
+    translate_cues_with_ai_progressive_with_preset, AiSubtitleError, AiTranslationProgress,
     MediaSubtitleContext,
 };
 use crate::core::calendar::{
@@ -51,7 +51,11 @@ use crate::core::calendar::{
 };
 use crate::core::config::{
     app_data_dir, config_file_path, select_auto_shader_profile, AiSubtitleProvider, AppConfig,
-    HoverDelayMode, PreferredLang, StreamProfile, ThemeId, UiScale,
+    HoverDelayMode, LocalAiModelPreset, PreferredLang, StreamProfile, ThemeId, UiScale,
+};
+use crate::core::local_ai::{
+    inspect_local_ai_status, install_builtin_local_ai, stop_builtin_local_ai,
+    LocalAiDownloadProgress, LocalAiInstallStatus, BUILTIN_LOCAL_AI_ENDPOINT,
 };
 use crate::core::library::{
     export_backup_to_file, import_backup_from_file, library_file_path, LibraryCounts,
@@ -1352,6 +1356,13 @@ pub struct AetherApp {
     pub ai_ollama_scanning: bool,
     pub ai_test_busy: bool,
     pub ai_test_status: Option<(bool, String)>,
+    pub local_ai_status: LocalAiInstallStatus,
+    pub local_ai_installing: bool,
+    pub local_ai_install_progress: Option<LocalAiDownloadProgress>,
+    pub local_ai_install_error: Option<String>,
+    local_ai_install_cancel: Option<Arc<AtomicBool>>,
+    local_ai_install_gen: u64,
+    pub ai_advanced_expanded: bool,
     pub ffmpeg_available: bool,
     pub skip_segments: Vec<SkipSegment>,
     last_progress_save: Instant,
@@ -1451,10 +1462,31 @@ impl AetherApp {
             catalog_cache: CatalogCache::load(),
             demo_showcase: false,
         });
-        let config = if demo_showcase {
+        let mut config = if demo_showcase {
             preloaded_config.unwrap_or(config)
         } else {
             config
+        };
+        if demo_showcase {
+            config.ai_sub.api_key.clear();
+        }
+        let local_ai_status = if demo_showcase {
+            Self::clean_demo_local_ai_status(config.ai_sub_local_preset)
+        } else {
+            inspect_local_ai_status(config.ai_sub_local_preset)
+        };
+        let ai_advanced_expanded = if demo_showcase {
+            false
+        } else {
+            !config.ai_sub.api_key.trim().is_empty()
+                || matches!(
+                    config.ai_sub.provider,
+                    AiSubtitleProvider::Ollama
+                        | AiSubtitleProvider::Gemini
+                        | AiSubtitleProvider::Groq
+                        | AiSubtitleProvider::OpenRouter
+                        | AiSubtitleProvider::OpenAiCompatible
+                )
         };
         let backfilled_meta_count = library.backfill_metadata_from_catalog_cache(&catalog_cache);
         let initial_calendar_schedule = if demo_showcase {
@@ -1765,6 +1797,13 @@ impl AetherApp {
             ai_ollama_scanning: false,
             ai_test_busy: false,
             ai_test_status: None,
+            local_ai_status,
+            local_ai_installing: false,
+            local_ai_install_progress: None,
+            local_ai_install_error: None,
+            local_ai_install_cancel: None,
+            local_ai_install_gen: 0,
+            ai_advanced_expanded,
             ffmpeg_available,
             skip_segments: Vec::new(),
             last_progress_save: Instant::now(),
@@ -4775,11 +4814,12 @@ impl AetherApp {
             if matches!(route, Route::Addons) && self.health_results.is_empty() {
                 self.refresh_server_health(cx);
             }
-            if matches!(route, Route::Settings)
-                && (self.settings_tab == SettingsTab::BackupSystem
-                    || self.disk_cache_stats.is_none())
-            {
-                self.refresh_disk_cache_stats(cx);
+            if matches!(route, Route::Settings) {
+                self.sync_local_ai_status_silent();
+                if self.settings_tab == SettingsTab::BackupSystem || self.disk_cache_stats.is_none()
+                {
+                    self.refresh_disk_cache_stats(cx);
+                }
             }
         }
         cx.notify();
@@ -10284,8 +10324,250 @@ impl AetherApp {
         None
     }
 
+    fn clean_demo_local_ai_status(preset: LocalAiModelPreset) -> LocalAiInstallStatus {
+        LocalAiInstallStatus {
+            runtime_installed: false,
+            model_installed: false,
+            installed_presets: Vec::new(),
+            active_preset: preset,
+            active_model_path: None,
+            server_running: false,
+            endpoint: BUILTIN_LOCAL_AI_ENDPOINT.to_string(),
+        }
+    }
+
+    fn sync_local_ai_status_silent(&mut self) {
+        self.local_ai_status = if self.demo_showcase {
+            Self::clean_demo_local_ai_status(self.config.ai_sub_local_preset)
+        } else {
+            inspect_local_ai_status(self.config.ai_sub_local_preset)
+        };
+    }
+
+    pub fn refresh_local_ai_status(&mut self, cx: &mut Context<Self>) {
+        self.sync_local_ai_status_silent();
+        cx.notify();
+    }
+
+    pub fn set_local_ai_preset(&mut self, preset: LocalAiModelPreset, cx: &mut Context<Self>) {
+        if self.config.ai_sub_local_preset == preset {
+            self.refresh_local_ai_status(cx);
+            return;
+        }
+        self.config.ai_sub_local_preset = preset;
+        stop_builtin_local_ai();
+        self.persist_config_async();
+        self.ai_test_status = None;
+        self.local_ai_install_error = None;
+        self.refresh_local_ai_status(cx);
+    }
+
+    pub fn start_local_ai_install(&mut self, cx: &mut Context<Self>) {
+        if self.local_ai_installing {
+            return;
+        }
+        if let Some(prev) = self.local_ai_install_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.local_ai_install_gen = self.local_ai_install_gen.wrapping_add(1);
+        let install_gen = self.local_ai_install_gen;
+        let preset = self.config.ai_sub_local_preset;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let cancel_check = cancel.clone();
+
+        self.local_ai_installing = true;
+        self.local_ai_install_error = None;
+        self.local_ai_install_cancel = Some(cancel);
+        self.local_ai_install_progress = Some(LocalAiDownloadProgress {
+            stage: format!("{} indiriliyor...", preset.short_label_tr()),
+            downloaded_bytes: 0,
+            total_bytes: preset.approx_size_mb().saturating_mul(1024 * 1024),
+            speed_mbps: 0.0,
+            pct: 0.0,
+        });
+        cx.notify();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LocalAiDownloadProgress>();
+        let worker_handle = crate::tokio_handle().spawn(async move {
+            install_builtin_local_ai(preset, cancel_worker, move |prog| {
+                let _ = tx.send(prog);
+            })
+            .await
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut last_ui_push = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+            let mut last_stage = String::new();
+
+            while let Some(prog) = rx.recv().await {
+                let now = Instant::now();
+                let stage_changed = prog.stage != last_stage;
+                let near_done = prog.pct >= 99.5;
+                if !stage_changed
+                    && !near_done
+                    && now.duration_since(last_ui_push) < Duration::from_millis(200)
+                {
+                    continue;
+                }
+                last_ui_push = now;
+                last_stage = prog.stage.clone();
+
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.local_ai_install_gen != install_gen || !app.local_ai_installing {
+                            return false;
+                        }
+                        app.local_ai_install_progress = Some(prog);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+
+            let worker_res = worker_handle.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.local_ai_install_gen != install_gen {
+                    return;
+                }
+                app.local_ai_installing = false;
+                app.local_ai_install_cancel = None;
+                app.local_ai_install_progress = None;
+                app.sync_local_ai_status_silent();
+
+                match worker_res {
+                    Ok(Ok(_model_path)) => {
+                        app.local_ai_install_error = None;
+                        app.ai_sub_needs_setup = false;
+                        app.show_toast(
+                            format!("Ücretsiz Yerel AI kuruldu ({})", preset.short_label_tr()),
+                            false,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        if cancel_check.load(Ordering::Relaxed) {
+                            app.local_ai_install_error = None;
+                            app.show_toast("Yerel AI kurulumu iptal edildi", false, cx);
+                        } else {
+                            let msg = format!("Yerel AI kurulumu başarısız: {err}");
+                            app.local_ai_install_error = Some(msg.clone());
+                            app.show_toast(msg, true, cx);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Yerel AI kurulum görevi hatası: {err}");
+                        app.local_ai_install_error = Some(msg.clone());
+                        app.show_toast(msg, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_local_ai_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.local_ai_install_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.local_ai_install_gen = self.local_ai_install_gen.wrapping_add(1);
+        self.local_ai_installing = false;
+        self.local_ai_install_progress = None;
+        self.local_ai_install_error = None;
+        self.sync_local_ai_status_silent();
+        self.show_toast("Yerel AI kurulumu iptal edildi", false, cx);
+    }
+
+    pub fn toggle_ai_advanced_panel(&mut self, cx: &mut Context<Self>) {
+        self.ai_advanced_expanded = !self.ai_advanced_expanded;
+        cx.notify();
+    }
+
+    pub fn ai_active_engine_summary_tr(&self) -> String {
+        let ai = &self.config.ai_sub;
+        match ai.provider {
+            AiSubtitleProvider::FreeCloud => "Ücretsiz Bulut (Reverso Nöral · Hazır)".to_string(),
+            AiSubtitleProvider::GoogleTranslate => {
+                "Google Translate (İndirmesiz · Hazır)".to_string()
+            }
+            AiSubtitleProvider::BuiltinLocal => {
+                if self.local_ai_status.ready() {
+                    format!(
+                        "Ücretsiz Yerel AI ({} · Hazır)",
+                        self.local_ai_status.active_preset.short_label_tr()
+                    )
+                } else {
+                    "Ücretsiz Yerel AI (Kuruluma Hazır)".to_string()
+                }
+            }
+            AiSubtitleProvider::Auto => {
+                if !ai.api_key.trim().is_empty() {
+                    "Otomatik (Özel API Anahtarı)".to_string()
+                } else if self.local_ai_status.ready() {
+                    format!(
+                        "Otomatik · Yerel AI ({} · Hazır)",
+                        self.local_ai_status.active_preset.short_label_tr()
+                    )
+                } else {
+                    "Otomatik · Ücretsiz Bulut (İndirmesiz · Hazır)".to_string()
+                }
+            }
+            AiSubtitleProvider::Ollama => {
+                let model = ai.model.trim();
+                if model.is_empty() {
+                    "Ollama".to_string()
+                } else {
+                    format!("Ollama · {model}")
+                }
+            }
+            AiSubtitleProvider::Gemini => {
+                let model = ai.model.trim();
+                if model.is_empty() {
+                    "Gemini".to_string()
+                } else {
+                    format!("Gemini · {model}")
+                }
+            }
+            AiSubtitleProvider::Groq => {
+                let model = ai.model.trim();
+                if model.is_empty() {
+                    "Groq".to_string()
+                } else {
+                    format!("Groq · {model}")
+                }
+            }
+            AiSubtitleProvider::OpenRouter => {
+                let model = ai.model.trim();
+                if model.is_empty() {
+                    "OpenRouter".to_string()
+                } else {
+                    format!("OpenRouter · {model}")
+                }
+            }
+            AiSubtitleProvider::OpenAiCompatible => {
+                let model = ai.model.trim();
+                if model.is_empty() {
+                    "OpenAI Uyumlu".to_string()
+                } else {
+                    format!("OpenAI Uyumlu · {model}")
+                }
+            }
+        }
+    }
+
     pub fn ai_subtitle_engine_badge(&self) -> String {
-        self.config.ai_sub.effective_provider_badge()
+        match self.config.ai_sub.provider {
+            AiSubtitleProvider::Auto
+            | AiSubtitleProvider::FreeCloud
+            | AiSubtitleProvider::GoogleTranslate
+            | AiSubtitleProvider::BuiltinLocal => self.ai_active_engine_summary_tr(),
+            _ => self.config.ai_sub.effective_provider_badge(),
+        }
     }
 
     pub fn search_and_auto_match_subtitles(&mut self, auto_apply: bool, cx: &mut Context<Self>) {
@@ -10348,14 +10630,20 @@ impl AetherApp {
                     app.sub_status_msg = Some(format!("{count} altyazı sürümü sıralandı"));
 
                     let has_tr = app.has_turkish_subtitle();
-                    let ai_explicitly_configured = app.config.ai_sub.has_explicit_or_env_key()
-                        || app.config.ai_sub.provider == AiSubtitleProvider::Ollama;
+                    let ai_ready_for_auto = match app.config.ai_sub.provider {
+                        AiSubtitleProvider::Auto
+                        | AiSubtitleProvider::FreeCloud
+                        | AiSubtitleProvider::GoogleTranslate
+                        | AiSubtitleProvider::Ollama => true,
+                        AiSubtitleProvider::BuiltinLocal => app.local_ai_status.ready(),
+                        _ => app.config.ai_sub.has_explicit_or_env_key(),
+                    };
 
                     if auto_apply {
                         if !has_tr
                             && pref_lang == PreferredLang::Tr
                             && auto_tr
-                            && ai_explicitly_configured
+                            && ai_ready_for_auto
                             && app.best_english_subtitle_source().is_some()
                         {
                             app.start_ai_translate_best_english(dual_sub, cx);
@@ -10495,6 +10783,7 @@ impl AetherApp {
 
         let mut ai_cfg = self.config.ai_sub.clone();
         ai_cfg.sanitize();
+        let local_preset = self.config.ai_sub_local_preset;
         let mpv = self.mpv.clone();
         let active_stream_url = self
             .mpv
@@ -10507,7 +10796,8 @@ impl AetherApp {
         let worker_handle = crate::tokio_handle().spawn(async move {
             // 1. Resolve & verify AI backend up front so NotConfigured fails immediately
             //    before downloading or extracting cues.
-            let _backend = resolve_active_backend(&ai_cfg, &http).await?;
+            let _backend =
+                resolve_active_backend_with_preset(&ai_cfg, local_preset, &http).await?;
             if cancel.load(Ordering::Relaxed) {
                 return Err(AiSubtitleError::Cancelled);
             }
@@ -10550,9 +10840,10 @@ impl AetherApp {
             }
 
             // 3. Progressive batch translation with live mpsc updates
-            translate_cues_with_ai_progressive(
+            translate_cues_with_ai_progressive_with_preset(
                 &http,
                 &ai_cfg,
+                local_preset,
                 job_id,
                 &cues_en,
                 &media_ctx,
@@ -10641,6 +10932,7 @@ impl AetherApp {
                 }
                 app.sub_translating = false;
                 app.ai_sub_cancel = None;
+                app.sync_local_ai_status_silent();
 
                 match worker_res {
                     Ok(Ok(final_prog)) => {
@@ -10810,15 +11102,19 @@ impl AetherApp {
         cx.notify();
 
         let ai_cfg = self.config.ai_sub.clone();
+        let local_preset = self.config.ai_sub_local_preset;
         let http = ai_subtitle_pooled_client().clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let res = crate::tokio_handle()
-                .spawn(async move { test_ai_connection(&http, &ai_cfg).await })
+                .spawn(async move {
+                    test_ai_connection_with_preset(&http, &ai_cfg, local_preset).await
+                })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.ai_test_busy = false;
+                app.sync_local_ai_status_silent();
                 match res {
                     Ok(Ok(check)) => {
                         app.ai_sub_needs_setup = false;
@@ -11543,7 +11839,9 @@ impl AetherApp {
     pub fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.settings_tab = tab;
         self.settings_scroll.reset();
-        if tab == SettingsTab::BackupSystem {
+        if tab == SettingsTab::AiSubtitles {
+            self.sync_local_ai_status_silent();
+        } else if tab == SettingsTab::BackupSystem {
             self.refresh_disk_cache_stats(cx);
         }
         cx.notify();
@@ -12925,7 +13223,7 @@ fn write_atomic_json(path: &Path, write_fn: impl FnOnce(&Path) -> anyhow::Result
 }
 
 /// Validates that an external browser URL uses HTTP(S) and contains zero shell metacharacters
-/// (`&`, `|`, `<`, `>`, `^`, `"`, `\r`, `\n`, or control characters) before invoking `cmd /C start`.
+/// (`&`, `|`, `<`, `>`, `^`, `"`, `\r`, `\n`, or control characters) before invoking `ShellExecuteW`.
 pub(crate) fn is_safe_browser_url(url: &str) -> bool {
     let trimmed = url.trim();
     let rest = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -12949,8 +13247,8 @@ pub(crate) fn is_safe_release_download_url(url: &str) -> bool {
     trimmed.starts_with(GITHUB_RELEASE_URL_PREFIX) && is_safe_browser_url(trimmed)
 }
 
-/// Opens an external HTTP(S) URL safely in the OS default browser without blocking the UI thread
-/// or flashing a console window on Windows.
+/// Opens an external HTTP(S) URL safely in the OS default browser via native Win32 `ShellExecuteW`
+/// without ever spawning a command interpreter or flashing a console window.
 fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
     if !is_safe_browser_url(trimmed) {
@@ -12958,12 +13256,41 @@ fn open_url_in_browser(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use std::ffi::{c_void, OsStr};
+        use std::os::windows::ffi::OsStrExt;
+
+        const SW_SHOWNORMAL: i32 = 1;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -13353,11 +13680,16 @@ pub fn launch(app: Application) {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+    stop_builtin_local_ai();
     shutdown_managed_streaming_server();
 }
 
 impl Drop for AetherApp {
     fn drop(&mut self) {
+        if let Some(cancel) = self.local_ai_install_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        stop_builtin_local_ai();
         self.mpv.close_window();
         shutdown_managed_streaming_server();
     }
@@ -13546,22 +13878,43 @@ mod tests {
 
     #[test]
     fn subtitle_ui_files_contain_zero_legacy_google_translate_references() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for rel in [
-            "src/ui/cinema_player.rs",
-            "src/ui/player_panel.rs",
-            "src/ui/addons_settings.rs",
+        // Verify GoogleTranslate is an explicit opt-in zero-API-key provider alongside Auto,
+        // FreeCloud, and BuiltinLocal (default remains Auto; API key stays optional).
+        assert_eq!(AppConfig::default().ai_sub.provider, AiSubtitleProvider::Auto);
+        for free_provider in [
+            AiSubtitleProvider::Auto,
+            AiSubtitleProvider::FreeCloud,
+            AiSubtitleProvider::GoogleTranslate,
+            AiSubtitleProvider::BuiltinLocal,
         ] {
+            assert!(
+                !free_provider.needs_api_key(),
+                "{free_provider:?} must never force an API key"
+            );
+            assert!(AiSubtitleProvider::ALL.contains(&free_provider));
+        }
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let settings_src = std::fs::read_to_string(root.join("src/ui/addons_settings.rs"))
+            .expect("failed to read addons_settings.rs");
+        for token in [
+            "Otomatik (Ücretsiz)",
+            "Ücretsiz Bulut (Reverso)",
+            "Google Translate",
+            "Ücretsiz Yerel AI (GPU)",
+            "İsteğe Bağlı",
+        ] {
+            assert!(
+                settings_src.contains(token),
+                "addons_settings.rs must offer '{token}'"
+            );
+        }
+        for rel in ["src/ui/cinema_player.rs", "src/ui/player_panel.rs"] {
             let content = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-            let lower = content.to_ascii_lowercase();
             assert!(
-                !lower.contains("google translate"),
-                "{rel} must not contain any 'Google Translate' copy"
-            );
-            assert!(
-                !lower.contains("translate.googleapis.com"),
-                "{rel} must not reference translate.googleapis.com"
+                !content.to_ascii_lowercase().contains("translate.googleapis.com"),
+                "{rel} must not hardcode translate.googleapis.com directly"
             );
         }
     }

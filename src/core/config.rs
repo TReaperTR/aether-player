@@ -291,11 +291,100 @@ impl ShaderProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LocalAiModelPreset {
+    #[default]
+    #[serde(rename = "gemma-3-4b", alias = "Gemma3_4B", alias = "gemma3_4b")]
+    Gemma3_4B,
+    #[serde(rename = "qwen2.5-3b", alias = "Qwen25_3B", alias = "qwen25_3b")]
+    Qwen25_3B,
+    #[serde(rename = "qwen2.5-7b", alias = "Qwen25_7B", alias = "qwen25_7b")]
+    Qwen25_7B,
+}
+
+impl LocalAiModelPreset {
+    pub const ALL: &'static [LocalAiModelPreset] = &[
+        LocalAiModelPreset::Gemma3_4B,
+        LocalAiModelPreset::Qwen25_3B,
+        LocalAiModelPreset::Qwen25_7B,
+    ];
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            LocalAiModelPreset::Gemma3_4B => "gemma-3-4b",
+            LocalAiModelPreset::Qwen25_3B => "qwen2.5-3b",
+            LocalAiModelPreset::Qwen25_7B => "qwen2.5-7b",
+        }
+    }
+
+    pub fn display_name_tr(&self) -> &'static str {
+        match self {
+            LocalAiModelPreset::Gemma3_4B => "Gemma 3 4B (Önerilen · Sinema Türkçesi)",
+            LocalAiModelPreset::Qwen25_3B => "Qwen 2.5 3B (Hızlı · Hafif)",
+            LocalAiModelPreset::Qwen25_7B => "Qwen 2.5 7B (Stüdyo Kalite)",
+        }
+    }
+
+    pub fn short_label_tr(&self) -> &'static str {
+        match self {
+            LocalAiModelPreset::Gemma3_4B => "Gemma 3 4B · 2.4 GB",
+            LocalAiModelPreset::Qwen25_3B => "Qwen 2.5 3B · 2.0 GB",
+            LocalAiModelPreset::Qwen25_7B => "Qwen 2.5 7B · 4.5 GB",
+        }
+    }
+
+    pub fn filename(&self) -> &'static str {
+        match self {
+            LocalAiModelPreset::Gemma3_4B => "gemma-3-4b-it-Q4_K_M.gguf",
+            LocalAiModelPreset::Qwen25_3B => "qwen2.5-3b-instruct-q4_k_m.gguf",
+            LocalAiModelPreset::Qwen25_7B => "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        }
+    }
+
+    pub fn download_url(&self) -> &'static str {
+        match self {
+            LocalAiModelPreset::Gemma3_4B => {
+                "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+            }
+            LocalAiModelPreset::Qwen25_3B => {
+                "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf"
+            }
+            LocalAiModelPreset::Qwen25_7B => {
+                "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+            }
+        }
+    }
+
+    pub fn approx_size_mb(&self) -> u64 {
+        match self {
+            LocalAiModelPreset::Gemma3_4B => 2375,
+            LocalAiModelPreset::Qwen25_3B => 2007,
+            LocalAiModelPreset::Qwen25_7B => 4466,
+        }
+    }
+
+    pub fn from_id_or_filename(hint: &str) -> Option<Self> {
+        let trimmed = hint.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Self::ALL.iter().copied().find(|p| {
+            trimmed.eq_ignore_ascii_case(p.id()) || trimmed.eq_ignore_ascii_case(p.filename())
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AiSubtitleProvider {
     #[default]
     Auto,
+    #[serde(alias = "free_cloud", alias = "reverso")]
+    FreeCloud,
+    #[serde(alias = "google_translate", alias = "google")]
+    GoogleTranslate,
+    #[serde(alias = "builtin_local", alias = "local_ai")]
+    BuiltinLocal,
     Ollama,
     Gemini,
     Groq,
@@ -306,6 +395,9 @@ pub enum AiSubtitleProvider {
 impl AiSubtitleProvider {
     pub const ALL: &'static [AiSubtitleProvider] = &[
         AiSubtitleProvider::Auto,
+        AiSubtitleProvider::FreeCloud,
+        AiSubtitleProvider::GoogleTranslate,
+        AiSubtitleProvider::BuiltinLocal,
         AiSubtitleProvider::Ollama,
         AiSubtitleProvider::Gemini,
         AiSubtitleProvider::Groq,
@@ -316,6 +408,9 @@ impl AiSubtitleProvider {
     pub fn label_tr(self) -> &'static str {
         match self {
             AiSubtitleProvider::Auto => "Otomatik",
+            AiSubtitleProvider::FreeCloud => "Ücretsiz Bulut",
+            AiSubtitleProvider::GoogleTranslate => "Google Translate",
+            AiSubtitleProvider::BuiltinLocal => "Ücretsiz Yerel AI",
             AiSubtitleProvider::Ollama => "Ollama (Yerel)",
             AiSubtitleProvider::Gemini => "Google Gemini",
             AiSubtitleProvider::Groq => "Groq",
@@ -327,6 +422,9 @@ impl AiSubtitleProvider {
     pub fn short_label_tr(self) -> &'static str {
         match self {
             AiSubtitleProvider::Auto => "Otomatik",
+            AiSubtitleProvider::FreeCloud => "Ücretsiz Bulut",
+            AiSubtitleProvider::GoogleTranslate => "Google Translate",
+            AiSubtitleProvider::BuiltinLocal => "Ücretsiz Yerel AI",
             AiSubtitleProvider::Ollama => "Ollama",
             AiSubtitleProvider::Gemini => "Gemini",
             AiSubtitleProvider::Groq => "Groq",
@@ -338,6 +436,9 @@ impl AiSubtitleProvider {
     pub fn default_model(self) -> &'static str {
         match self {
             AiSubtitleProvider::Auto => "",
+            AiSubtitleProvider::FreeCloud => "reverso-neural-context",
+            AiSubtitleProvider::GoogleTranslate => "google-gtx",
+            AiSubtitleProvider::BuiltinLocal => "gemma-3-4b",
             AiSubtitleProvider::Ollama => "qwen2.5:14b",
             AiSubtitleProvider::Gemini => "gemini-2.5-flash",
             AiSubtitleProvider::Groq => "llama-3.3-70b-versatile",
@@ -348,7 +449,12 @@ impl AiSubtitleProvider {
 
     pub fn default_base_url(self) -> &'static str {
         match self {
-            AiSubtitleProvider::Auto => "http://127.0.0.1:11434",
+            AiSubtitleProvider::Auto => "https://api.reverso.net/translate/v1/translation",
+            AiSubtitleProvider::FreeCloud => "https://api.reverso.net/translate/v1/translation",
+            AiSubtitleProvider::GoogleTranslate => {
+                "https://translate.googleapis.com/translate_a/single"
+            }
+            AiSubtitleProvider::BuiltinLocal => "http://127.0.0.1:11435",
             AiSubtitleProvider::Ollama => "http://127.0.0.1:11434",
             AiSubtitleProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             AiSubtitleProvider::Groq => "https://api.groq.com/openai/v1",
@@ -377,6 +483,9 @@ impl AiSubtitleProvider {
                 "OPENAI_API_KEY",
                 "DEEPSEEK_API_KEY",
             ],
+            AiSubtitleProvider::FreeCloud => &[],
+            AiSubtitleProvider::GoogleTranslate => &[],
+            AiSubtitleProvider::BuiltinLocal => &[],
             AiSubtitleProvider::Ollama => &[],
             AiSubtitleProvider::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             AiSubtitleProvider::Groq => &["GROQ_API_KEY"],
@@ -558,7 +667,7 @@ impl AiSubtitleConfig {
                     };
                     format!("{label} · {model}")
                 } else {
-                    "Otomatik (Ollama / AI Anahtarı)".to_string()
+                    "Otomatik (Ücretsiz AI)".to_string()
                 }
             }
             provider => {
@@ -645,6 +754,8 @@ pub struct AppConfig {
     pub night_mode_audio: bool,
     #[serde(default)]
     pub ai_sub: AiSubtitleConfig,
+    #[serde(default)]
+    pub ai_sub_local_preset: LocalAiModelPreset,
 }
 
 impl Default for AppConfig {
@@ -678,6 +789,7 @@ impl Default for AppConfig {
             has_debrid: false,
             night_mode_audio: false,
             ai_sub: AiSubtitleConfig::default(),
+            ai_sub_local_preset: LocalAiModelPreset::default(),
         }
     }
 }
@@ -950,8 +1062,79 @@ mod tests {
 
     #[test]
     fn ai_subtitle_config_defaults_clamping_and_serde() {
-        assert_eq!(AiSubtitleProvider::ALL.len(), 6);
+        assert_eq!(AiSubtitleProvider::ALL.len(), 9);
         assert_eq!(AiSubtitleProvider::default(), AiSubtitleProvider::Auto);
+        assert_eq!(AiSubtitleProvider::FreeCloud.label_tr(), "Ücretsiz Bulut");
+        assert_eq!(
+            AiSubtitleProvider::FreeCloud.default_model(),
+            "reverso-neural-context"
+        );
+        assert_eq!(
+            AiSubtitleProvider::FreeCloud.default_base_url(),
+            "https://api.reverso.net/translate/v1/translation"
+        );
+        assert!(!AiSubtitleProvider::FreeCloud.needs_api_key());
+        assert!(AiSubtitleProvider::FreeCloud.env_var_names().is_empty());
+        assert_eq!(
+            serde_json::to_string(&AiSubtitleProvider::FreeCloud).unwrap(),
+            "\"free_cloud\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AiSubtitleProvider>("\"free_cloud\"").unwrap(),
+            AiSubtitleProvider::FreeCloud
+        );
+        assert_eq!(
+            serde_json::from_str::<AiSubtitleProvider>("\"reverso\"").unwrap(),
+            AiSubtitleProvider::FreeCloud
+        );
+
+        assert_eq!(
+            AiSubtitleProvider::GoogleTranslate.label_tr(),
+            "Google Translate"
+        );
+        assert_eq!(
+            AiSubtitleProvider::GoogleTranslate.default_model(),
+            "google-gtx"
+        );
+        assert_eq!(
+            AiSubtitleProvider::GoogleTranslate.default_base_url(),
+            "https://translate.googleapis.com/translate_a/single"
+        );
+        assert!(!AiSubtitleProvider::GoogleTranslate.needs_api_key());
+        assert!(AiSubtitleProvider::GoogleTranslate.env_var_names().is_empty());
+        assert_eq!(
+            serde_json::to_string(&AiSubtitleProvider::GoogleTranslate).unwrap(),
+            "\"google_translate\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AiSubtitleProvider>("\"google_translate\"").unwrap(),
+            AiSubtitleProvider::GoogleTranslate
+        );
+        assert_eq!(
+            serde_json::from_str::<AiSubtitleProvider>("\"google\"").unwrap(),
+            AiSubtitleProvider::GoogleTranslate
+        );
+
+        assert_eq!(
+            AiSubtitleProvider::BuiltinLocal.label_tr(),
+            "Ücretsiz Yerel AI"
+        );
+        assert_eq!(AiSubtitleProvider::BuiltinLocal.default_model(), "gemma-3-4b");
+        assert_eq!(
+            AiSubtitleProvider::BuiltinLocal.default_base_url(),
+            "http://127.0.0.1:11435"
+        );
+        assert!(!AiSubtitleProvider::BuiltinLocal.needs_api_key());
+        assert!(AiSubtitleProvider::BuiltinLocal.env_var_names().is_empty());
+        assert_eq!(
+            serde_json::to_string(&AiSubtitleProvider::BuiltinLocal).unwrap(),
+            "\"builtin_local\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AiSubtitleProvider>("\"builtin_local\"").unwrap(),
+            AiSubtitleProvider::BuiltinLocal
+        );
+
         assert_eq!(AiSubtitleProvider::Ollama.default_model(), "qwen2.5:14b");
         assert_eq!(AiSubtitleProvider::Ollama.default_base_url(), "http://127.0.0.1:11434");
         assert_eq!(AiSubtitleProvider::Gemini.default_model(), "gemini-2.5-flash");
@@ -997,11 +1180,111 @@ mod tests {
         assert!(cfg.has_explicit_or_env_key());
         assert_eq!(cfg.effective_provider_badge(), "Gemini · gemini-2.5-flash");
 
-        // Legacy AppConfig JSON without ai_sub fills safe defaults
+        // Legacy AppConfig JSON without ai_sub or ai_sub_local_preset fills safe defaults
         let legacy: AppConfig = serde_json::from_str(r#"{"theme":"fusion"}"#).unwrap();
         assert_eq!(legacy.ai_sub.provider, AiSubtitleProvider::Auto);
         assert_eq!(legacy.ai_sub.batch_size, 35);
         assert_eq!(legacy.ai_sub.context_window, 3);
         assert_eq!(legacy.ai_sub.tone, AiSubtitleTone::NaturalCinema);
+        assert_eq!(legacy.ai_sub_local_preset, LocalAiModelPreset::Gemma3_4B);
+    }
+
+    #[test]
+    fn local_ai_model_preset_metadata_urls_and_serde_backward_compat() {
+        assert_eq!(LocalAiModelPreset::ALL.len(), 3);
+        assert_eq!(LocalAiModelPreset::default(), LocalAiModelPreset::Gemma3_4B);
+
+        assert_eq!(LocalAiModelPreset::Gemma3_4B.id(), "gemma-3-4b");
+        assert_eq!(
+            LocalAiModelPreset::Gemma3_4B.display_name_tr(),
+            "Gemma 3 4B (Önerilen · Sinema Türkçesi)"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Gemma3_4B.short_label_tr(),
+            "Gemma 3 4B · 2.4 GB"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Gemma3_4B.filename(),
+            "gemma-3-4b-it-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Gemma3_4B.download_url(),
+            "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+        );
+        assert_eq!(LocalAiModelPreset::Gemma3_4B.approx_size_mb(), 2375);
+
+        assert_eq!(LocalAiModelPreset::Qwen25_3B.id(), "qwen2.5-3b");
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_3B.display_name_tr(),
+            "Qwen 2.5 3B (Hızlı · Hafif)"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_3B.short_label_tr(),
+            "Qwen 2.5 3B · 2.0 GB"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_3B.filename(),
+            "qwen2.5-3b-instruct-q4_k_m.gguf"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_3B.download_url(),
+            "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf"
+        );
+        assert_eq!(LocalAiModelPreset::Qwen25_3B.approx_size_mb(), 2007);
+
+        assert_eq!(LocalAiModelPreset::Qwen25_7B.id(), "qwen2.5-7b");
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_7B.display_name_tr(),
+            "Qwen 2.5 7B (Stüdyo Kalite)"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_7B.short_label_tr(),
+            "Qwen 2.5 7B · 4.5 GB"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_7B.filename(),
+            "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            LocalAiModelPreset::Qwen25_7B.download_url(),
+            "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+        );
+        assert_eq!(LocalAiModelPreset::Qwen25_7B.approx_size_mb(), 4466);
+
+        for &preset in LocalAiModelPreset::ALL {
+            assert!(preset.download_url().starts_with("https://huggingface.co/"));
+            assert!(preset.filename().ends_with(".gguf"));
+            assert_eq!(
+                LocalAiModelPreset::from_id_or_filename(preset.id()),
+                Some(preset)
+            );
+            assert_eq!(
+                LocalAiModelPreset::from_id_or_filename(preset.filename()),
+                Some(preset)
+            );
+            let encoded = serde_json::to_string(&preset).expect("serialize preset");
+            let decoded: LocalAiModelPreset =
+                serde_json::from_str(&encoded).expect("deserialize preset");
+            assert_eq!(decoded, preset);
+        }
+
+        // Alias compatibility
+        assert_eq!(
+            serde_json::from_str::<LocalAiModelPreset>("\"Qwen25_7B\"").unwrap(),
+            LocalAiModelPreset::Qwen25_7B
+        );
+        assert_eq!(
+            serde_json::from_str::<LocalAiModelPreset>("\"qwen25_3b\"").unwrap(),
+            LocalAiModelPreset::Qwen25_3B
+        );
+
+        // AppConfig roundtrip preserves ai_sub_local_preset & BuiltinLocal provider
+        let mut cfg = AppConfig::default();
+        cfg.ai_sub.provider = AiSubtitleProvider::BuiltinLocal;
+        cfg.ai_sub_local_preset = LocalAiModelPreset::Qwen25_7B;
+        let json = serde_json::to_string(&cfg).expect("serialize AppConfig");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize AppConfig");
+        assert_eq!(parsed.ai_sub.provider, AiSubtitleProvider::BuiltinLocal);
+        assert_eq!(parsed.ai_sub_local_preset, LocalAiModelPreset::Qwen25_7B);
     }
 }

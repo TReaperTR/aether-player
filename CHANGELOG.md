@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Upgraded Home Hero Billboard to transparent Metahub ClearLogos and the 3-layer OLED cinema vignette.
   - Overhauled `Eklentiler` with a slim `52px` Stremio Account bar, `44px` single-row custom URL installer, quiet monochrome health dot counters, and flat hairline-divided addon rows.
   - Added a crisp `2.5px` active sidebar accent bar with clean section grouping (`GÖZAT`, `KÜTÜPHANE`, `SİSTEM`), unified typography and hairline borders across all screens, and ensured warm-idle `libmpv` pre-warming never triggers the companion bar or `"Oynatıcıya Dön"` before actual playback starts.
+- **Zero-Cost, Zero-API-Key Subtitle Translation Suite & Native Win32 Zero-CMD Launch (`src/core/local_ai.rs`, `src/core/ai_subtitles.rs`, `src/ui/addons_settings.rs`, `src/app.rs`)**:
+  - Added 4 free, zero-API-key user-selectable subtitle translation engines out of the box: `Otomatik (Ücretsiz)`, `Ücretsiz Bulut (Reverso Nöral · 0 MB / ~0.3s)`, `Google Translate (0 MB / ~0.15s)`, and `Ücretsiz Yerel AI (GPU)` (1-click managed portable `llama.cpp` Vulkan runtime with `Gemma 3 4B`, `Qwen 2.5 3B`, or `Qwen 2.5 7B`, auto-idle shutdown, `CREATE_NO_WINDOW` + `KillOnCloseJob`).
+  - Moved custom Model & API Key settings (`Ollama`, `Gemini`, `Groq`, `OpenRouter`, `OpenAI Uyumlu`) into a clean collapsible `"Özel Model & API Anahtarı (İsteğe Bağlı)"` section collapsed by default.
+  - Replaced `cmd /C start` browser opening with native Win32 `ShellExecuteW` so `cmd.exe` is never spawned anywhere in the application.
 - **Zero-PII Visual Showcase & Human-First Documentation (`--demo-showcase`, `assets/screenshots/*`, `README.md`)**:
   - Added `--demo-showcase` and `--trailer-seek=<secs>` guest capture mode (zero personal disk reads/writes, live 1080p cinema frames behind Cinema HUD and AI Subtitle Studio).
   - Rewrote `README.md` into a concise, human-first guide with 5 optimized zero-PII desktop screenshots.
